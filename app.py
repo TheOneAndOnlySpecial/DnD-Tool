@@ -34,7 +34,7 @@ def main() -> None:
     os.environ["DND_PORT"] = str(args.port)
 
     # Import after env vars are set
-    from server.main import get_lan_ip, manager
+    from server.main import app, get_lan_ip, manager
 
     lan_ip = get_lan_ip()
     active_pin = manager.state["settings"].get("dm_pin", args.pin)
@@ -54,13 +54,20 @@ def main() -> None:
     if args.open:
         threading.Timer(1.2, lambda: webbrowser.open(f"http://localhost:{args.port}")).start()
 
-    uvicorn.run(
-        "server.main:app",
-        host=args.host,
-        port=args.port,
-        ws="wsproto",
-        log_level="warning",
-    )
+    try:
+        uvicorn.run(
+            app,
+            host=args.host,
+            port=args.port,
+            ws="wsproto",
+            log_level="warning",
+        )
+    except KeyboardInterrupt:
+        print("\nServer stopped cleanly. Your campaign is saved.")
+    except OSError as exc:
+        print(f"\n[ERROR] Could not start server on port {args.port}: {exc}")
+        print(f"Tip: Another program may already be using port {args.port}. Try running with --port 8080.")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -1,9 +1,10 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+title DnD-Tool - Windows Setup
 
 echo ==============================================================
-echo   DnD-Tool - Full Windows Setup (No Prerequisites Required)
+echo   DnD-Tool - Full Windows Setup
 echo ==============================================================
 echo.
 echo This will automatically:
@@ -16,25 +17,28 @@ echo.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0setup_windows.ps1" %*
 set "EXIT_CODE=%ERRORLEVEL%"
 
-if not "%EXIT_CODE%"=="0" (
-    echo.
-    echo [ERROR] Setup encountered an error (code %EXIT_CODE%).
-    echo See the message above or check HOW_TO_RUN.md for help.
-    echo.
-    pause
-    exit /b %EXIT_CODE%
-)
-
-if /I "%~1"=="--no-launch" (
-    exit /b 0
-)
+if not "%EXIT_CODE%"=="0" goto :failed
+if /I "%~1"=="--no-launch" exit /b 0
 
 echo.
+set "RUN_NOW="
 set /p "RUN_NOW=Setup complete! Start DnD-Tool right now? [Y/N]: "
-if /I "%RUN_NOW%"=="Y" (
-    call "%~dp0Start_DnD_Tabletop.bat"
-) else (
-    echo.
-    echo All set! Whenever you want to play, double-click Start_DnD_Tabletop.bat.
-    pause
-)
+if /I "%RUN_NOW%"=="Y" goto :launch_now
+
+echo.
+echo All set! Whenever you want to play, double-click Start_DnD_Tabletop.bat.
+echo.
+pause
+exit /b 0
+
+:launch_now
+call "%~dp0Start_DnD_Tabletop.bat"
+exit /b %ERRORLEVEL%
+
+:failed
+echo.
+echo [ERROR] Setup encountered an error - exit code %EXIT_CODE%.
+echo See the message above or check HOW_TO_RUN.md for help.
+echo.
+pause
+exit /b %EXIT_CODE%
