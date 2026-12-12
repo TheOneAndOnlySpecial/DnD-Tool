@@ -1041,6 +1041,160 @@ class TabletopEndToEndTest(unittest.TestCase):
             ws_p1.close()
             ws_dm.close()
 
+    def test_rb_v17_nogo_zones_room_unlocks_master_mirror_compendium(self):
+        """Verify v1.7: Expanded Items Compendium, No-Go Zones (rect/paint/erase), Room First-Time Unlock + Re-Lock, and DM Master Control Mirror."""
+        # 1. Verify expanded 5e Items Compendium & visual status effects
+        comp_status, comp = http_json("GET", "/api/srd/compendium")
+        self.assertEqual(comp_status, 200)
+        self.assertGreaterEqual(len(comp.get("equipment", [])), 60)
+        self.assertGreaterEqual(len(comp.get("magic_items", [])), 20)
+        cond_names = {c["name"] for c in comp.get("conditions", [])}
+        self.assertIn("On Fire", cond_names)
+        self.assertIn("Frozen", cond_names)
+        self.assertIn("Poisoned", cond_names)
+
+        # Auth DM and Player
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        dm_token = dm_auth["token"]
+        _, p_auth = http_json(
+            "POST",
+            "/api/auth/player",
+            {"name": "Nova", "character_name": "Nova V17"},
+        )
+        p_id = p_auth["player_id"]
+        p_token = p_auth["token"]
+
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_token}", timeout=5)
+        ws_p = websocket.create_connection(f"{WS_URL}?role=player&player_id={p_id}&token={p_token}", timeout=5)
+        try:
+            init_dm = ws_recv_until(ws_dm, "state")["data"]
+            ws_recv_until(ws_p, "state")
+            big_map_id = init_dm["active_map_id"]
+            p_tok = next(t for t in init_dm["tokens"] if t.get("owner_player_id") == p_id and t["map_id"] == big_map_id)
+
+            # 2. No-Go Zones: rect + painted brush + erase opening
+            ack_ng1, _ = ws_call(
+                ws_dm,
+                "ng1",
+                "no_go_stroke",
+                {"map_id": big_map_id, "op": "stroke", "mode": "block", "shape": "rect", "x": 100, "y": 100, "w": 200, "h": 200},
+            )
+            self.assertTrue(ack_ng1["ok"])
+            ack_ng2, _ = ws_call(
+                ws_dm,
+                "ng2",
+                "no_go_stroke",
+                {"map_id": big_map_id, "op": "stroke", "mode": "block", "shape": "path", "r": 35, "points": [[450, 150], [520, 150]]},
+            )
+            self.assertTrue(ack_ng2["ok"])
+
+            # Player blocked from moving into rect No-Go Zone AND painted No-Go Zone
+            ack_blk1, _ = ws_call(ws_p, "pm1", "move_token", {"token_id": p_tok["id"], "x": 180, "y": 180})
+            self.assertFalse(ack_blk1["ok"])
+            self.assertIn("Out of bounds", ack_blk1["error"])
+
+            ack_blk2, _ = ws_call(ws_p, "pm2", "move_token", {"token_id": p_tok["id"], "x": 485, "y": 150})
+            self.assertFalse(ack_blk2["ok"])
+
+            # DM erases an opening in the rect No-Go Zone -> Player CAN move there now!
+            ack_er, _ = ws_call(
+                ws_dm,
+                "ng3",
+                "no_go_stroke",
+                {"map_id": big_map_id, "op": "stroke", "mode": "erase", "shape": "circle", "x": 180, "y": 180, "r": 45},
+            )
+            self.assertTrue(ack_er["ok"])
+            ack_ok1, _ = ws_call(ws_p, "pm3", "move_token", {"token_id": p_tok["id"], "x": 180, "y": 180})
+            self.assertTrue(ack_ok1["ok"])
+
+            # DM can still move any token even inside a blocked No-Go Zone (complete DM control)
+            ack_dm_mv, _ = ws_call(ws_dm, "dm_mv1", "move_token", {"token_id": p_tok["id"], "x": 120, "y": 120})
+            self.assertTrue(ack_dm_mv["ok"])
+
+            # 3. Room First-Time Approval -> Unlocked Free Entry -> DM Re-Lock Toggle
+            ack_rm, _ = ws_call(
+                ws_dm,
+                "rm_v17",
+                "create_blank_room",
+                {"name": "Armory Chamber", "parent_map_id": big_map_id, "width": 960, "height": 640},
+            )
+            self.assertTrue(ack_rm["ok"])
+            room_id = ack_rm["map"]["id"]
+            self.assertFalse(ack_rm["map"]["player_unlocked"])
+
+            ack_prt, _ = ws_call(
+                ws_dm,
+                "prt_v17",
+                "add_map_portal",
+                {"map_id": big_map_id, "kind": "room_box", "label": "Armory Door", "target_map_id": room_id, "x": 600, "y": 200, "w": 120, "h": 100},
+            )
+            self.assertTrue(ack_prt["ok"])
+            prt_id = ack_prt["portal"]["id"]
+
+            # First visit by player -> must ask DM for approval!
+            ack_v1, _ = ws_call(ws_p, "pv1", "enter_portal", {"map_id": big_map_id, "portal_id": prt_id})
+            self.assertFalse(ack_v1["ok"])
+            self.assertTrue(ack_v1["can_request_approval"])
+
+            ack_req, _ = ws_call(ws_p, "pv2", "request_approval", ack_v1["approval_hint"])
+            self.assertTrue(ack_req["ok"])
+            ack_apr, st_apr = ws_call(ws_dm, "dm_apr17", "resolve_approval", {"request_id": ack_req["request"]["id"], "approved": True})
+            self.assertTrue(ack_apr["ok"])
+            armory_now = next(m for m in st_apr["maps"] if m["id"] == room_id)
+            self.assertTrue(armory_now["player_unlocked"])
+
+            # Second visit by player (after switching party back to Big Map) -> unlocked, NO DM approval needed!
+            ws_call(ws_dm, "dm_back_bm", "select_map", {"map_id": big_map_id})
+            ack_v2, _ = ws_call(ws_p, "pv3", "enter_portal", {"map_id": big_map_id, "portal_id": prt_id})
+            self.assertTrue(ack_v2["ok"])
+            self.assertTrue(ack_v2["unlocked"])
+
+            # DM re-locks the room from the DM panel -> player must ask DM again!
+            ack_relock, st_relock = ws_call(ws_dm, "dm_lock17", "set_room_lock", {"map_id": room_id, "locked": True})
+            self.assertTrue(ack_relock["ok"])
+            self.assertFalse(ack_relock["player_unlocked"])
+            ack_v3, _ = ws_call(ws_p, "pv4", "enter_portal", {"map_id": big_map_id, "portal_id": prt_id})
+            self.assertFalse(ack_v3["ok"])
+            self.assertTrue(ack_v3["can_request_approval"])
+
+            # 4. DM Master Control (Lockout + Screen Mirror with Player Fog preserved)
+            ack_mc_on, _ = ws_call(ws_dm, "mc1", "update_settings", {"master_control_active": True})
+            self.assertTrue(ack_mc_on["ok"])
+
+            # DM syncs viewport -> player receives dm_viewport packet!
+            ack_vp, _ = ws_call(ws_dm, "mc2", "dm_viewport_sync", {"map_id": room_id, "cx": 480, "cy": 320, "zoom": 1.35})
+            self.assertTrue(ack_vp["ok"])
+
+            saw_vp = False
+            saw_room_in_mirror = False
+            for _ in range(15):
+                ws_p.settimeout(0.3)
+                try:
+                    fr = json.loads(ws_p.recv())
+                    if fr.get("type") == "dm_viewport" and fr["viewport"]["map_id"] == room_id:
+                        saw_vp = True
+                    elif fr.get("type") == "state" and any(m["id"] == room_id for m in fr["data"].get("maps", [])):
+                        saw_room_in_mirror = True
+                except Exception:
+                    break
+            ws_p.settimeout(5)
+            self.assertTrue(saw_vp, "Player should receive live dm_viewport updates during Master Control")
+            self.assertTrue(saw_room_in_mirror, "Player should receive mirrored DM map (filtered with Player Fog)")
+
+            # Player actions are locked while Master Control is ON
+            ack_locked_move, _ = ws_call(ws_p, "pm_lock", "move_token", {"token_id": p_tok["id"], "x": 350, "y": 350})
+            self.assertFalse(ack_locked_move["ok"])
+            self.assertIn("Master Control", ack_locked_move["error"])
+
+            # DM turns Master Control OFF -> player controls restored!
+            ack_mc_off, _ = ws_call(ws_dm, "mc3", "update_settings", {"master_control_active": False})
+            self.assertTrue(ack_mc_off["ok"])
+            ack_free_move, _ = ws_call(ws_p, "pm_free", "move_token", {"token_id": p_tok["id"], "x": 360, "y": 360})
+            self.assertTrue(ack_free_move["ok"])
+        finally:
+            ws_p.close()
+            ws_dm.close()
+
 
 if __name__ == "__main__":
     unittest.main()

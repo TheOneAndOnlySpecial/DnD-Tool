@@ -76,13 +76,55 @@ export class DMControlsController {
           .join("")
       : `<div style="color:var(--text-muted); font-size:12.5px;">No players seated yet. Click "+ Add Seat" or load Default Test Data in Settings.</div>`;
 
+    const rooms = (state.maps || []).filter((m) => m.map_kind === "room");
+    const roomLocksHtml = rooms.length
+      ? rooms
+          .map((rm) => {
+            const isUnlocked = Boolean(rm.player_unlocked);
+            const parent = (state.maps || []).find((m) => m.id === rm.parent_map_id);
+            return `
+              <div class="setting-row" style="padding:7px 0;">
+                <div>
+                  <div>${esc(rm.name)} <span class="badge ${isUnlocked ? "" : "badge-warning"}" style="margin-left:4px;">${isUnlocked ? "Unlocked" : "Locked"}</span></div>
+                  <div class="setting-desc">${parent ? `Inside ${esc(parent.name)} · ` : ""}${isUnlocked ? "Players can enter & exit freely" : "Asks DM approval on first entry"}</div>
+                </div>
+                <button type="button" class="btn btn-xs btn-toggle ${!isUnlocked ? "active" : ""}" data-dm-room-lock="${esc(rm.id)}" data-next-locked="${isUnlocked ? "1" : "0"}" data-help="Toggle whether players can enter this room freely or must ask DM approval again.">
+                  ${isUnlocked ? "Lock Room" : "Unlock Room"}
+                </button>
+              </div>`;
+          })
+          .join("")
+      : `<div style="color:var(--text-muted); font-size:12px;">No linked rooms yet — create rooms in Map Studio to manage room locks here.</div>`;
+
     container.innerHTML = `
+      <div class="panel-card" style="background:var(--grad-upgrade);">
+        <div class="panel-card-header">
+          <h3>Master Control &amp; Screen Mirror</h3>
+          <span class="badge ${settings.master_control_active ? "badge-warning" : ""}">${settings.master_control_active ? "ACTIVE" : "Off"}</span>
+        </div>
+        <div class="setting-row" style="padding:4px 0 0;">
+          <div>
+            <div>Lock Everyone &amp; Mirror DM Screen</div>
+            <div class="setting-desc">Locks all player controls and makes every player's screen mirror your exact view (with Player Fog of War).</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="dm-players-master-ctrl" ${settings.master_control_active ? "checked" : ""} /></label>
+        </div>
+      </div>
+
       <div class="panel-card">
         <div class="panel-card-header">
           <h3>Pending Approvals</h3>
           <span class="count-pill">${approvals.length}</span>
         </div>
         ${approvalsHtml}
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-card-header">
+          <h3>Room Access &amp; Locks</h3>
+          <span class="count-pill">${rooms.length}</span>
+        </div>
+        ${roomLocksHtml}
       </div>
 
       <div class="panel-card">
@@ -94,6 +136,22 @@ export class DMControlsController {
       </div>
     `;
 
+    container.querySelector("#dm-players-master-ctrl")?.addEventListener("change", async (e) => {
+      await this.ctx.sendAction("update_settings", { master_control_active: e.target.checked });
+      if (e.target.checked) {
+        this.ctx.mapCtrl?._maybeBroadcastDMViewport(true);
+        this.ctx.showToast("Master Control ON — players locked & mirroring your view!", "warning");
+      } else {
+        this.ctx.showToast("Master Control OFF — player controls restored.", "info");
+      }
+    });
+    container.querySelectorAll("[data-dm-room-lock]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const locked = btn.dataset.nextLocked === "1";
+        await this.ctx.sendAction("set_room_lock", { map_id: btn.dataset.dmRoomLock, locked });
+        this.ctx.showToast(locked ? "Room locked — players must ask DM to enter." : "Room unlocked — players can enter & exit freely.", "info");
+      });
+    });
     container.querySelectorAll("[data-dm-apr-ok]").forEach((b) => b.addEventListener("click", () => this.ctx.sendAction("resolve_approval", { request_id: b.dataset.dmAprOk, approved: true })));
     container.querySelectorAll("[data-dm-apr-no]").forEach((b) => b.addEventListener("click", () => this.ctx.sendAction("resolve_approval", { request_id: b.dataset.dmAprNo, approved: false })));
     container.querySelector("#btn-dm-add-seat")?.addEventListener("click", () => this.ctx.openAddPlayerModal());
@@ -140,6 +198,10 @@ export class DMControlsController {
       <div class="panel-card">
         <div class="panel-card-header"><h3>Visibility &amp; Table Rules</h3></div>
 
+        <div class="setting-row">
+          <div><strong>Master Control (Mirror DM Screen)</strong><div class="setting-desc">Lock everyone out of controls &amp; mirror DM camera (with Player Fog of War).</div></div>
+          <label class="switch"><input type="checkbox" data-setting-bool="master_control_active" ${settings.master_control_active ? "checked" : ""} /></label>
+        </div>
         <div class="setting-row">
           <div><strong>Show Battle Map to Players</strong><div class="setting-desc">Hide map for an intermission screen.</div></div>
           <label class="switch"><input type="checkbox" data-setting-bool="map_visible_to_players" ${settings.map_visible_to_players ? "checked" : ""} /></label>

@@ -210,6 +210,11 @@
             <svg class="ico" viewBox="0 0 24 24"><polyline points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
             <span class="rail-label">Initiative</span>
           </button>
+          <button id="btn-rail-master-control" class="rail-btn btn-toggle hidden" data-tooltip="Master Control (Mirror DM Screen)" data-help="Lock everyone out of their controls and make all player screens mirror your exact view (with Player Fog of War)." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+            <span class="rail-label">Master Control</span>
+            <span id="rail-master-badge" class="rail-badge hidden">ON</span>
+          </button>
           <button id="btn-popout-map" class="rail-btn hidden" data-tooltip="Pop Out Map (2nd Screen)" data-help="Open a clean movable popup battle map window to drag onto a second monitor or table TV, with a Player View / DM View toggle." type="button">
             <svg class="ico" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
             <span class="rail-label">Pop Out Map</span>
@@ -223,6 +228,10 @@
 
       <!-- Pinned Toolbar Utility Footer -->
       <div class="toolbar-footer">
+        <button id="btn-controls-prefs" class="rail-btn" data-tooltip="Mouse &amp; Map Controls" data-help="Choose how you drag the map (Click, Ctrl+Drag, Space+Drag, or RMB), scroll zoom mode, and Fog brush scroll-resize." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="6"/><line x1="12" y1="6" x2="12" y2="10"/></svg>
+          <span class="rail-label">Controls</span>
+        </button>
         <button id="rail-btn-settings" class="rail-btn hidden" data-panel="settings" data-tooltip="Campaign Settings" data-help="Configure campaign rules, Wi-Fi join URL, DM PIN, enemy HP visibility, demo test data, and JSON backups." type="button">
           <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span class="rail-label">Settings</span>
@@ -249,6 +258,9 @@
           <span id="top-map-name" class="topbar-meta"></span>
         </div>
         <div class="topbar-right">
+          <button id="btn-top-master-control" class="btn btn-xs btn-toggle" type="button" data-help="Lock everyone out of their controls and make all players mirror your exact DM screen view (still with Player Fog of War).">
+            Master Control: Off
+          </button>
           <div id="top-popout-group" style="display:flex; align-items:center; gap:4px;">
             <select id="top-popout-view-mode" class="select select-sm" style="padding:2px 6px; font-size:11.5px;" data-help="Choose whether the Pop-Out Battle Map window shows the Player View (opaque fog, hidden enemies stripped) or DM View.">
               <option value="player">Pop-Out: Player View</option>
@@ -262,6 +274,11 @@
           </button>
         </div>
       </header>
+
+      <!-- DM Master Control Lockout Banner (shown to Players when DM mirrors screen) -->
+      <div id="master-control-banner" class="master-control-banner hidden">
+        <span>DM Master Control Active — Your screen is mirroring the Dungeon Master's view (controls locked)</span>
+      </div>
 
       <!-- DM Preview Banner -->
       <div id="preview-banner" class="preview-banner hidden">

@@ -101,15 +101,18 @@ export class MapStudioController {
       const isViewing = viewedMap && viewedMap.id === m.id;
       const portalsCount = (m.portals || []).length;
       const decsCount = (m.decorations || []).length;
+      const isRoom = m.map_kind === "room";
+      const isUnlocked = Boolean(m.player_unlocked);
       return `
         <div class="item-card ${isNested ? "studio-nested-room" : ""}" style="margin-bottom:6px; ${isViewing ? "border-color:var(--text-primary);" : ""}">
           <div style="display:flex; align-items:center; gap:9px;">
             <img src="${esc(m.image_url)}" alt="${esc(m.name)}" style="width:${isNested ? 52 : 64}px; height:${isNested ? 34 : 40}px; object-fit:cover; border-radius:6px; border:1px solid var(--border); flex-shrink:0;" />
             <div style="flex:1; min-width:0;">
               <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
-                <span style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:155px;">${esc(m.name)}</span>
+                <span style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:140px;">${esc(m.name)}</span>
                 ${isLive ? `<span class="badge badge-accent">Live Party</span>` : ""}
                 ${!isLive && isViewing ? `<span class="badge">Peeking</span>` : ""}
+                ${isRoom ? `<span class="badge ${isUnlocked ? "" : "badge-warning"}">${isUnlocked ? "Unlocked" : "Locked"}</span>` : ""}
               </div>
               <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">
                 ${m.width}×${m.height} · Fog: ${m.fog_enabled ? "On" : "Off"} · ${portalsCount} links${decsCount ? ` · ${decsCount} props` : ""}
@@ -120,8 +123,13 @@ export class MapStudioController {
             <button class="btn btn-primary btn-xs" data-ms-load="${esc(m.id)}" type="button" data-help="Switch to this map with a smooth zoom animation (respects Sync Party vs DM Peek).">
               ${isViewing ? "Focus" : isNested ? "Zoom In" : "Load"}
             </button>
-            <button class="btn btn-xs" data-ms-edit="${esc(m.id)}" data-ms-kind="${m.map_kind === "room" ? "room" : "world"}" type="button" data-help="Open this ${m.map_kind === "room" ? "room" : "map"} in the editor to resize, link doors, or add decorations.">Edit</button>
-            <button class="btn btn-xs" data-ms-fog="${esc(m.id)}" type="button" data-help="Toggle independent Fog of War for this ${m.map_kind === "room" ? "room" : "map"}.">Fog ${m.fog_enabled ? "On" : "Off"}</button>
+            <button class="btn btn-xs" data-ms-edit="${esc(m.id)}" data-ms-kind="${isRoom ? "room" : "world"}" type="button" data-help="Open this ${isRoom ? "room" : "map"} in the editor to resize, link doors, or add decorations.">Edit</button>
+            ${
+              isRoom
+                ? `<button class="btn btn-xs btn-toggle ${!isUnlocked ? "active" : ""}" data-ms-lock="${esc(m.id)}" data-ms-locked="${isUnlocked ? "1" : "0"}" type="button" data-help="Lock or unlock this room for players. Locked rooms ask DM approval on first entry; unlocked rooms allow free entry and exit.">${isUnlocked ? "Lock Room" : "Unlock"}</button>`
+                : ""
+            }
+            <button class="btn btn-xs" data-ms-fog="${esc(m.id)}" type="button" data-help="Toggle independent Fog of War for this ${isRoom ? "room" : "map"}.">Fog ${m.fog_enabled ? "On" : "Off"}</button>
             ${(state.maps || []).length > 1 ? `<button class="btn btn-danger-ghost btn-xs" data-ms-del="${esc(m.id)}" type="button" title="Delete map">✕</button>` : ""}
           </div>
         </div>`;
@@ -223,6 +231,14 @@ export class MapStudioController {
         }
         this.mode = kind === "room" ? "edit-room" : "edit-map";
         this.renderInto(container);
+      });
+    });
+
+    container.querySelectorAll("[data-ms-lock]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const locked = btn.dataset.msLocked === "1";
+        await this.ctx.sendAction("set_room_lock", { map_id: btn.dataset.msLock, locked });
+        this.ctx.showToast(locked ? "Room locked — players must ask DM approval." : "Room unlocked — players can enter & exit freely.", "info");
       });
     });
 
@@ -470,6 +486,30 @@ export class MapStudioController {
         ${portalRows}
       </div>
 
+      <!-- No-Go Zones (Out-of-Bounds Areas) -->
+      <div class="panel-card">
+        <div class="panel-card-header">
+          <h3>No-Go Zones (Out of Bounds)</h3>
+          <span class="count-pill">${(map.no_go_strokes || []).length}</span>
+        </div>
+        <div style="font-size:11.5px; color:var(--text-secondary); margin-bottom:8px;">
+          Mark out-of-bounds areas where players cannot drop their tokens — draw rectangles or paint freehand like Fog of War.
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
+          <button id="btn-em-ng-box" class="btn btn-xs btn-toggle ${mapCtrl.noGoTool === "box" ? "active" : ""}" type="button" data-help="Drag a rectangle to mark an out-of-bounds No-Go Zone.">+ Draw No-Go Box</button>
+          <button id="btn-em-ng-brush" class="btn btn-xs btn-toggle ${mapCtrl.noGoTool === "brush" ? "active" : ""}" type="button" data-help="Paint freehand No-Go areas (scroll wheel resizes brush).">+ Paint No-Go</button>
+          <button id="btn-em-ng-erase" class="btn btn-xs btn-toggle ${mapCtrl.noGoTool === "erase" ? "active" : ""}" type="button" data-help="Erase parts of No-Go Zones.">Eraser</button>
+          <button id="btn-em-ng-clear" class="btn btn-danger-ghost btn-xs" type="button">Clear All</button>
+        </div>
+        <div class="setting-row" style="padding:4px 0 0;">
+          <div>
+            <div>Show No-Go Hatching to Players</div>
+            <div class="setting-desc">When off, players only see a flash if they try to move out of bounds.</div>
+          </div>
+          <label class="switch"><input id="em-ng-vis" type="checkbox" ${map.no_go_visible_to_players ? "checked" : ""} /></label>
+        </div>
+      </div>
+
       <!-- Grid Settings -->
       <div class="panel-card">
         <div class="panel-card-header"><h3>Grid &amp; Alignment</h3></div>
@@ -518,6 +558,26 @@ export class MapStudioController {
     container.querySelector("#btn-em-fog-reveal")?.addEventListener("click", () => mapCtrl.setFogTool("reveal"));
     container.querySelector("#btn-em-fog-box")?.addEventListener("click", () => mapCtrl.setFogTool("reveal_box"));
     container.querySelector("#btn-em-fog-cover")?.addEventListener("click", () => this.ctx.sendAction("fog_stroke", { map_id: map.id, op: "cover_all" }));
+
+    container.querySelector("#btn-em-ng-box")?.addEventListener("click", () => {
+      mapCtrl.setNoGoTool(mapCtrl.noGoTool === "box" ? "off" : "box");
+      this.renderInto(container);
+    });
+    container.querySelector("#btn-em-ng-brush")?.addEventListener("click", () => {
+      mapCtrl.setNoGoTool(mapCtrl.noGoTool === "brush" ? "off" : "brush");
+      this.renderInto(container);
+    });
+    container.querySelector("#btn-em-ng-erase")?.addEventListener("click", () => {
+      mapCtrl.setNoGoTool(mapCtrl.noGoTool === "erase" ? "off" : "erase");
+      this.renderInto(container);
+    });
+    container.querySelector("#btn-em-ng-clear")?.addEventListener("click", () => {
+      this.ctx.sendAction("no_go_stroke", { map_id: map.id, op: "clear" });
+      this.ctx.showToast("Cleared all No-Go Zones on this map.", "info");
+    });
+    container.querySelector("#em-ng-vis")?.addEventListener("change", (e) => {
+      this.ctx.sendAction("update_map", { map_id: map.id, no_go_visible_to_players: e.target.checked });
+    });
 
     container.querySelector("#btn-em-crop-room")?.addEventListener("click", () => {
       mapCtrl.setPortalDrawMode(mapCtrl.portalDrawMode === "crop_room" ? "off" : "crop_room");
@@ -754,6 +814,27 @@ export class MapStudioController {
         </div>
       </div>
 
+      <!-- No-Go Zones (Out-of-Bounds Areas inside this Room) -->
+      <div class="panel-card">
+        <div class="panel-card-header">
+          <h3>Room No-Go Zones (Out of Bounds)</h3>
+          <span class="count-pill">${(map.no_go_strokes || []).length}</span>
+        </div>
+        <div style="font-size:11.5px; color:var(--text-secondary); margin-bottom:8px;">
+          Block off walls, pits, or forbidden ledges so players can't place tokens outside the room.
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
+          <button id="btn-er-ng-box" class="btn btn-xs btn-toggle ${mapCtrl.noGoTool === "box" ? "active" : ""}" type="button">+ No-Go Box</button>
+          <button id="btn-er-ng-brush" class="btn btn-xs btn-toggle ${mapCtrl.noGoTool === "brush" ? "active" : ""}" type="button">+ Paint No-Go</button>
+          <button id="btn-er-ng-erase" class="btn btn-xs btn-toggle ${mapCtrl.noGoTool === "erase" ? "active" : ""}" type="button">Eraser</button>
+          <button id="btn-er-ng-clear" class="btn btn-danger-ghost btn-xs" type="button">Clear</button>
+        </div>
+        <div class="setting-row" style="padding:4px 0 0;">
+          <span>Show Out-of-Bounds Hatching to Players</span>
+          <label class="switch"><input id="er-ng-vis" type="checkbox" ${map.no_go_visible_to_players ? "checked" : ""} /></label>
+        </div>
+      </div>
+
       <!-- Room Doors & Hidden Doors (Room-to-Room Links!) -->
       <div class="panel-card">
         <div class="panel-card-header">
@@ -851,6 +932,25 @@ export class MapStudioController {
     container.querySelector("#btn-er-add-box")?.addEventListener("click", () => {
       mapCtrl.setPortalDrawMode(mapCtrl.portalDrawMode === "room_box" ? "off" : "room_box");
       this.renderInto(container);
+    });
+    container.querySelector("#btn-er-ng-box")?.addEventListener("click", () => {
+      mapCtrl.setNoGoTool(mapCtrl.noGoTool === "box" ? "off" : "box");
+      this.renderInto(container);
+    });
+    container.querySelector("#btn-er-ng-brush")?.addEventListener("click", () => {
+      mapCtrl.setNoGoTool(mapCtrl.noGoTool === "brush" ? "off" : "brush");
+      this.renderInto(container);
+    });
+    container.querySelector("#btn-er-ng-erase")?.addEventListener("click", () => {
+      mapCtrl.setNoGoTool(mapCtrl.noGoTool === "erase" ? "off" : "erase");
+      this.renderInto(container);
+    });
+    container.querySelector("#btn-er-ng-clear")?.addEventListener("click", () => {
+      this.ctx.sendAction("no_go_stroke", { map_id: map.id, op: "clear" });
+      this.ctx.showToast("Cleared room No-Go Zones.", "info");
+    });
+    container.querySelector("#er-ng-vis")?.addEventListener("change", (e) => {
+      this.ctx.sendAction("update_map", { map_id: map.id, no_go_visible_to_players: e.target.checked });
     });
 
     container.querySelectorAll("[data-er-toggle-hd]").forEach((btn) => {

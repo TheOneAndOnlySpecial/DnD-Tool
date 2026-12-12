@@ -392,7 +392,24 @@ class TabletopApp {
       if (btn) btn.textContent = this.sidePanelWide ? "Compact" : "Wide";
     });
 
+    // Controls Preferences (available to both DM and Players)
+    document.getElementById("btn-controls-prefs")?.addEventListener("click", () => this.mapCtrl.openControlsModal());
+
     // Quick DM Toolbar & Pop-Out Controls
+    const toggleMasterControl = async () => {
+      if (this.state?.viewer?.role !== "dm") return;
+      const next = !Boolean(this.state?.settings?.master_control_active);
+      await this.sendAction("update_settings", { master_control_active: next });
+      if (next) {
+        this.mapCtrl._maybeBroadcastDMViewport(true);
+        this.showToast("Master Control ON — players locked & mirroring your DM view (with Player Fog).", "warning");
+      } else {
+        this.showToast("Master Control OFF — player controls restored.", "info");
+      }
+    };
+    document.getElementById("btn-top-master-control")?.addEventListener("click", toggleMasterControl);
+    document.getElementById("btn-rail-master-control")?.addEventListener("click", toggleMasterControl);
+
     document.getElementById("btn-top-approvals")?.addEventListener("click", () => this.openPanel("players"));
     document.getElementById("btn-top-init")?.addEventListener("click", () => {
       const en = Boolean(this.state?.settings?.initiative_enabled);
@@ -615,6 +632,8 @@ class TabletopApp {
         if (msg.type === "state") {
           this.state = msg.data;
           this.renderAll();
+        } else if (msg.type === "dm_viewport") {
+          this.mapCtrl.applyMirroredViewport(msg.viewport);
         } else if (msg.type === "map_ping") {
           this.mapCtrl.addPing(msg);
         } else if (msg.type === "toast") {
@@ -735,6 +754,30 @@ class TabletopApp {
     document.getElementById("btn-preview-player")?.classList.toggle("hidden", !isDM);
     document.getElementById("btn-popout-map")?.classList.toggle("hidden", !isDM);
     document.getElementById("top-popout-group")?.classList.toggle("hidden", !isDM);
+
+    const masterOn = Boolean(this.state.settings?.master_control_active);
+    const topMasterBtn = document.getElementById("btn-top-master-control");
+    if (topMasterBtn) {
+      topMasterBtn.classList.toggle("hidden", !isDM);
+      topMasterBtn.classList.toggle("active", masterOn);
+      topMasterBtn.classList.toggle("master-active-btn", masterOn);
+      topMasterBtn.textContent = masterOn ? "Master Control: ON (Mirroring)" : "Master Control: Off";
+    }
+    const railMasterBtn = document.getElementById("btn-rail-master-control");
+    const railMasterBadge = document.getElementById("rail-master-badge");
+    if (railMasterBtn) {
+      railMasterBtn.classList.toggle("hidden", !isDM);
+      railMasterBtn.classList.toggle("active", masterOn);
+    }
+    if (railMasterBadge) {
+      railMasterBadge.classList.toggle("hidden", !isDM || !masterOn);
+    }
+    const masterBanner = document.getElementById("master-control-banner");
+    if (masterBanner) {
+      masterBanner.classList.toggle("hidden", isDM || !masterOn || this.isPopout);
+    }
+    document.body.classList.toggle("master-locked-player", !isDM && masterOn);
+
     const fogBtn = document.getElementById("btn-top-fog");
     const fogStatusBadge = document.getElementById("rail-fog-status-badge");
     const initBtn = document.getElementById("btn-top-init");
@@ -819,7 +862,13 @@ class TabletopApp {
       case "dice":
         return base + JSON.stringify(s.rolls);
       case "players":
-        return base + JSON.stringify({ p: s.players, a: s.approvals, t: (s.tokens || []).map((x) => [x.id, x.name, x.faction, x.owner_player_id]), st: s.settings });
+        return base + JSON.stringify({
+          p: s.players,
+          a: s.approvals,
+          t: (s.tokens || []).map((x) => [x.id, x.name, x.faction, x.owner_player_id]),
+          st: s.settings,
+          rl: (s.maps || []).filter((m) => m.map_kind === "room").map((m) => [m.id, m.name, m.player_unlocked]),
+        });
       case "settings":
         return base + JSON.stringify(s.settings);
       case "map-builder": {
@@ -829,11 +878,13 @@ class TabletopApp {
           vid: vm?.id || "",
           sync: this.mapCtrl.dmSyncParty,
           pdm: this.mapCtrl.portalDrawMode,
+          ngt: this.mapCtrl.noGoTool,
           m: (s.maps || []).map((m) => ({
             id: m.id,
             name: m.name,
             map_kind: m.map_kind,
             parent_map_id: m.parent_map_id,
+            player_unlocked: !!m.player_unlocked,
             width: m.width,
             height: m.height,
             grid_enabled: m.grid_enabled,
@@ -841,6 +892,8 @@ class TabletopApp {
             grid_opacity: m.grid_opacity,
             snap_to_grid: m.snap_to_grid,
             fog_enabled: m.fog_enabled,
+            no_go_visible_to_players: !!m.no_go_visible_to_players,
+            ng_len: (m.no_go_strokes || []).length,
             portals: m.portals || [],
             decorations: m.decorations || [],
           })),
@@ -856,7 +909,7 @@ class TabletopApp {
           t: (s.tokens || []).filter((t) => t.map_id === s.active_map_id && t.faction !== "player"),
         });
       case "items":
-        return base + JSON.stringify({ it: s.item_templates, p: (s.players || []).map((x) => [x.id, x.name]), sh: (s.shared_inventories || []).map((x) => [x.id, x.name]) });
+        return base + JSON.stringify({ it: s.item_templates, p: (s.players || []).map((x) => [x.id, x.name]), sh: (s.shared_inventories || []).map((x) => [x.id, x.name]), eq: (this.compendium?.equipment || []).length });
       case "fog": {
         const am = this.mapCtrl.getActiveMap();
         return base + JSON.stringify({
@@ -885,7 +938,7 @@ class TabletopApp {
     const sig = this._panelSliceSignature(this.activePanel);
     if (!force && sig === this._lastRenderSigs.panel) return;
 
-    // Never clobber an active form input while DM is typing in Upgrades, Enemy Maker, Map Studio, or Dictionary
+    // Never clobber an active form/search input while typing in any inspector panel!
     const activeEl = document.activeElement;
     const isTypingInPanel =
       !force &&
@@ -896,7 +949,15 @@ class TabletopApp {
     if (this.activePanel === "upgrades" && isTypingInPanel && this.upgradesCtrl.showForm) {
       return;
     }
-    if ((this.activePanel === "enemies" || this.activePanel === "dictionary" || this.activePanel === "map-builder") && isTypingInPanel) {
+    if (
+      (this.activePanel === "enemies" ||
+        this.activePanel === "dictionary" ||
+        this.activePanel === "map-builder" ||
+        this.activePanel === "items" ||
+        this.activePanel === "room-builder" ||
+        this.activePanel === "fog") &&
+      isTypingInPanel
+    ) {
       return;
     }
 

@@ -406,6 +406,10 @@ async def upload_map(
         "decorations": [],
         "markers": [],
         "annotations": [],
+        "player_unlocked": kind != "room",
+        "no_go_strokes": [],
+        "no_go_redo": [],
+        "no_go_visible_to_players": False,
     }
     manager.state["maps"].append(new_map)
     if activate:
@@ -517,6 +521,10 @@ async def crop_room_from_big_map(
         "decorations": [],
         "markers": [],
         "annotations": [],
+        "player_unlocked": False,
+        "no_go_strokes": [],
+        "no_go_redo": [],
+        "no_go_visible_to_players": False,
     }
     manager.state["maps"].append(new_room)
 

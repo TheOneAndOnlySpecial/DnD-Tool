@@ -185,6 +185,8 @@ export class DictionaryController {
     }
 
     // 5. Equipment
+    const players = this.ctx.getState()?.players || [];
+    const playerOpts = players.map((p) => `<option value="${esc(p.id)}">${esc(p.sheet?.character_name || p.name)}</option>`).join("");
     if (want("equipment")) {
       const list = (comp.equipment || []).filter(
         (e) => this._matches(e.name) || this._matches(e.category) || this._matches(e.subtype) || this._matches(e.stats)
@@ -194,12 +196,15 @@ export class DictionaryController {
         for (const e of list.slice(0, limitInAll)) {
           chunks.push(`
             <div class="dict-card">
-              <div style="display:flex; align-items:center; justify-content:space-between; gap:6px;">
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap;">
                 <div>
                   <span style="font-size:13px;">${esc(e.name)}</span>
                   <span class="badge" style="margin-left:5px;">${esc(e.subtype)}</span>
                 </div>
-                <button type="button" class="btn btn-xs" data-dict-give-eq="${esc(e.name)}" data-help="Add this item directly into the party Bag of Holding.">→ Bag</button>
+                <div style="display:flex; gap:4px; align-items:center;">
+                  <button type="button" class="btn btn-xs" data-dict-give-eq="${esc(e.name)}" data-help="Add this item directly into the party Bag of Holding.">→ Bag</button>
+                  ${players.length ? `<select class="select select-sm" data-dict-give-eq-player="${esc(e.name)}" style="padding:2px 6px; font-size:11px;"><option value="">Give...</option>${playerOpts}</select>` : ""}
+                </div>
               </div>
               <div style="font-size:12px; color:var(--text-secondary); margin-top:4px;">${esc(e.stats)}</div>
               <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">Cost: ${esc(e.cost)} · Weight: ${e.weight} lb</div>
@@ -225,7 +230,10 @@ export class DictionaryController {
                   <span class="badge" style="margin-left:5px;">${esc(it.rarity)}</span>
                   ${it.attunement ? `<span class="badge badge-warning">Attunement</span>` : ""}
                 </div>
-                <button type="button" class="btn btn-primary btn-xs" data-dict-give-magic="${esc(it.name)}" data-help="Send this magic item directly into the party Bag of Holding.">→ Bag</button>
+                <div style="display:flex; gap:4px; align-items:center;">
+                  <button type="button" class="btn btn-primary btn-xs" data-dict-give-magic="${esc(it.name)}" data-help="Send this magic item directly into the party Bag of Holding.">→ Bag</button>
+                  ${players.length ? `<select class="select select-sm" data-dict-give-magic-player="${esc(it.name)}" style="padding:2px 6px; font-size:11px;"><option value="">Give...</option>${playerOpts}</select>` : ""}
+                </div>
               </div>
               <div style="font-size:12px; color:var(--text-secondary); margin-top:4px;">${esc(it.description)}</div>
             </div>
@@ -411,6 +419,52 @@ export class DictionaryController {
             },
           });
           if (res?.ok) this.ctx.showToast(`Sent ${it.name} to Bag of Holding!`, "success");
+        });
+      });
+
+      resultsHost?.querySelectorAll("[data-dict-give-eq-player]").forEach((sel) => {
+        sel.addEventListener("change", async () => {
+          const pid = sel.value;
+          sel.value = "";
+          if (!pid) return;
+          const eq = (comp.equipment || []).find((x) => x.name === sel.dataset.dictGiveEqPlayer);
+          if (!eq) return;
+          const res = await this.ctx.sendAction("add_item", {
+            target_type: "player",
+            target_id: pid,
+            item: {
+              name: eq.name,
+              qty: 1,
+              weight: eq.weight || 0,
+              category: eq.category || "Gear",
+              rarity: "Common",
+              description: eq.stats || "",
+            },
+          });
+          if (res?.ok) this.ctx.showToast(`Assigned ${eq.name} to player!`, "success");
+        });
+      });
+
+      resultsHost?.querySelectorAll("[data-dict-give-magic-player]").forEach((sel) => {
+        sel.addEventListener("change", async () => {
+          const pid = sel.value;
+          sel.value = "";
+          if (!pid) return;
+          const it = (comp.magic_items || []).find((x) => x.name === sel.dataset.dictGiveMagicPlayer);
+          if (!it) return;
+          const res = await this.ctx.sendAction("add_item", {
+            target_type: "player",
+            target_id: pid,
+            item: {
+              name: it.name,
+              qty: 1,
+              weight: it.weight || 0,
+              category: it.category || "Magic Item",
+              rarity: it.rarity || "Uncommon",
+              description: it.description || "",
+            },
+          });
+          if (res?.ok) this.ctx.showToast(`Assigned ${it.name} to player!`, "success");
         });
       });
     };

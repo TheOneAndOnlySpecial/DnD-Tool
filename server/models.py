@@ -51,6 +51,10 @@ SKILL_LIST: list[tuple[str, str, str]] = [
 ]
 
 CONDITIONS = [
+    "On Fire",
+    "Frozen",
+    "Poisoned",
+    "Bleeding",
     "Blinded",
     "Charmed",
     "Concentrating",
@@ -62,11 +66,14 @@ CONDITIONS = [
     "Invisible",
     "Paralyzed",
     "Petrified",
-    "Poisoned",
     "Prone",
     "Restrained",
     "Stunned",
     "Unconscious",
+    "Blessed",
+    "Hasted",
+    "Cursed",
+    "Slowed",
 ]
 
 
@@ -86,6 +93,7 @@ def default_settings(dm_pin: str = "1234") -> dict[str, Any]:
         "max_players": 10,
         "map_visible_to_players": True,
         "freeze_all_tokens": False,
+        "master_control_active": False,
         "enemy_hp_visibility": "status",  # "hidden" | "status" | "exact"
         "show_enemy_names": True,
         "allow_player_trading": True,

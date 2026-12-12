@@ -33,6 +33,10 @@ export const SKILL_DEFS = [
 ];
 
 export const CONDITIONS = [
+  "On Fire",
+  "Frozen",
+  "Poisoned",
+  "Bleeding",
   "Blinded",
   "Charmed",
   "Concentrating",
@@ -44,11 +48,14 @@ export const CONDITIONS = [
   "Invisible",
   "Paralyzed",
   "Petrified",
-  "Poisoned",
   "Prone",
   "Restrained",
   "Stunned",
   "Unconscious",
+  "Blessed",
+  "Hasted",
+  "Cursed",
+  "Slowed",
 ];
 
 export function esc(str) {

@@ -1719,6 +1719,32 @@ body.popout-mode #map-nav-breadcrumb { display: none !important; }
   line-height: 1.15;
 }
 
+/* DM Master Control Lockout & Screen Mirror */
+.master-control-banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 14px;
+  font-size: 12px;
+  background: linear-gradient(90deg, rgba(180, 83, 9, 0.28), rgba(217, 119, 6, 0.22), rgba(180, 83, 9, 0.28));
+  border-bottom: 1px solid rgba(245, 158, 11, 0.45);
+  color: var(--text-primary);
+  text-align: center;
+  z-index: 26;
+}
+
+.btn.master-active-btn {
+  background: linear-gradient(135deg, #b45309, #d97706);
+  border-color: #f59e0b;
+  color: #ffffff;
+}
+
+body.master-locked-player #map-canvas {
+  cursor: not-allowed !important;
+}
+
 @media (max-width: 900px) {
   .lobby-grid { grid-template-columns: 1fr; }
   .map-hint-pill { display: none; }

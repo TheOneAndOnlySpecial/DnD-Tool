@@ -345,13 +345,52 @@ export class InventoryController {
   }
 
   openAddItemModal(targetType, targetId, title, isDM) {
+    const comp = this.ctx.getCompendium?.() || {};
+    const compItems = [
+      ...(comp.equipment || []).map((e) => ({
+        key: `eq:${e.name}`,
+        name: e.name,
+        weight: Number(e.weight || 0),
+        category: e.category || "Gear",
+        rarity: "Common",
+        description: e.stats || "",
+        tag: `${e.subtype || e.category}${e.cost ? ` · ${e.cost}` : ""}`,
+      })),
+      ...(comp.magic_items || []).map((m) => ({
+        key: `mag:${m.name}`,
+        name: m.name,
+        weight: Number(m.weight || 0),
+        category: m.category === "Weapon" || m.category === "Armor" || m.category === "Consumable" ? m.category : "Magic Item",
+        rarity: m.rarity || "Uncommon",
+        description: m.description || "",
+        tag: `${m.rarity || "Magic"} · ${m.category || "Wondrous"}`,
+      })),
+    ];
+
     this.ctx.openModal(
       title,
       `<form id="add-item-form" class="form-stack">
+        ${
+          compItems.length
+            ? `<div style="padding:9px; border-radius:9px; background:var(--bg-input); border:1px solid var(--border); display:flex; flex-direction:column; gap:6px;">
+                <label class="field-label" style="margin:0;">Autofill from 5e Items Compendium (${compItems.length} Basic &amp; Magic Items)</label>
+                <input id="it-comp-search" class="input input-sm" placeholder="Filter by item name or type (e.g. Longsword, Shield, Potion, Rope)..." />
+                <div style="display:flex; gap:6px;">
+                  <select id="it-comp-select" class="select select-sm" style="flex:1;">
+                    <option value="">Choose a known 5e item to autofill...</option>
+                    ${compItems
+                      .map((it) => `<option value="${esc(it.key)}">${esc(it.name)} (${esc(it.tag)} · ${it.weight} lb)</option>`)
+                      .join("")}
+                  </select>
+                  <button type="button" class="btn btn-xs" id="btn-it-comp-fill">Autofill</button>
+                </div>
+              </div>`
+            : ""
+        }
         <div><label class="field-label">Item Name</label><input id="it-name" class="input" style="width:100%" placeholder="e.g. +1 Longsword, Healing Potion" required autofocus /></div>
         <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px;">
           <div><label class="field-label">Qty</label><input id="it-qty" class="input mono" type="number" min="1" value="1" style="width:100%" /></div>
-          <div><label class="field-label">Weight (lb)</label><input id="it-wt" class="input mono" type="number" step="0.5" min="0" value="1" style="width:100%" /></div>
+          <div><label class="field-label">Weight (lb)</label><input id="it-wt" class="input mono" type="number" step="0.25" min="0" value="1" style="width:100%" /></div>
           <div><label class="field-label">Category</label><select id="it-cat" class="select" style="width:100%"><option>Gear</option><option>Weapon</option><option>Armor</option><option>Consumable</option><option>Magic Item</option><option>Treasure</option></select></div>
         </div>
         <div><label class="field-label">Description</label><textarea id="it-desc" class="textarea" rows="2"></textarea></div>
@@ -369,6 +408,39 @@ export class InventoryController {
         </div>
       </form>`,
       (root) => {
+        let selectedRarity = "Common";
+        const searchEl = root.querySelector("#it-comp-search");
+        const selEl = root.querySelector("#it-comp-select");
+        searchEl?.addEventListener("input", () => {
+          const q = searchEl.value.trim().toLowerCase();
+          const list = q
+            ? compItems.filter(
+                (it) =>
+                  it.name.toLowerCase().includes(q) ||
+                  it.category.toLowerCase().includes(q) ||
+                  it.tag.toLowerCase().includes(q) ||
+                  it.description.toLowerCase().includes(q)
+              )
+            : compItems;
+          selEl.innerHTML =
+            `<option value="">Choose a known 5e item to autofill...</option>` +
+            list.map((it) => `<option value="${esc(it.key)}">${esc(it.name)} (${esc(it.tag)} · ${it.weight} lb)</option>`).join("");
+        });
+        const applyFill = () => {
+          const it = compItems.find((x) => x.key === selEl?.value);
+          if (!it) return;
+          root.querySelector("#it-name").value = it.name;
+          root.querySelector("#it-wt").value = it.weight;
+          const catEl = root.querySelector("#it-cat");
+          if (catEl && [...catEl.options].some((o) => o.value === it.category)) {
+            catEl.value = it.category;
+          }
+          root.querySelector("#it-desc").value = it.description;
+          selectedRarity = it.rarity || "Common";
+        };
+        root.querySelector("#btn-it-comp-fill")?.addEventListener("click", applyFill);
+        selEl?.addEventListener("change", applyFill);
+
         root.querySelector("#modal-cancel").addEventListener("click", () => this.ctx.closeModal());
         root.querySelector("#add-item-form").addEventListener("submit", async (e) => {
           e.preventDefault();
@@ -380,7 +452,7 @@ export class InventoryController {
               qty: Math.max(1, Number(root.querySelector("#it-qty").value) || 1),
               weight: Math.max(0, Number(root.querySelector("#it-wt").value) || 0),
               category: root.querySelector("#it-cat").value,
-              rarity: "Common",
+              rarity: selectedRarity,
               description: root.querySelector("#it-desc").value.trim(),
               unidentified: root.querySelector("#it-unid")?.checked || false,
               hidden: root.querySelector("#it-hid")?.checked || false,
