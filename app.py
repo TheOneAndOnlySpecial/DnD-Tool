@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import threading
+import webbrowser
 
 import uvicorn
 
@@ -20,6 +22,11 @@ def main() -> None:
         "--pin",
         default=os.environ.get("DND_DM_PIN", "1234"),
         help="DM passcode for entering DM Mode (default: 1234)",
+    )
+    parser.add_argument(
+        "--open",
+        action="store_true",
+        help="Automatically open the DM browser tab after starting",
     )
     args = parser.parse_args()
 
@@ -43,6 +50,9 @@ def main() -> None:
     print("       Press Ctrl+C to stop (campaign auto-saves to SQLite).")
     print("=" * 62 + "\n")
     sys.stdout.flush()
+
+    if args.open:
+        threading.Timer(1.2, lambda: webbrowser.open(f"http://localhost:{args.port}")).start()
 
     uvicorn.run(
         "server.main:app",
