@@ -1522,6 +1522,100 @@ body.role-player #dm-status-bar {
   color: var(--text-primary);
 }
 
+/* Fog of War Studio Tool Grid */
+.fog-tool-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.fog-tool-btn {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 7px;
+  padding: 7px 9px !important;
+  text-align: left;
+}
+.fog-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+.fog-dot.reveal { background: #22c55e; }
+.fog-dot.hide { background: #ef4444; }
+.fog-dot.nav { background: #60a5fa; }
+
+/* DnD Dictionary Cards */
+.dict-cat-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.dict-section-title {
+  font-size: 11.5px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  padding: 4px 2px 0;
+}
+.dict-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+}
+.dict-monster-card {
+  background: var(--grad-upgrade);
+  border-color: var(--border-strong);
+}
+.dict-bullets {
+  margin: 6px 0 0 16px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* Pop-Out Second-Screen Battle Map Window */
+body.popout-mode #side-toolbar,
+body.popout-mode #dm-status-bar,
+body.popout-mode #side-panel,
+body.popout-mode #preview-banner,
+body.popout-mode #dm-approval-bar,
+body.popout-mode #fog-subbar,
+body.popout-mode #map-hint-pill,
+body.popout-mode #token-quickbar {
+  display: none !important;
+}
+body.popout-mode #app-view,
+body.popout-mode .workspace-main,
+body.popout-mode .workspace-stage {
+  width: 100vw;
+  height: 100vh;
+}
+.popout-hud {
+  position: absolute;
+  bottom: 10px;
+  right: 10px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-panel-glass);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--specular), var(--shadow-md);
+  backdrop-filter: blur(14px);
+  opacity: 0.48;
+  transition: opacity 0.18s ease;
+}
+.popout-hud:hover { opacity: 1; }
+
 @media (max-width: 900px) {
   .lobby-grid { grid-template-columns: 1fr; }
   .map-hint-pill { display: none; }

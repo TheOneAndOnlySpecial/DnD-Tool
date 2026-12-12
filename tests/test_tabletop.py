@@ -773,6 +773,138 @@ class TabletopEndToEndTest(unittest.TestCase):
             ws_p1.close()
             ws_dm.close()
 
+    def test_r_markers_annotations_fog_tools_and_dictionary(self):
+        """Test room-linked markers, annotations with above_fog & hidden filtering, fog polygon/box/redo/texture, and full DnD Dictionary compendium."""
+        # 1. Expanded SRD Compendium returns full DnD Dictionary categories
+        code, comp = http_json("GET", "/api/srd/compendium")
+        self.assertEqual(code, 200)
+        for key in ("monsters", "spells", "conditions", "combat_rules", "equipment", "magic_items", "classes", "skills"):
+            self.assertIn(key, comp)
+            self.assertGreaterEqual(len(comp[key]), 12, f"Expected rich offline data in {key}")
+
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        dm_tok = dm_auth["token"]
+        http_json("POST", "/api/demo/populate", {}, headers={"X-DM-Token": dm_tok})
+        _, lobby = http_json("GET", "/api/lobby")
+        p1_id = lobby["players"][0]["id"]
+        _, p1_auth = http_json("POST", "/api/auth/player", {"player_id": p1_id})
+
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_tok}", timeout=5)
+        ws_p1 = websocket.create_connection(
+            f"{WS_URL}?role=player&player_id={p1_id}&token={p1_auth['token']}", timeout=5
+        )
+        try:
+            dm_st = ws_recv_until(ws_dm, "state")["data"]
+            ws_recv_until(ws_p1, "state")
+            active_mid = dm_st["active_map_id"]
+
+            # 2. Fog of War: texture intensity, rect box, polygon, undo & redo
+            ack_tex, st_tex = ws_call(ws_dm, "ft1", "update_map", {"map_id": active_mid, "fog_enabled": True, "fog_texture_opacity": 0.8})
+            self.assertTrue(ack_tex["ok"])
+            m_tex = next(m for m in st_tex["maps"] if m["id"] == active_mid)
+            self.assertEqual(m_tex["fog_texture_opacity"], 0.8)
+
+            ack_box, _ = ws_call(ws_dm, "ft2", "fog_stroke", {"map_id": active_mid, "op": "stroke", "mode": "reveal", "shape": "rect", "x": 100, "y": 100, "w": 220, "h": 160, "feather": 40})
+            self.assertTrue(ack_box["ok"])
+            ack_poly, st_poly = ws_call(
+                ws_dm,
+                "ft3",
+                "fog_stroke",
+                {"map_id": active_mid, "op": "stroke", "mode": "hide", "shape": "polygon", "feather": 25, "points": [[120, 120], [260, 130], [240, 260], [110, 230]]},
+            )
+            self.assertTrue(ack_poly["ok"])
+            m_poly = next(m for m in st_poly["maps"] if m["id"] == active_mid)
+            self.assertEqual(m_poly["fog_strokes"][-1]["shape"], "polygon")
+
+            ack_u, st_u = ws_call(ws_dm, "ft4", "fog_stroke", {"map_id": active_mid, "op": "undo"})
+            self.assertTrue(ack_u["ok"])
+            m_u = next(m for m in st_u["maps"] if m["id"] == active_mid)
+            self.assertEqual(len(m_u["fog_redo"]), 1)
+
+            ack_r, st_r = ws_call(ws_dm, "ft5", "fog_stroke", {"map_id": active_mid, "op": "redo"})
+            self.assertTrue(ack_r["ok"])
+            m_r = next(m for m in st_r["maps"] if m["id"] == active_mid)
+            self.assertEqual(len(m_r["fog_redo"]), 0)
+            self.assertEqual(m_r["fog_strokes"][-1]["shape"], "polygon")
+
+            # 3. Room-Linked Markers (above_fog toggle + DM notes stripped for players + hidden stripped)
+            ack_m1, _ = ws_call(
+                ws_dm,
+                "mk1",
+                "add_map_marker",
+                {
+                    "map_id": active_mid,
+                    "label": "Tavern Cellar Hatch",
+                    "icon": "door",
+                    "linked_room_type": "saved_room",
+                    "linked_room_id": "room_bridge_ambush",
+                    "above_fog": True,
+                    "hidden": False,
+                    "notes": "Secret DM trap DC 15",
+                    "x": 320,
+                    "y": 240,
+                },
+            )
+            self.assertTrue(ack_m1["ok"])
+            mk1_id = ack_m1["marker"]["id"]
+
+            ack_m2, _ = ws_call(
+                ws_dm,
+                "mk2",
+                "add_map_marker",
+                {"map_id": active_mid, "label": "DM Secret Trigger", "above_fog": False, "hidden": True, "x": 450, "y": 300},
+            )
+            self.assertTrue(ack_m2["ok"])
+
+            # 4. Map Annotations (above_fog toggle + hidden stripped for players)
+            ack_a1, _ = ws_call(
+                ws_dm,
+                "an1",
+                "add_map_annotation",
+                {"map_id": active_mid, "kind": "text", "text": "Difficult Terrain", "above_fog": True, "hidden": False, "x": 360, "y": 340},
+            )
+            self.assertTrue(ack_a1["ok"])
+            an1_id = ack_a1["annotation"]["id"]
+
+            ack_a2, _ = ws_call(
+                ws_dm,
+                "an2",
+                "add_map_annotation",
+                {"map_id": active_mid, "kind": "arrow", "points": [[100, 100], [220, 220]], "above_fog": False, "hidden": True},
+            )
+            self.assertTrue(ack_a2["ok"])
+
+            # Drain player state & verify filtering!
+            p_st = None
+            for _ in range(12):
+                ws_p1.settimeout(0.3)
+                try:
+                    fr = json.loads(ws_p1.recv())
+                    if fr.get("type") == "state":
+                        p_st = fr["data"]
+                except Exception:
+                    break
+            ws_p1.settimeout(5)
+            p_map = p_st["maps"][0]
+            self.assertEqual(len(p_map["markers"]), 1)
+            self.assertEqual(p_map["markers"][0]["id"], mk1_id)
+            self.assertTrue(p_map["markers"][0]["above_fog"])
+            self.assertNotIn("notes", p_map["markers"][0])
+            self.assertEqual(len(p_map["annotations"]), 1)
+            self.assertEqual(p_map["annotations"][0]["id"], an1_id)
+            self.assertTrue(p_map["annotations"][0]["above_fog"])
+
+            # Toggle marker & annotation to under-fog (obstructed)
+            ack_mu, _ = ws_call(ws_dm, "mk3", "update_map_marker", {"map_id": active_mid, "marker_id": mk1_id, "above_fog": False})
+            self.assertTrue(ack_mu["ok"])
+            self.assertFalse(ack_mu["marker"]["above_fog"])
+            ack_au, _ = ws_call(ws_dm, "an3", "update_map_annotation", {"map_id": active_mid, "annotation_id": an1_id, "above_fog": False})
+            self.assertTrue(ack_au["ok"])
+            self.assertFalse(ack_au["annotation"]["above_fog"])
+        finally:
+            ws_p1.close()
+            ws_dm.close()
+
 
 if __name__ == "__main__":
     unittest.main()

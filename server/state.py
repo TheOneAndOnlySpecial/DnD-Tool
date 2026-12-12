@@ -457,6 +457,18 @@ class CampaignManager:
                     for z in m_copy["zones"]
                     if z.get("revealed")
                 ]
+            # Filter markers (strip hidden DM-only markers and private DM notes)
+            m_copy["markers"] = [
+                {k: v for k, v in mk.items() if k != "notes"}
+                for mk in (m_copy.get("markers") or [])
+                if not mk.get("hidden")
+            ]
+            # Filter annotations (strip hidden DM-only annotations)
+            m_copy["annotations"] = [
+                ann
+                for ann in (m_copy.get("annotations") or [])
+                if not ann.get("hidden")
+            ]
             maps_out = [m_copy]
         else:
             maps_out = []
@@ -978,11 +990,15 @@ class CampaignManager:
                     "snap_to_grid",
                     "fog_enabled",
                     "fog_default_hidden",
+                    "fog_texture_opacity",
                     "exploration_mode",
                 )
                 for f in allowed_fields:
                     if f in payload:
-                        m[f] = payload[f]
+                        if f == "fog_texture_opacity":
+                            m[f] = max(0.0, min(1.0, round(float(payload[f]), 2)))
+                        else:
+                            m[f] = payload[f]
                 self.save()
                 await self.broadcast_state()
                 return {"ok": True}
@@ -1013,43 +1029,205 @@ class CampaignManager:
                 if op == "reveal_all":
                     m["fog_default_hidden"] = False
                     m["fog_strokes"] = []
+                    m["fog_redo"] = []
                 elif op == "cover_all":
                     m["fog_default_hidden"] = True
                     m["fog_strokes"] = []
+                    m["fog_redo"] = []
                 elif op == "undo":
                     if m.get("fog_strokes"):
-                        m["fog_strokes"].pop()
+                        popped = m["fog_strokes"].pop()
+                        m.setdefault("fog_redo", []).append(popped)
+                elif op == "redo":
+                    if m.get("fog_redo"):
+                        restored = m["fog_redo"].pop()
+                        m.setdefault("fog_strokes", []).append(restored)
                 else:
                     shape = str(payload.get("shape") or "circle")
                     feather = max(0.0, min(100.0, round(float(payload.get("feather", 0) or 0), 1)))
-                    if shape == "path":
+                    mode = "hide" if payload.get("mode") == "hide" else "reveal"
+                    if shape in ("path", "polygon"):
                         raw_pts = payload.get("points") or []
                         pts = [
                             [round(float(pt[0]), 1), round(float(pt[1]), 1)]
                             for pt in raw_pts[:600]
                             if isinstance(pt, (list, tuple)) and len(pt) >= 2
                         ]
-                        if pts:
+                        min_pts = 3 if shape == "polygon" else 1
+                        if len(pts) >= min_pts:
                             stroke = {
-                                "mode": "hide" if payload.get("mode") == "hide" else "reveal",
-                                "shape": "path",
+                                "mode": mode,
+                                "shape": shape,
                                 "r": max(10.0, min(400.0, round(float(payload.get("r", 90)), 1))),
                                 "feather": feather,
                                 "points": pts,
                             }
                             m.setdefault("fog_strokes", []).append(stroke)
+                            m["fog_redo"] = []
                     else:
                         stroke = {
-                            "mode": "hide" if payload.get("mode") == "hide" else "reveal",
+                            "mode": mode,
                             "shape": "rect" if shape == "rect" else "circle",
                             "x": round(float(payload.get("x", 0)), 1),
                             "y": round(float(payload.get("y", 0)), 1),
-                            "r": max(10.0, min(400.0, round(float(payload.get("r", 90)), 1))),
+                            "r": max(10.0, min(600.0, round(float(payload.get("r", 90)), 1))),
                             "feather": feather,
                             "w": round(float(payload.get("w", 0)), 1),
                             "h": round(float(payload.get("h", 0)), 1),
                         }
                         m.setdefault("fog_strokes", []).append(stroke)
+                        m["fog_redo"] = []
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            # --- Room-Linked Map Markers (DM only) ---
+            if action == "add_map_marker":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can place map markers."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                link_type = str(payload.get("linked_room_type") or "none")
+                if link_type not in ("none", "zone", "saved_room"):
+                    link_type = "none"
+                link_id = payload.get("linked_room_id") or None
+                link_name = str(payload.get("linked_room_name") or "").strip()
+                if link_type == "zone" and link_id and not link_name:
+                    z = next((zn for zn in (m.get("zones") or []) if zn["id"] == link_id), None)
+                    if z:
+                        link_name = z.get("name", "")
+                elif link_type == "saved_room" and link_id and not link_name:
+                    rm = next((r for r in self.state.get("saved_rooms", []) if r["id"] == link_id), None)
+                    if rm:
+                        link_name = rm.get("name", "")
+                marker = {
+                    "id": new_id("mrk"),
+                    "label": str(payload.get("label") or link_name or "Room Marker").strip()[:64],
+                    "icon": str(payload.get("icon") or "door")[:20],
+                    "color": str(payload.get("color") or "#f59e0b")[:24],
+                    "x": round(float(payload.get("x", m["width"] / 2)), 1),
+                    "y": round(float(payload.get("y", m["height"] / 2)), 1),
+                    "linked_room_type": link_type,
+                    "linked_room_id": link_id,
+                    "linked_room_name": link_name[:64],
+                    "above_fog": bool(payload.get("above_fog", True)),
+                    "hidden": bool(payload.get("hidden", False)),
+                    "notes": str(payload.get("notes") or "")[:600],
+                }
+                m.setdefault("markers", []).append(marker)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "marker": marker}
+
+            if action == "update_map_marker":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can update map markers."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                mk = next((x for x in (m.get("markers") or []) if x["id"] == payload.get("marker_id")), None)
+                if not mk:
+                    return {"ok": False, "error": "Marker not found."}
+                for f in ("label", "icon", "color", "linked_room_type", "linked_room_id", "linked_room_name", "above_fog", "hidden", "notes"):
+                    if f in payload:
+                        mk[f] = payload[f]
+                if "x" in payload and payload["x"] is not None:
+                    mk["x"] = round(float(payload["x"]), 1)
+                if "y" in payload and payload["y"] is not None:
+                    mk["y"] = round(float(payload["y"]), 1)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "marker": mk}
+
+            if action == "delete_map_marker":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can delete map markers."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                mk_id = payload.get("marker_id")
+                m["markers"] = [x for x in (m.get("markers") or []) if x["id"] != mk_id]
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            # --- Map Annotations (DM only) ---
+            if action == "add_map_annotation":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can add map annotations."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                kind = str(payload.get("kind") or "text")
+                if kind not in ("text", "freehand", "arrow", "box"):
+                    kind = "text"
+                raw_pts = payload.get("points") or []
+                pts = [
+                    [round(float(pt[0]), 1), round(float(pt[1]), 1)]
+                    for pt in raw_pts[:600]
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2
+                ]
+                ann = {
+                    "id": new_id("ann"),
+                    "kind": kind,
+                    "text": str(payload.get("text") or "").strip()[:300],
+                    "x": round(float(payload.get("x", m["width"] / 2)), 1),
+                    "y": round(float(payload.get("y", m["height"] / 2)), 1),
+                    "w": round(float(payload.get("w", 0)), 1),
+                    "h": round(float(payload.get("h", 0)), 1),
+                    "points": pts,
+                    "color": str(payload.get("color") or "#f8fafc")[:24],
+                    "font_size": max(10, min(32, int(payload.get("font_size") or 14))),
+                    "above_fog": bool(payload.get("above_fog", False)),
+                    "hidden": bool(payload.get("hidden", False)),
+                }
+                m.setdefault("annotations", []).append(ann)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "annotation": ann}
+
+            if action == "update_map_annotation":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can update map annotations."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                ann = next((x for x in (m.get("annotations") or []) if x["id"] == payload.get("annotation_id")), None)
+                if not ann:
+                    return {"ok": False, "error": "Annotation not found."}
+                for f in ("text", "color", "above_fog", "hidden"):
+                    if f in payload:
+                        ann[f] = payload[f]
+                if "font_size" in payload and payload["font_size"] is not None:
+                    ann["font_size"] = max(10, min(32, int(payload["font_size"])))
+                if "x" in payload and payload["x"] is not None:
+                    ann["x"] = round(float(payload["x"]), 1)
+                if "y" in payload and payload["y"] is not None:
+                    ann["y"] = round(float(payload["y"]), 1)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "annotation": ann}
+
+            if action == "delete_map_annotation":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can delete map annotations."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                ann_id = payload.get("annotation_id")
+                m["annotations"] = [x for x in (m.get("annotations") or []) if x["id"] != ann_id]
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "clear_map_annotations":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can clear map annotations."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                m["annotations"] = []
                 self.save()
                 await self.broadcast_state()
                 return {"ok": True}

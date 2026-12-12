@@ -317,9 +317,417 @@ SRD_SPELLS: list[dict[str, Any]] = [
     _sp("Wish", 9, "Conjuration", "1 Action", "Self", "Instantaneous", "Duplicate any 8th-level or lower spell, or reshape reality with DM approval."),
 ]
 
+SRD_CONDITIONS: list[dict[str, Any]] = [
+    {
+        "name": "Blinded",
+        "summary": "Can't see; automatically fails sight-based checks.",
+        "bullets": [
+            "Automatically fails any ability check that requires sight.",
+            "Attack rolls against the creature have Advantage.",
+            "The creature's own attack rolls have Disadvantage.",
+        ],
+    },
+    {
+        "name": "Charmed",
+        "summary": "Can't attack the charmer; charmer has social advantage.",
+        "bullets": [
+            "Can't attack the charmer or target the charmer with harmful abilities or magical effects.",
+            "The charmer has Advantage on any ability check to interact socially with the creature.",
+        ],
+    },
+    {
+        "name": "Deafened",
+        "summary": "Can't hear; automatically fails hearing-based checks.",
+        "bullets": [
+            "Can't hear and automatically fails any ability check that requires hearing.",
+        ],
+    },
+    {
+        "name": "Exhaustion",
+        "summary": "Cumulative 6-level penalty from fatigue, starvation, or harsh conditions.",
+        "bullets": [
+            "Level 1: Disadvantage on ability checks.",
+            "Level 2: Speed halved.",
+            "Level 3: Disadvantage on attack rolls and saving throws.",
+            "Level 4: Hit point maximum halved.",
+            "Level 5: Speed reduced to 0.",
+            "Level 6: Death. A Long Rest reduces exhaustion by 1 level (with food & water).",
+        ],
+    },
+    {
+        "name": "Frightened",
+        "summary": "Disadvantage while source of fear is in sight; can't move closer.",
+        "bullets": [
+            "Disadvantage on ability checks and attack rolls while the source of fear is within line of sight.",
+            "Can't willingly move closer to the source of its fear.",
+        ],
+    },
+    {
+        "name": "Grappled",
+        "summary": "Speed becomes 0 while held by a grappler.",
+        "bullets": [
+            "Speed becomes 0 and can't benefit from any bonus to speed.",
+            "Ends if the grappler is Incapacitated or if an effect moves the grappled creature out of reach.",
+        ],
+    },
+    {
+        "name": "Incapacitated",
+        "summary": "Can't take actions or reactions.",
+        "bullets": [
+            "An incapacitated creature can't take actions or reactions (and automatically loses Concentration).",
+        ],
+    },
+    {
+        "name": "Invisible",
+        "summary": "Impossible to see without magic or special senses.",
+        "bullets": [
+            "Considered heavily obscured for hiding; location can still be detected by noise or tracks.",
+            "Attack rolls against the creature have Disadvantage.",
+            "The creature's own attack rolls have Advantage.",
+        ],
+    },
+    {
+        "name": "Paralyzed",
+        "summary": "Frozen solid; auto-fails STR/DEX saves; melee hits auto-crit.",
+        "bullets": [
+            "Incapacitated and can't move or speak.",
+            "Automatically fails Strength and Dexterity saving throws.",
+            "Attack rolls against the creature have Advantage.",
+            "Any attack that hits from within 5 feet is an automatic Critical Hit.",
+        ],
+    },
+    {
+        "name": "Petrified",
+        "summary": "Turned to solid inanimate stone; weight x10.",
+        "bullets": [
+            "Incapacitated, can't move or speak, unaware of surroundings; auto-fails STR and DEX saves.",
+            "Attack rolls against the creature have Advantage.",
+            "Resistance to all damage; immune to poison and disease.",
+        ],
+    },
+    {
+        "name": "Poisoned",
+        "summary": "Disadvantage on attack rolls and ability checks.",
+        "bullets": [
+            "A poisoned creature has Disadvantage on attack rolls and ability checks.",
+        ],
+    },
+    {
+        "name": "Prone",
+        "summary": "Crawling on the ground; melee hits have advantage, ranged have disadvantage.",
+        "bullets": [
+            "Only movement option is to crawl (costs 1 extra ft per ft moved) unless standing up (costs half your speed).",
+            "The creature has Disadvantage on attack rolls.",
+            "Attack rolls within 5 ft have Advantage; attacks from >5 ft away have Disadvantage.",
+        ],
+    },
+    {
+        "name": "Restrained",
+        "summary": "Pinned in place; speed 0; disadvantage on attacks and DEX saves.",
+        "bullets": [
+            "Speed becomes 0 and can't benefit from speed bonuses.",
+            "Attack rolls against the creature have Advantage; its own attacks have Disadvantage.",
+            "Disadvantage on Dexterity saving throws.",
+        ],
+    },
+    {
+        "name": "Stunned",
+        "summary": "Incapacitated, can't move, auto-fails STR/DEX saves.",
+        "bullets": [
+            "Incapacitated, can't move, and can speak only falteringly.",
+            "Automatically fails Strength and Dexterity saving throws.",
+            "Attack rolls against the creature have Advantage.",
+        ],
+    },
+    {
+        "name": "Unconscious",
+        "summary": "Knocked out, drops everything, falls prone; melee hits auto-crit.",
+        "bullets": [
+            "Incapacitated, can't move or speak, unaware of surroundings; drops held items and falls Prone.",
+            "Automatically fails Strength and Dexterity saving throws.",
+            "Attack rolls have Advantage; any hit within 5 feet is an automatic Critical Hit.",
+        ],
+    },
+]
+
+SRD_COMBAT_RULES: list[dict[str, Any]] = [
+    {
+        "name": "Turn Economy",
+        "category": "Combat Flow",
+        "summary": "Each turn you get Movement + 1 Action + 1 Bonus Action (if eligible) + 1 Free Object Interaction, plus 1 Reaction per round.",
+        "bullets": [
+            "Movement can be split before and after your Action.",
+            "Difficult Terrain costs 2 ft of movement for every 1 ft moved.",
+            "Standing up from Prone costs half of your total movement speed.",
+            "Reactions reset at the start of your next turn.",
+        ],
+    },
+    {
+        "name": "Actions in Combat",
+        "category": "Actions",
+        "summary": "Standard actions every character and monster can take.",
+        "bullets": [
+            "Attack: Make 1 melee or ranged weapon attack (more with Extra Attack / Multiattack).",
+            "Cast a Spell: Cast a spell with a casting time of 1 Action.",
+            "Dash: Gain extra movement equal to your speed for this turn.",
+            "Disengage: Your movement doesn't provoke Opportunity Attacks for the rest of the turn.",
+            "Dodge: Until your next turn, attacks against you have Disadvantage and you have Advantage on DEX saves.",
+            "Help: Grant an ally Advantage on their next ability check or next attack roll against a foe within 5 ft.",
+            "Hide: Make a Dexterity (Stealth) check to become unseen/unheard.",
+            "Ready: Prepare a trigger + Action (uses your Reaction when triggered; Readied spells require Concentration).",
+            "Search: Make a Wisdom (Perception) or Intelligence (Investigation) check.",
+            "Use an Object: Drink a potion, pull a lever, open a stuck door, or activate an item.",
+        ],
+    },
+    {
+        "name": "Advantage & Disadvantage",
+        "category": "Core Mechanics",
+        "summary": "Roll 2d20 and take the higher (Advantage) or lower (Disadvantage).",
+        "bullets": [
+            "Multiple sources of Advantage or Disadvantage never stack (always 2d20).",
+            "If you have ANY source of both Advantage and Disadvantage, they cancel out completely.",
+            "For Passive checks (e.g. Passive Perception), Advantage adds +5 and Disadvantage subtracts -5.",
+        ],
+    },
+    {
+        "name": "Cover Rules",
+        "category": "Positioning",
+        "summary": "Obstacles grant AC and Dexterity saving throw bonuses.",
+        "bullets": [
+            "Half Cover (+2 AC and +2 DEX saves): Low wall, furniture, creatures, narrow tree trunk.",
+            "Three-Quarters Cover (+5 AC and +5 DEX saves): Portcullis, arrow slit, thick tree trunk.",
+            "Total Cover: Can't be targeted directly by attacks or most spells (area effects may still wrap around).",
+        ],
+    },
+    {
+        "name": "Critical Hits & Natural 1s",
+        "category": "Combat Flow",
+        "summary": "Natural 20 on an attack roll always hits and doubles all damage dice.",
+        "bullets": [
+            "Roll ALL attack damage dice twice (including Sneak Attack, Divine Smite, Hunter's Mark), then add static modifiers once.",
+            "Natural 1 on an attack roll always misses regardless of modifiers.",
+            "Natural 20 / 1 do NOT auto-succeed/fail on ability checks or saving throws (except Death Saves).",
+        ],
+    },
+    {
+        "name": "Opportunity Attacks",
+        "category": "Reactions",
+        "summary": "Strike a hostile creature leaving your melee reach without Disengaging.",
+        "bullets": [
+            "Triggered when a hostile creature you can see moves out of your reach using its own movement/action.",
+            "Uses your Reaction to make 1 melee weapon attack just before it leaves reach.",
+            "Forced movement (shoves, Thunderwave, teleportation) does NOT provoke Opportunity Attacks.",
+        ],
+    },
+    {
+        "name": "Grappling & Shoving",
+        "category": "Special Attacks",
+        "summary": "Replaces 1 attack of the Attack action (target at most 1 size larger).",
+        "bullets": [
+            "Grapple: Contested Athletics vs target's Athletics or Acrobatics (target's choice). Success applies Grappled.",
+            "Moving a Grappled Foe: Your speed is halved unless the target is 2+ sizes smaller.",
+            "Shove: Contested Athletics vs target's Athletics or Acrobatics. Success knocks target Prone OR pushes 5 ft away.",
+        ],
+    },
+    {
+        "name": "Two-Weapon Fighting",
+        "category": "Bonus Actions",
+        "summary": "Attack with an off-hand Light melee weapon as a Bonus Action.",
+        "bullets": [
+            "Requires taking the Attack action with a Light melee weapon in one hand and holding another Light melee weapon in the other.",
+            "Do NOT add your ability modifier to the off-hand damage (unless negative or you have the Fighting Style).",
+        ],
+    },
+    {
+        "name": "Concentration",
+        "category": "Spellcasting",
+        "summary": "You can only concentrate on 1 spell at a time.",
+        "bullets": [
+            "When you take damage, make a CON saving throw: DC = 10 or half the damage taken (whichever is higher).",
+            "Casting another concentration spell immediately ends the previous one.",
+            "Being Incapacitated or killed immediately breaks Concentration.",
+        ],
+    },
+    {
+        "name": "Death Saving Throws",
+        "category": "0 HP Rules",
+        "summary": "At 0 HP, roll 1d20 at the start of each turn (no modifiers).",
+        "bullets": [
+            "10 or higher = 1 Success. 9 or lower = 1 Failure. 3 Successes = Stabilized; 3 Failures = Death.",
+            "Natural 20: Immediately regain 1 HP and wake up.",
+            "Natural 1: Counts as 2 Failures.",
+            "Taking damage at 0 HP = 1 Failure (2 Failures if Critical Hit / melee hit within 5 ft).",
+            "Instant Death: Remaining damage after hitting 0 HP >= your Max HP.",
+        ],
+    },
+    {
+        "name": "Short & Long Rests",
+        "category": "Recovery",
+        "summary": "Downtime healing and resource recovery.",
+        "bullets": [
+            "Short Rest (1+ hour): Spend Hit Dice (+ CON mod per die) to heal; Warlocks/Monks/Fighters recover short-rest features.",
+            "Long Rest (8 hours, max 1 per 24h): Regain ALL HP, ALL spell slots, and up to half your max Hit Dice (min 1).",
+        ],
+    },
+    {
+        "name": "Lighting & Vision",
+        "category": "Exploration",
+        "summary": "How light levels affect Perception and attacks.",
+        "bullets": [
+            "Bright Light: Normal vision.",
+            "Dim Light (Lightly Obscured): Disadvantage on sight-based Wisdom (Perception) checks.",
+            "Darkness (Heavily Obscured): Effectively Blinded when trying to see something in darkness.",
+            "Darkvision: Treat Darkness as Dim Light (shades of grey) and Dim Light as Bright Light within range.",
+        ],
+    },
+    {
+        "name": "Falling & Suffocation",
+        "category": "Hazards",
+        "summary": "Gravity and holding breath rules.",
+        "bullets": [
+            "Falling: 1d6 bludgeoning damage per 10 ft fallen (max 20d6) and land Prone if any damage taken.",
+            "Holding Breath: 1 + CON modifier minutes (minimum 30 seconds).",
+            "Suffocating: Survive CON mod rounds (min 1); then drop to 0 HP and dying.",
+        ],
+    },
+    {
+        "name": "Typical Difficulty Classes (DC)",
+        "category": "DM Reference",
+        "summary": "Quick benchmark DCs for ability checks.",
+        "bullets": [
+            "Very Easy: DC 5 · Easy: DC 10 · Medium: DC 15",
+            "Hard: DC 20 · Very Hard: DC 25 · Nearly Impossible: DC 30",
+        ],
+    },
+    {
+        "name": "Creature Sizes & Grid Space",
+        "category": "DM Reference",
+        "summary": "Map footprint per token size (5-ft squares).",
+        "bullets": [
+            "Tiny: 2.5 × 2.5 ft (4 per square) · Small / Medium: 5 × 5 ft (1×1)",
+            "Large: 10 × 10 ft (2×2) · Huge: 15 × 15 ft (3×3) · Gargantuan: 20 × 20 ft+ (4×4)",
+        ],
+    },
+    {
+        "name": "Travel Pace",
+        "category": "Exploration",
+        "summary": "Overland marching speeds per hour and per 8-hour day.",
+        "bullets": [
+            "Fast: 4 mph / 30 miles per day (−5 penalty to Passive Perception).",
+            "Normal: 3 mph / 24 miles per day.",
+            "Slow: 2 mph / 18 miles per day (party can use Stealth).",
+        ],
+    },
+]
+
+SRD_EQUIPMENT: list[dict[str, Any]] = [
+    # Weapons
+    {"name": "Dagger", "category": "Weapon", "subtype": "Simple Melee", "stats": "1d4 piercing · Finesse, Light, Thrown (20/60)", "cost": "2 gp", "weight": 1.0},
+    {"name": "Quarterstaff", "category": "Weapon", "subtype": "Simple Melee", "stats": "1d6 bludgeoning · Versatile (1d8)", "cost": "2 sp", "weight": 4.0},
+    {"name": "Spear", "category": "Weapon", "subtype": "Simple Melee", "stats": "1d6 piercing · Thrown (20/60), Versatile (1d8)", "cost": "1 gp", "weight": 3.0},
+    {"name": "Light Crossbow", "category": "Weapon", "subtype": "Simple Ranged", "stats": "1d8 piercing · Range 80/320, Loading, Two-Handed", "cost": "25 gp", "weight": 5.0},
+    {"name": "Shortbow", "category": "Weapon", "subtype": "Simple Ranged", "stats": "1d6 piercing · Range 80/320, Two-Handed", "cost": "25 gp", "weight": 2.0},
+    {"name": "Greataxe", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d12 slashing · Heavy, Two-Handed", "cost": "30 gp", "weight": 7.0},
+    {"name": "Greatsword", "category": "Weapon", "subtype": "Martial Melee", "stats": "2d6 slashing · Heavy, Two-Handed", "cost": "50 gp", "weight": 6.0},
+    {"name": "Halberd / Glaive", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d10 slashing · Heavy, Reach (10 ft), Two-Handed", "cost": "20 gp", "weight": 6.0},
+    {"name": "Longsword", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d8 slashing · Versatile (1d10)", "cost": "15 gp", "weight": 3.0},
+    {"name": "Rapier", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d8 piercing · Finesse", "cost": "25 gp", "weight": 2.0},
+    {"name": "Scimitar", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d6 slashing · Finesse, Light", "cost": "25 gp", "weight": 3.0},
+    {"name": "Shortsword", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d6 piercing · Finesse, Light", "cost": "10 gp", "weight": 2.0},
+    {"name": "Warhammer", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d8 bludgeoning · Versatile (1d10)", "cost": "15 gp", "weight": 2.0},
+    {"name": "Hand Crossbow", "category": "Weapon", "subtype": "Martial Ranged", "stats": "1d6 piercing · Range 30/120, Light, Loading", "cost": "75 gp", "weight": 3.0},
+    {"name": "Longbow", "category": "Weapon", "subtype": "Martial Ranged", "stats": "1d8 piercing · Range 150/600, Heavy, Two-Handed", "cost": "50 gp", "weight": 2.0},
+    # Armor
+    {"name": "Leather Armor", "category": "Armor", "subtype": "Light Armor", "stats": "AC 11 + DEX mod", "cost": "10 gp", "weight": 10.0},
+    {"name": "Studded Leather", "category": "Armor", "subtype": "Light Armor", "stats": "AC 12 + DEX mod", "cost": "45 gp", "weight": 13.0},
+    {"name": "Chain Shirt", "category": "Armor", "subtype": "Medium Armor", "stats": "AC 13 + DEX (max 2)", "cost": "50 gp", "weight": 20.0},
+    {"name": "Breastplate", "category": "Armor", "subtype": "Medium Armor", "stats": "AC 14 + DEX (max 2) · No Stealth penalty", "cost": "400 gp", "weight": 20.0},
+    {"name": "Half Plate", "category": "Armor", "subtype": "Medium Armor", "stats": "AC 15 + DEX (max 2) · Stealth Disadvantage", "cost": "750 gp", "weight": 40.0},
+    {"name": "Chain Mail", "category": "Armor", "subtype": "Heavy Armor", "stats": "AC 16 · STR 13 req · Stealth Disadvantage", "cost": "75 gp", "weight": 55.0},
+    {"name": "Splint Armor", "category": "Armor", "subtype": "Heavy Armor", "stats": "AC 17 · STR 15 req · Stealth Disadvantage", "cost": "200 gp", "weight": 60.0},
+    {"name": "Plate Armor", "category": "Armor", "subtype": "Heavy Armor", "stats": "AC 18 · STR 15 req · Stealth Disadvantage", "cost": "1,500 gp", "weight": 65.0},
+    {"name": "Shield", "category": "Armor", "subtype": "Shield", "stats": "+2 AC (requires 1 free hand)", "cost": "10 gp", "weight": 6.0},
+    # Gear
+    {"name": "Alchemist's Fire", "category": "Gear", "subtype": "Consumable", "stats": "Thrown 20 ft; 1d4 fire/turn until DC 10 DEX action to extinguish", "cost": "50 gp", "weight": 1.0},
+    {"name": "Caltrops (Bag of 20)", "category": "Gear", "subtype": "Utility", "stats": "Covers 5-ft square; DC 15 DEX or stop moving & take 1 piercing", "cost": "1 gp", "weight": 2.0},
+    {"name": "Healer's Kit", "category": "Gear", "subtype": "Utility", "stats": "10 uses; stabilize a 0-HP creature as an Action without a check", "cost": "5 gp", "weight": 3.0},
+    {"name": "Holy Water (Flask)", "category": "Gear", "subtype": "Consumable", "stats": "Thrown 20 ft; 2d6 radiant damage to Fiends or Undead", "cost": "25 gp", "weight": 1.0},
+    {"name": "Lantern, Hooded", "category": "Gear", "subtype": "Light", "stats": "30 ft bright / +30 ft dim light for 6 hrs per pint of oil", "cost": "5 gp", "weight": 2.0},
+    {"name": "Rope, Silk (50 ft)", "category": "Gear", "subtype": "Utility", "stats": "2 HP, DC 17 STR to burst", "cost": "10 gp", "weight": 5.0},
+    {"name": "Thieves' Tools", "category": "Gear", "subtype": "Tool", "stats": "Pick locks and disarm traps (add proficiency if proficient)", "cost": "25 gp", "weight": 1.0},
+    {"name": "Torch", "category": "Gear", "subtype": "Light", "stats": "20 ft bright / +20 ft dim light for 1 hr; 1 fire dmg as improvised melee", "cost": "1 cp", "weight": 1.0},
+]
+
+SRD_MAGIC_ITEMS: list[dict[str, Any]] = [
+    {"name": "Potion of Healing", "rarity": "Common", "category": "Consumable", "attunement": False, "weight": 0.5, "description": "Action to drink or administer: regain 2d4 + 2 HP."},
+    {"name": "Potion of Greater Healing", "rarity": "Uncommon", "category": "Consumable", "attunement": False, "weight": 0.5, "description": "Action to drink or administer: regain 4d4 + 4 HP."},
+    {"name": "Potion of Superior Healing", "rarity": "Rare", "category": "Consumable", "attunement": False, "weight": 0.5, "description": "Action to drink or administer: regain 8d4 + 8 HP."},
+    {"name": "Bag of Holding", "rarity": "Uncommon", "category": "Wondrous", "attunement": False, "weight": 15.0, "description": "Holds up to 500 lbs (64 cu ft) while always weighing 15 lbs. Action to retrieve an item."},
+    {"name": "Boots of Elvenkind", "rarity": "Uncommon", "category": "Wondrous", "attunement": False, "weight": 1.0, "description": "Your footsteps make no sound; Advantage on Dexterity (Stealth) checks to move silently."},
+    {"name": "Cloak of Protection", "rarity": "Uncommon", "category": "Wondrous", "attunement": True, "weight": 1.0, "description": "Gain +1 bonus to AC and all saving throws while worn."},
+    {"name": "Gauntlets of Ogre Power", "rarity": "Uncommon", "category": "Wondrous", "attunement": True, "weight": 2.0, "description": "Your Strength score becomes 19 while you wear these gauntlets."},
+    {"name": "Goggles of Night", "rarity": "Uncommon", "category": "Wondrous", "attunement": False, "weight": 0.5, "description": "Grants 60 ft Darkvision (or increases existing Darkvision by +60 ft)."},
+    {"name": "Hat of Disguise", "rarity": "Uncommon", "category": "Wondrous", "attunement": True, "weight": 0.5, "description": "Cast Disguise Self at will as an Action while wearing this hat."},
+    {"name": "Immovable Rod", "rarity": "Uncommon", "category": "Wondrous", "attunement": False, "weight": 2.0, "description": "Action to lock rod fixed in space (holds up to 8,000 lbs; DC 30 STR to move 10 ft)."},
+    {"name": "Pearl of Power", "rarity": "Uncommon", "category": "Wondrous", "attunement": True, "weight": 0.1, "description": "Once per dawn (Action), regain 1 expended spell slot of up to 3rd level."},
+    {"name": "Wand of Magic Missiles", "rarity": "Uncommon", "category": "Wand", "attunement": False, "weight": 1.0, "description": "7 charges (regains 1d6+1/dawn). Spend 1+ charges to cast Magic Missile (extra dart per charge)."},
+    {"name": "Weapon +1", "rarity": "Uncommon", "category": "Weapon", "attunement": False, "weight": 3.0, "description": "Gain +1 bonus to attack and damage rolls; attacks count as magical."},
+    {"name": "Winged Boots", "rarity": "Uncommon", "category": "Wondrous", "attunement": True, "weight": 1.0, "description": "Flying speed equal to walking speed for up to 4 hours total (recharges 2 hrs per 12 hrs unused)."},
+    {"name": "Bracers of Defense", "rarity": "Rare", "category": "Wondrous", "attunement": True, "weight": 1.0, "description": "Gain +2 bonus to AC while wearing no armor and using no shield."},
+    {"name": "Flame Tongue", "rarity": "Rare", "category": "Weapon", "attunement": True, "weight": 3.0, "description": "Bonus action to ignite blade: sheds 40 ft bright light and deals +2d6 extra fire damage on hits."},
+    {"name": "Ring of Protection", "rarity": "Rare", "category": "Ring", "attunement": True, "weight": 0.1, "description": "Gain +1 bonus to AC and all saving throws."},
+    {"name": "Ring of Spell Storing", "rarity": "Rare", "category": "Ring", "attunement": True, "weight": 0.1, "description": "Stores up to 5 levels of spells cast into it; wearer casts them using original DC/bonus."},
+    {"name": "Sun Blade", "rarity": "Rare", "category": "Weapon", "attunement": True, "weight": 1.0, "description": "+2 Finesse Longsword of pure sunlight dealing radiant damage (+1d8 vs Undead)."},
+    {"name": "Potion of Flying", "rarity": "Very Rare", "category": "Consumable", "attunement": False, "weight": 0.5, "description": "Gain flying speed equal to walking speed and hover for 1 hour."},
+    {"name": "Potion of Invisibility", "rarity": "Very Rare", "category": "Consumable", "attunement": False, "weight": 0.5, "description": "Become Invisible for 1 hour (ends early if you attack or cast a spell)."},
+    {"name": "Staff of Fire", "rarity": "Very Rare", "category": "Staff", "attunement": True, "weight": 4.0, "description": "Resistance to fire; 10 charges for Burning Hands (1), Fireball (3), Wall of Fire (4)."},
+]
+
+SRD_CLASSES: list[dict[str, Any]] = [
+    {"name": "Barbarian", "hit_die": "d12", "primary": "Strength", "saves": "STR, CON", "proficiencies": "Light/Medium Armor, Shields, All Weapons", "features": "Rage, Unarmored Defense, Reckless Attack, Extra Attack"},
+    {"name": "Bard", "hit_die": "d8", "primary": "Charisma", "saves": "DEX, CHA", "proficiencies": "Light Armor, Simple Weapons, Rapier/Longsword/Shortsword", "features": "Bardic Inspiration, Full Spellcasting, Jack of All Trades, Expertise"},
+    {"name": "Cleric", "hit_die": "d8", "primary": "Wisdom", "saves": "WIS, CHA", "proficiencies": "Light/Medium Armor, Shields, Simple Weapons", "features": "Full Prepared Spellcasting, Channel Divinity, Turn Undead, Divine Domain"},
+    {"name": "Druid", "hit_die": "d8", "primary": "Wisdom", "saves": "INT, WIS", "proficiencies": "Light/Medium Armor (nonmetal), Shields, Druid Weapons", "features": "Wild Shape, Full Prepared Spellcasting, Druidic Circle"},
+    {"name": "Fighter", "hit_die": "d10", "primary": "STR or DEX", "saves": "STR, CON", "proficiencies": "All Armor, Shields, All Weapons", "features": "Fighting Style, Second Wind, Action Surge, Extra Attack (up to 4)"},
+    {"name": "Monk", "hit_die": "d8", "primary": "DEX & WIS", "saves": "STR, DEX", "proficiencies": "Simple Weapons, Shortswords", "features": "Unarmored Defense, Martial Arts, Ki (Flurry/Step/Dodge), Stunning Strike"},
+    {"name": "Paladin", "hit_die": "d10", "primary": "STR & CHA", "saves": "WIS, CHA", "proficiencies": "All Armor, Shields, All Weapons", "features": "Divine Sense, Lay on Hands, Divine Smite, Aura of Protection, Half-Caster"},
+    {"name": "Ranger", "hit_die": "d10", "primary": "DEX & WIS", "saves": "STR, DEX", "proficiencies": "Light/Medium Armor, Shields, All Weapons", "features": "Favored Enemy, Natural Explorer, Fighting Style, Extra Attack, Half-Caster"},
+    {"name": "Rogue", "hit_die": "d8", "primary": "Dexterity", "saves": "DEX, INT", "proficiencies": "Light Armor, Simple Weapons, Finesse/Hand Crossbow", "features": "Sneak Attack, Expertise, Cunning Action, Uncanny Dodge, Evasion"},
+    {"name": "Sorcerer", "hit_die": "d6", "primary": "Charisma", "saves": "CON, CHA", "proficiencies": "Daggers, Darts, Slings, Quarterstaffs, Light Crossbows", "features": "Full Spellcasting, Font of Magic, Metamagic (Quickened/Twinned/Subtle)"},
+    {"name": "Warlock", "hit_die": "d8", "primary": "Charisma", "saves": "WIS, CHA", "proficiencies": "Light Armor, Simple Weapons", "features": "Pact Magic (short-rest slots), Eldritch Invocations, Pact Boon"},
+    {"name": "Wizard", "hit_die": "d6", "primary": "Intelligence", "saves": "INT, WIS", "proficiencies": "Daggers, Darts, Slings, Quarterstaffs, Light Crossbows", "features": "Full Spellbook Casting, Arcane Recovery, Ritual Casting, Arcane Tradition"},
+]
+
+SRD_SKILLS: list[dict[str, str]] = [
+    {"name": "Athletics", "ability": "STR", "uses": "Climbing, jumping, swimming, grappling, shoving, breaking bonds."},
+    {"name": "Acrobatics", "ability": "DEX", "uses": "Balancing on ice/ledges, tumbling, escaping grapples, landing safely."},
+    {"name": "Sleight of Hand", "ability": "DEX", "uses": "Pickpocketing, concealing small objects, palm tricks."},
+    {"name": "Stealth", "ability": "DEX", "uses": "Sneaking past guards, hiding in shadows, moving quietly."},
+    {"name": "Arcana", "ability": "INT", "uses": "Identifying spells, magic items, runes, planes, and magical lore."},
+    {"name": "History", "ability": "INT", "uses": "Recalling kingdoms, wars, lineages, legends, and ancient civilizations."},
+    {"name": "Investigation", "ability": "INT", "uses": "Finding hidden traps/doors, deducing clues, examining crime scenes."},
+    {"name": "Nature", "ability": "INT", "uses": "Identifying flora, fauna, weather patterns, and natural terrain."},
+    {"name": "Religion", "ability": "INT", "uses": "Recalling deities, cults, undead lore, holy symbols, and rituals."},
+    {"name": "Animal Handling", "ability": "WIS", "uses": "Calming mounts, reading beast intentions, guiding carts/animals."},
+    {"name": "Insight", "ability": "WIS", "uses": "Detecting lies, reading body language, sensing hidden motives."},
+    {"name": "Medicine", "ability": "WIS", "uses": "Stabilizing dying allies (DC 10), diagnosing poisons or wounds."},
+    {"name": "Perception", "ability": "WIS", "uses": "Spotting ambushes, distant movement, faint sounds, hidden foes."},
+    {"name": "Survival", "ability": "WIS", "uses": "Tracking footprints, foraging, navigating wilderness, avoiding hazards."},
+    {"name": "Deception", "ability": "CHA", "uses": "Bluffing guards, disguises, fast-talking, hiding true intent."},
+    {"name": "Intimidation", "ability": "CHA", "uses": "Coercing prisoners, threatening foes, commanding presence."},
+    {"name": "Performance", "ability": "CHA", "uses": "Music, acting, storytelling, entertaining a crowd."},
+    {"name": "Persuasion", "ability": "CHA", "uses": "Negotiating prices, inspiring allies, diplomatic appeals."},
+]
+
 
 def get_compendium() -> dict[str, Any]:
     return {
         "monsters": SRD_MONSTERS,
         "spells": SRD_SPELLS,
+        "conditions": SRD_CONDITIONS,
+        "combat_rules": SRD_COMBAT_RULES,
+        "equipment": SRD_EQUIPMENT,
+        "magic_items": SRD_MAGIC_ITEMS,
+        "classes": SRD_CLASSES,
+        "skills": SRD_SKILLS,
     }
