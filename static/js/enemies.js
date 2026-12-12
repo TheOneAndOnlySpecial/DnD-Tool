@@ -80,6 +80,8 @@ export class EnemyTrackerController {
   }
 
   _renderLiveTab(mapTokens, srdMonsters) {
+    const state = this.ctx.getState();
+    const hpMode = state?.settings?.enemy_hp_visibility || "status";
     const aliveCount = mapTokens.filter((t) => t.faction === "enemy" && (t.hp || 0) > 0).length;
     const totalEnemies = mapTokens.filter((t) => t.faction === "enemy").length;
 
@@ -95,7 +97,7 @@ export class EnemyTrackerController {
           <span class="badge">${srdMonsters.length} SRD</span>
         </div>
 
-        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:9px;">
           <select id="live-srd-quick-select" class="select select-sm" style="flex:1; min-width:150px;">
             <option value="">Quick-spawn 5e SRD monster...</option>
             ${srdMonsters
@@ -109,6 +111,17 @@ export class EnemyTrackerController {
             + Spawn
           </button>
         </div>
+
+        <!-- Global Enemy Health Bar Visibility Controls for Players -->
+        <div style="padding-top:8px; border-top:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap;">
+          <span style="font-size:11.5px; color:var(--text-secondary);">Player Enemy HP Bars:</span>
+          <div style="display:flex; gap:4px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-xs btn-toggle ${hpMode === "hidden" ? "active" : ""}" data-et-all-hp="hidden" data-help="Hide all enemy health bars and health status labels from players.">Hide All</button>
+            <button type="button" class="btn btn-xs btn-toggle ${hpMode === "status" ? "active" : ""}" data-et-all-hp="status" data-help="Show only Healthy, Bloodied, or Critical badges to players (no HP bars).">Status</button>
+            <button type="button" class="btn btn-xs btn-toggle ${hpMode === "bar" ? "active" : ""}" data-et-all-hp="bar" data-help="Reveal colored enemy health bars to players without showing exact HP numbers.">Reveal Bars</button>
+            <button type="button" class="btn btn-xs btn-toggle ${hpMode === "exact" ? "active" : ""}" data-et-all-hp="exact" data-help="Reveal enemy health bars along with exact current and maximum HP numbers to players.">Exact HP</button>
+          </div>
+        </div>
       </div>
 
       ${
@@ -116,12 +129,18 @@ export class EnemyTrackerController {
           ? `<div class="panel-card" style="color:var(--text-muted); text-align:center; padding:22px;">
                No enemies or allies on the active map yet. Pick a 5e SRD monster above or switch to <strong>Bestiary &amp; Maker</strong>.
              </div>`
-          : mapTokens.map((t) => this._renderLiveEnemyCard(t)).join("")
+          : mapTokens.map((t) => this._renderLiveEnemyCard(t, hpMode)).join("")
       }
     `;
   }
 
-  _renderLiveEnemyCard(tok) {
+  _isEnemyBarRevealedToPlayers(tok, globalMode) {
+    if (tok.hp_bar_visible === true) return true;
+    if (tok.hp_bar_visible === false) return false;
+    return globalMode === "bar" || globalMode === "exact";
+  }
+
+  _renderLiveEnemyCard(tok, globalMode = "status") {
     const isExpanded = this.expandedIds.has(tok.id);
     const hp = Number(tok.hp ?? 0);
     const maxHp = Math.max(1, Number(tok.max_hp ?? 1));
@@ -132,6 +151,7 @@ export class EnemyTrackerController {
     const ab = tok.abilities || { str: 10, dex: 10, con: 10, int: 10, wis: 10, cha: 10 };
     const attacks = tok.attacks || [];
     const conds = tok.conditions || [];
+    const barRevealed = tok.faction === "enemy" ? this._isEnemyBarRevealedToPlayers(tok, globalMode) : true;
 
     return `
       <div class="enemy-tracker-card ${tok.faction === "ally" ? "ally-card" : ""} ${hp <= 0 ? "enemy-defeated" : ""}" data-live-tok="${esc(tok.id)}">
@@ -143,13 +163,19 @@ export class EnemyTrackerController {
               ${tok.cr ? `<span class="badge">CR ${esc(tok.cr)}</span>` : ""}
               <span class="badge">${esc(tok.size || "medium")}</span>
               ${tok.hidden ? `<span class="badge badge-warning">Hidden</span>` : ""}
+              ${tok.faction === "enemy" ? `<span class="badge">${barRevealed ? "HP Bar: Shown" : "HP Bar: Hidden"}</span>` : ""}
             </div>
             <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">
               AC ${tok.ac ?? 12} · ${esc(tok.speed || "30 ft")}${tok.creature_type ? ` · ${esc(tok.creature_type)}` : ""}${conds.length ? ` · ${esc(conds.join(", "))}` : ""}
             </div>
           </div>
 
-          <div style="display:flex; gap:4px; flex-shrink:0;">
+          <div style="display:flex; gap:4px; flex-shrink:0; flex-wrap:wrap; justify-content:flex-end;">
+            ${
+              tok.faction === "enemy"
+                ? `<button class="btn btn-xs ${barRevealed ? "btn-toggle active" : ""}" data-et-hpbar="${esc(tok.id)}" data-hpbar-next="${barRevealed ? "false" : "true"}" data-help="${barRevealed ? "Hide this enemy's health bar from players." : "Reveal this enemy's health bar to players on the map."}" type="button">${barRevealed ? "Hide Bar" : "Reveal Bar"}</button>`
+                : ""
+            }
             <button class="btn btn-ghost btn-xs" data-et-focus="${esc(tok.id)}" data-help="Center the battle map camera on this token and select it." type="button">Find</button>
             <button class="btn btn-xs ${isExpanded ? "btn-toggle active" : ""}" data-et-expand="${esc(tok.id)}" data-help="Show or hide full editable stat block, ability scores, attacks, conditions, and notes." type="button">${isExpanded ? "Hide Stats" : "Stats"}</button>
           </div>
@@ -400,6 +426,30 @@ export class EnemyTrackerController {
   }
 
   _bindLiveEvents(container, mapTokens, srdMonsters) {
+    container.querySelectorAll("[data-et-all-hp]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const mode = btn.dataset.etAllHp;
+        const res = await this.ctx.sendAction("set_all_enemy_hp_bars", { mode, clear_overrides: true });
+        if (res?.ok) {
+          const labels = {
+            hidden: "Hidden all enemy HP bars from players.",
+            status: "Players now see enemy health status text only.",
+            bar: "Revealed enemy HP bars (without exact numbers) to players.",
+            exact: "Revealed exact enemy HP bars and numbers to players.",
+          };
+          this.ctx.showToast(labels[mode] || "Updated enemy HP bar visibility.", "info");
+        }
+      });
+    });
+
+    container.querySelectorAll("[data-et-hpbar]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const tid = btn.dataset.etHpbar;
+        const nextVis = btn.dataset.hpbarNext === "true";
+        await this.ctx.sendAction("update_token", { token_id: tid, hp_bar_visible: nextVis });
+      });
+    });
+
     container.querySelector("#btn-live-srd-spawn")?.addEventListener("click", async () => {
       const idx = container.querySelector("#live-srd-quick-select")?.value;
       if (idx === "" || idx === undefined) {

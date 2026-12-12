@@ -1508,6 +1508,20 @@ body.role-player #dm-status-bar {
 .rail-btn:active { transform: scale(0.95); }
 .modal-backdrop { transition: opacity 0.2s ease; }
 
+.dropzone {
+  border: 1.5px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  text-align: center;
+  transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease;
+}
+.dropzone.drag-over {
+  border-color: var(--text-primary);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
 @media (max-width: 900px) {
   .lobby-grid { grid-template-columns: 1fr; }
   .map-hint-pill { display: none; }

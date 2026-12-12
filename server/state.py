@@ -474,27 +474,47 @@ class CampaignManager:
                 if t["faction"] != "player" and not self._is_in_revealed_zone(active_map, t["x"], t["y"]):
                     continue
                 tc = copy.deepcopy(t)
-                for secret_key in ("notes", "ac", "cr", "speed", "creature_type", "abilities", "attacks", "traits"):
+                for secret_key in ("notes", "ac", "cr", "speed", "creature_type", "abilities", "attacks", "traits", "hp_bar_visible"):
                     tc.pop(secret_key, None)
                 if tc["faction"] == "enemy":
                     if not show_enemy_names:
                         tc["name"] = "Unknown Foe"
-                    if enemy_hp_mode == "hidden":
+                    raw_hp = int(t.get("hp") or 0)
+                    raw_max = max(1, int(t.get("max_hp") or 1))
+                    raw_temp = max(0, int(t.get("temp_hp") or 0))
+                    override = t.get("hp_bar_visible")
+                    if override is False:
+                        eff_mode = "hidden"
+                    elif override is True:
+                        eff_mode = "exact" if enemy_hp_mode == "exact" else "bar"
+                    else:
+                        eff_mode = enemy_hp_mode
+
+                    if eff_mode == "hidden":
                         tc["hp"] = None
                         tc["max_hp"] = None
                         tc["temp_hp"] = None
+                        tc["hp_ratio"] = None
+                        tc["temp_hp_ratio"] = None
                         tc["hp_status"] = None
-                    elif enemy_hp_mode == "status":
-                        tc["hp_status"] = hp_status_label(
-                            int(tc.get("hp") or 0), int(tc.get("max_hp") or 1)
-                        )
+                    elif eff_mode == "status":
+                        tc["hp_status"] = hp_status_label(raw_hp, raw_max)
+                        tc["hp"] = None
+                        tc["max_hp"] = None
+                        tc["temp_hp"] = None
+                        tc["hp_ratio"] = None
+                        tc["temp_hp_ratio"] = None
+                    elif eff_mode == "bar":
+                        tc["hp_status"] = hp_status_label(raw_hp, raw_max)
+                        tc["hp_ratio"] = round(max(0.0, min(1.0, raw_hp / raw_max)), 3)
+                        tc["temp_hp_ratio"] = round(max(0.0, min(1.0, raw_temp / raw_max)), 3) if raw_temp > 0 else 0.0
                         tc["hp"] = None
                         tc["max_hp"] = None
                         tc["temp_hp"] = None
                     else:
-                        tc["hp_status"] = hp_status_label(
-                            int(tc.get("hp") or 0), int(tc.get("max_hp") or 1)
-                        )
+                        tc["hp_status"] = hp_status_label(raw_hp, raw_max)
+                        tc["hp_ratio"] = round(max(0.0, min(1.0, raw_hp / raw_max)), 3)
+                        tc["temp_hp_ratio"] = round(max(0.0, min(1.0, raw_temp / raw_max)), 3) if raw_temp > 0 else 0.0
                 else:
                     tc["hp_status"] = hp_status_label(
                         int(tc.get("hp") or 0), int(tc.get("max_hp") or 1)
@@ -1001,6 +1021,7 @@ class CampaignManager:
                         m["fog_strokes"].pop()
                 else:
                     shape = str(payload.get("shape") or "circle")
+                    feather = max(0.0, min(100.0, round(float(payload.get("feather", 0) or 0), 1)))
                     if shape == "path":
                         raw_pts = payload.get("points") or []
                         pts = [
@@ -1013,6 +1034,7 @@ class CampaignManager:
                                 "mode": "hide" if payload.get("mode") == "hide" else "reveal",
                                 "shape": "path",
                                 "r": max(10.0, min(400.0, round(float(payload.get("r", 90)), 1))),
+                                "feather": feather,
                                 "points": pts,
                             }
                             m.setdefault("fog_strokes", []).append(stroke)
@@ -1023,6 +1045,7 @@ class CampaignManager:
                             "x": round(float(payload.get("x", 0)), 1),
                             "y": round(float(payload.get("y", 0)), 1),
                             "r": max(10.0, min(400.0, round(float(payload.get("r", 90)), 1))),
+                            "feather": feather,
                             "w": round(float(payload.get("w", 0)), 1),
                             "h": round(float(payload.get("h", 0)), 1),
                         }
@@ -1032,6 +1055,21 @@ class CampaignManager:
                 return {"ok": True}
 
             # --- Token Actions ---
+            if action == "set_all_enemy_hp_bars":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can change enemy health bar visibility."}
+                mode = str(payload.get("mode") or "hidden")
+                if mode not in ("hidden", "status", "bar", "exact"):
+                    mode = "hidden"
+                self.state["settings"]["enemy_hp_visibility"] = mode
+                if payload.get("clear_overrides", True):
+                    for tok in self.state.get("tokens", []):
+                        if tok.get("faction") == "enemy":
+                            tok["hp_bar_visible"] = None
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "mode": mode}
+
             if action == "add_token":
                 if not is_dm:
                     return {"ok": False, "error": "Only the DM can place new tokens."}
@@ -1047,6 +1085,8 @@ class CampaignManager:
                 default_color = "#dc2626" if faction == "enemy" else "#2563eb"
                 hp = max(0, int(payload.get("hp", 20)))
                 max_hp = max(1, int(payload.get("max_hp", max(hp, 20))))
+                raw_hp_vis = payload.get("hp_bar_visible", None)
+                hp_bar_vis = raw_hp_vis if isinstance(raw_hp_vis, bool) else None
                 token = {
                     "id": new_id("tok"),
                     "map_id": m["id"],
@@ -1071,6 +1111,7 @@ class CampaignManager:
                     else [],
                     "traits": str(payload.get("traits") or ""),
                     "hidden": bool(payload.get("hidden", False)),
+                    "hp_bar_visible": hp_bar_vis,
                     "conditions": list(payload.get("conditions") or []),
                     "color": payload.get("color") or default_color,
                     "notes": str(payload.get("notes") or ""),
@@ -1135,6 +1176,9 @@ class CampaignManager:
                         if field == "size" and payload[field] not in TOKEN_SIZE_SCALES:
                             continue
                         tok[field] = payload[field]
+                if "hp_bar_visible" in payload:
+                    raw_vis = payload["hp_bar_visible"]
+                    tok["hp_bar_visible"] = raw_vis if isinstance(raw_vis, bool) else None
                 if "ac" in payload and payload["ac"] is not None:
                     tok["ac"] = max(1, int(payload["ac"]))
                 if "abilities" in payload and isinstance(payload["abilities"], dict):
