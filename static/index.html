@@ -121,7 +121,7 @@
     <aside id="side-toolbar" class="side-toolbar" aria-label="Workspace toolbar">
       <!-- Top Brand / Expand Toggle -->
       <div class="toolbar-top">
-        <button id="btn-toggle-rail" class="rail-btn" data-tooltip="Expand Toolbar" type="button">
+        <button id="btn-toggle-rail" class="rail-btn" data-tooltip="Expand Toolbar" data-help="Expand or collapse the Side Toolbar to show or hide button labels." type="button">
           <svg class="ico" viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
           <span class="rail-label" id="rail-identity-label">Toolbar</span>
         </button>
@@ -129,35 +129,35 @@
 
       <!-- Primary Scrollable Toolbar Items -->
       <nav class="toolbar-nav">
-        <button class="rail-btn active" data-panel="none" data-tooltip="Battle Map" type="button">
+        <button class="rail-btn active" data-panel="none" data-tooltip="Battle Map" data-help="Close the side inspector panel and view the full-screen battle map." type="button">
           <svg class="ico" viewBox="0 0 24 24"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>
           <span class="rail-label">Battle Map</span>
         </button>
 
         <div class="rail-divider"></div>
 
-        <button class="rail-btn" data-panel="sheet" data-tooltip="Character Sheet" type="button">
+        <button class="rail-btn" data-panel="sheet" data-tooltip="Character Sheet" data-help="Open your editable D&D 5e character sheet: HP, Bonus HP, AC, abilities, skills, attacks, conditions, and saved characters." type="button">
           <svg class="ico" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
           <span class="rail-label">Character</span>
         </button>
-        <button class="rail-btn" data-panel="spells" data-tooltip="Spells &amp; Slots" type="button">
+        <button class="rail-btn" data-panel="spells" data-tooltip="Spells &amp; Slots" data-help="Track Spell Slots (Levels 1–9), manage known spells, and autofill spells from the built-in 5e SRD spellbook." type="button">
           <svg class="ico" viewBox="0 0 24 24"><path d="M12 2l2.4 7.4L22 12l-7.6 2.6L12 22l-2.4-7.4L2 12l7.6-2.6z"/></svg>
           <span class="rail-label">Spells</span>
         </button>
-        <button class="rail-btn" data-panel="inventory" data-tooltip="Bag of Holding" type="button">
+        <button class="rail-btn" data-panel="inventory" data-tooltip="Bag of Holding" data-help="Open the shared party Bag of Holding with weight tracking. Drag and drop items between Personal Inventory and the Bag." type="button">
           <svg class="ico" viewBox="0 0 24 24"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
           <span class="rail-label">Bag of Holding</span>
         </button>
-        <button class="rail-btn" data-panel="personal-inv" data-tooltip="Personal Inventory" type="button">
+        <button class="rail-btn" data-panel="personal-inv" data-tooltip="Personal Inventory" data-help="View and organize your personal backpack items and drag items into the Bag of Holding." type="button">
           <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M8 7V5a4 4 0 0 1 8 0v2"/></svg>
           <span class="rail-label">Personal Inv</span>
         </button>
-        <button class="rail-btn" data-panel="messages" data-tooltip="DM Secret Messages" type="button">
+        <button class="rail-btn" data-panel="messages" data-tooltip="DM Secret Messages" data-help="Private 1-on-1 whispers and secret group channels initiated by the Dungeon Master." type="button">
           <svg class="ico" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
           <span class="rail-label">Messages</span>
           <span id="rail-msg-badge" class="rail-badge rail-badge-grad hidden">0</span>
         </button>
-        <button class="rail-btn" data-panel="dice" data-tooltip="Dice &amp; Physical Rolls" type="button">
+        <button class="rail-btn" data-panel="dice" data-tooltip="Dice &amp; Physical Rolls" data-help="Roll digital dice (d4–d100, Advantage/Disadvantage) or enter manual physical dice totals to share with the table." type="button">
           <svg class="ico" viewBox="0 0 24 24"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/><line x1="12" y1="22" x2="12" y2="12"/><line x1="22" y1="8.5" x2="12" y2="12"/><line x1="2" y1="8.5" x2="12" y2="12"/></svg>
           <span class="rail-label">Dice &amp; Rolls</span>
         </button>
@@ -166,27 +166,27 @@
         <div class="rail-divider" id="rail-dm-divider"></div>
 
         <div id="rail-dm-section" class="toolbar-group">
-          <button class="rail-btn" data-panel="upgrades" data-tooltip="Presaved Upgrades &amp; Push" type="button">
+          <button class="rail-btn" data-panel="upgrades" data-tooltip="Presaved Upgrades &amp; Push" data-help="Presave player stat upgrades and reward drops, then push them to players (overwrites chosen stats while safely adding items)." type="button">
             <svg class="ico" viewBox="0 0 24 24"><path d="M12 19V5"/><polyline points="5 12 12 5 19 12"/><line x1="5" y1="21" x2="19" y2="21"/></svg>
             <span class="rail-label">Upgrades</span>
           </button>
-          <button class="rail-btn" data-panel="map-builder" data-tooltip="Map Builder &amp; Rooms" type="button">
+          <button class="rail-btn" data-panel="enemies" data-tooltip="Enemy Tracker &amp; Bestiary" data-help="Track live enemy HP, AC, stats, conditions &amp; attacks on the map, or autofill monsters from the built-in 5e SRD Bestiary." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M12 2c-4 0-7 3-7 7 0 2.8 1.5 5 3.5 6.2V19a1 1 0 0 0 1 1h5a1 1 0 0 0 1-1v-3.8C17.5 14 19 11.8 19 9c0-4-3-7-7-7z"/><circle cx="9.5" cy="9.5" r="1"/><circle cx="14.5" cy="9.5" r="1"/></svg>
+            <span class="rail-label">Enemy Tracker</span>
+          </button>
+          <button class="rail-btn" data-panel="map-builder" data-tooltip="Map Builder &amp; Rooms" data-help="Upload PNG maps, configure grid snap, draw Exploration Room zones, and open or hide rooms for all players in 1 click." type="button">
             <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
             <span class="rail-label">Map Builder</span>
           </button>
-          <button class="rail-btn" data-panel="room-builder" data-tooltip="Saved Room Builder" type="button">
+          <button class="rail-btn" data-panel="room-builder" data-tooltip="Saved Room Builder" data-help="Prep rooms offline with uploaded maps, pre-placed monsters, and loot chests, then load any room live in 1 click." type="button">
             <svg class="ico" viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
             <span class="rail-label">Room Builder</span>
           </button>
-          <button class="rail-btn" data-panel="enemies" data-tooltip="Enemy Maker &amp; Bestiary" type="button">
-            <svg class="ico" viewBox="0 0 24 24"><path d="M12 2c-4 0-7 3-7 7 0 2.8 1.5 5 3.5 6.2V19a1 1 0 0 0 1 1h5a1 1 0 0 0 1-1v-3.8C17.5 14 19 11.8 19 9c0-4-3-7-7-7z"/><circle cx="9.5" cy="9.5" r="1"/><circle cx="14.5" cy="9.5" r="1"/></svg>
-            <span class="rail-label">Enemies</span>
-          </button>
-          <button class="rail-btn" data-panel="items" data-tooltip="Item Maker &amp; Library" type="button">
+          <button class="rail-btn" data-panel="items" data-tooltip="Item Maker &amp; Library" data-help="Create reusable custom magic items, potions, and loot, and send them to the Bag of Holding or any player." type="button">
             <svg class="ico" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
             <span class="rail-label">Items</span>
           </button>
-          <button class="rail-btn" data-panel="players" data-tooltip="Player Management" type="button">
+          <button class="rail-btn" data-panel="players" data-tooltip="Player Management" data-help="Approve player exception requests, lock sheets, delegate extra tokens, and manage seated players." type="button">
             <svg class="ico" viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
             <span class="rail-label">Players</span>
             <span id="rail-approval-badge" class="rail-badge hidden">0</span>
@@ -197,15 +197,15 @@
         <div class="rail-divider" id="rail-dm-toggles-divider"></div>
 
         <div id="rail-dm-toggles" class="toolbar-group">
-          <button id="btn-top-fog" class="rail-btn btn-toggle hidden" data-tooltip="Toggle Fog of War" type="button">
+          <button id="btn-top-fog" class="rail-btn btn-toggle hidden" data-tooltip="Toggle Fog of War" data-help="Turn Fog of War on or off for the active map. Brushstrokes sync to players cleanly when you release the mouse." type="button">
             <svg class="ico" viewBox="0 0 24 24"><path d="M3 15h18M5 11h14M7 19h10M4 7h12"/></svg>
             <span class="rail-label">Fog of War</span>
           </button>
-          <button id="btn-top-init" class="rail-btn btn-toggle hidden" data-tooltip="Toggle Initiative Tracker" type="button">
+          <button id="btn-top-init" class="rail-btn btn-toggle hidden" data-tooltip="Toggle Initiative Tracker" data-help="Show or hide the Initiative Turn Tracker bar at the top of the map for everyone." type="button">
             <svg class="ico" viewBox="0 0 24 24"><polyline points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
             <span class="rail-label">Initiative</span>
           </button>
-          <button id="btn-preview-player" class="rail-btn hidden" data-tooltip="Preview Player View" type="button">
+          <button id="btn-preview-player" class="rail-btn hidden" data-tooltip="Preview Player View" data-help="Temporarily view the table exactly as a player sees it (hidden enemies, unopened rooms, and locks active)." type="button">
             <svg class="ico" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
             <span class="rail-label">Player Preview</span>
           </button>
@@ -214,16 +214,16 @@
 
       <!-- Pinned Toolbar Utility Footer -->
       <div class="toolbar-footer">
-        <button id="rail-btn-settings" class="rail-btn hidden" data-panel="settings" data-tooltip="Campaign Settings" type="button">
+        <button id="rail-btn-settings" class="rail-btn hidden" data-panel="settings" data-tooltip="Campaign Settings" data-help="Configure campaign rules, Wi-Fi join URL, DM PIN, enemy HP visibility, demo test data, and JSON backups." type="button">
           <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span class="rail-label">Settings</span>
         </button>
-        <button id="btn-theme-toggle" class="rail-btn" data-tooltip="Switch Dark / Light" type="button">
+        <button id="btn-theme-toggle" class="rail-btn" data-tooltip="Switch Dark / Light" data-help="Toggle between Dark Mode and Light Mode (saved locally for your browser)." type="button">
           <svg id="theme-icon-sun" class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
           <svg id="theme-icon-moon" class="ico hidden" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
           <span class="rail-label" id="theme-toggle-label">Light Mode</span>
         </button>
-        <button id="btn-leave-seat" class="rail-btn" data-tooltip="Leave Table" type="button">
+        <button id="btn-leave-seat" class="rail-btn" data-tooltip="Leave Table" data-help="Return to the Lobby screen to switch characters or log into DM View (your data stays saved)." type="button">
           <svg class="ico" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
           <span class="rail-label">Leave Table</span>
         </button>
@@ -241,7 +241,7 @@
         </div>
         <div class="topbar-right">
           <span id="top-online-count" class="topbar-meta"></span>
-          <button id="btn-top-approvals" class="btn btn-xs hidden" type="button" title="Pending player approvals">
+          <button id="btn-top-approvals" class="btn btn-xs hidden" type="button" data-help="Open Player Management to approve or deny pending player exception requests.">
             Approvals <span id="top-approval-count" class="badge badge-warning">0</span>
           </button>
         </div>
@@ -254,7 +254,7 @@
         </div>
         <div style="display:flex; align-items:center; gap:8px;">
           <select id="preview-player-select" class="select select-sm"></select>
-          <button id="btn-exit-preview" class="btn btn-primary btn-xs" type="button">Exit Preview</button>
+          <button id="btn-exit-preview" class="btn btn-primary btn-xs" data-help="Return immediately to your full Dungeon Master view." type="button">Exit Preview</button>
         </div>
       </div>
 
@@ -284,9 +284,9 @@
 
         <!-- Compact Edge Zoom Pill -->
         <div class="floating-zoom-bar">
-          <button id="btn-map-zoom-out" class="btn btn-ghost btn-xs btn-pill" type="button" title="Zoom out">−</button>
-          <button id="btn-map-fit" class="btn btn-ghost btn-xs btn-pill" type="button" title="Fit map">Fit</button>
-          <button id="btn-map-zoom-in" class="btn btn-ghost btn-xs btn-pill" type="button" title="Zoom in">+</button>
+          <button id="btn-map-zoom-out" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Zoom out on the battle map (or scroll mouse wheel down).">−</button>
+          <button id="btn-map-fit" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Center and fit the entire battle map neatly inside your screen.">Fit</button>
+          <button id="btn-map-zoom-in" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Zoom in closer on the battle map (or scroll mouse wheel up).">+</button>
         </div>
 
         <div id="map-hint-pill" class="map-hint-pill">
@@ -301,8 +301,8 @@
           <div class="side-panel-header">
             <div class="side-panel-title" id="side-panel-title">Inspector</div>
             <div style="display:flex; align-items:center; gap:5px;">
-              <button id="btn-side-panel-expand" class="btn btn-ghost btn-xs" type="button">Wide</button>
-              <button id="btn-side-panel-close" class="btn btn-ghost btn-xs" type="button">✕ Hide</button>
+              <button id="btn-side-panel-expand" class="btn btn-ghost btn-xs" data-help="Toggle between standard and wide side panel layout." type="button">Wide</button>
+              <button id="btn-side-panel-close" class="btn btn-ghost btn-xs" data-help="Hide the side panel to return to full-screen battle map view." type="button">✕ Hide</button>
             </div>
           </div>
           <div id="side-panel-body" class="side-panel-body"></div>

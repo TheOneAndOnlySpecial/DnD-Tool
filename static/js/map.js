@@ -40,6 +40,10 @@ export class BattleMapController {
     this.fogTool = "off"; // "off" | "reveal" | "hide"
     this.fogBrushRadius = 85;
     this.lastFogStamp = null;
+    this.pendingFogStroke = null; // Deferred local brushstroke synced on pointerup!
+    this._lastFogCanvasSig = "";
+    this._lastFogBarSig = "";
+    this._lastQuickbarSig = "";
     this.zoneDrawMode = false;
     this.drawingZone = null; // { startX, startY, curX, curY }
     this.hoverWorld = null;
@@ -310,10 +314,17 @@ export class BattleMapController {
       return;
     }
 
-    // DM Fog of War Brush Mode (LMB drag)
+    // DM Fog of War Brush Mode (LMB drag — paints locally at 60fps, syncs on release!)
     if (this.isDM() && map.fog_enabled && this.fogTool !== "off") {
       this.fogPainting = true;
-      this._stampFog(world.x, world.y, map);
+      this.pendingFogStroke = {
+        map_id: map.id,
+        mode: this.fogTool,
+        shape: "path",
+        r: this.fogBrushRadius,
+        points: [[Math.round(world.x), Math.round(world.y)]],
+      };
+      this.lastFogStamp = { x: world.x, y: world.y };
       return;
     }
 
@@ -399,9 +410,12 @@ export class BattleMapController {
       return;
     }
 
-    if (this.fogPainting && this.isDM() && map.fog_enabled && this.fogTool !== "off") {
-      if (!this.lastFogStamp || Math.hypot(world.x - this.lastFogStamp.x, world.y - this.lastFogStamp.y) >= this.fogBrushRadius * 0.45) {
-        this._stampFog(world.x, world.y, map);
+    if (this.fogPainting && this.pendingFogStroke && this.isDM() && map.fog_enabled && this.fogTool !== "off") {
+      if (!this.lastFogStamp || Math.hypot(world.x - this.lastFogStamp.x, world.y - this.lastFogStamp.y) >= Math.max(12, this.fogBrushRadius * 0.28)) {
+        this.lastFogStamp = { x: world.x, y: world.y };
+        if (this.pendingFogStroke.points.length < 550) {
+          this.pendingFogStroke.points.push([Math.round(world.x), Math.round(world.y)]);
+        }
       }
       return;
     }
@@ -459,6 +473,18 @@ export class BattleMapController {
     if (this.fogPainting) {
       this.fogPainting = false;
       this.lastFogStamp = null;
+      const stroke = this.pendingFogStroke;
+      this.pendingFogStroke = null;
+      if (stroke && stroke.points.length > 0) {
+        await this.ctx.sendAction("fog_stroke", {
+          map_id: stroke.map_id,
+          op: "stroke",
+          mode: stroke.mode,
+          shape: "path",
+          r: stroke.r,
+          points: stroke.points,
+        });
+      }
     }
 
     if (this.drawingZone) {
@@ -717,9 +743,33 @@ export class BattleMapController {
     this.renderQuickbar();
   }
 
+  focusToken(tokenId) {
+    const map = this.getActiveMap();
+    const tok = this.getMapTokens().find((t) => t.id === tokenId);
+    if (!map || !tok) return;
+    this.selectedTokenId = tok.id;
+    const rect = this.viewport.getBoundingClientRect();
+    this.panX = rect.width / 2 - tok.x * this.zoom;
+    this.panY = rect.height / 2 - tok.y * this.zoom;
+    this._lastQuickbarSig = "";
+    this.renderQuickbar();
+  }
+
   renderFogSubbar() {
     const map = this.getActiveMap();
-    if (!this.isDM() || !map) {
+    const dm = this.isDM();
+    const sig = !dm || !map
+      ? "hidden"
+      : this.zoneDrawMode
+      ? "zone-draw"
+      : !map.fog_enabled
+      ? "fog-off"
+      : `fog:${map.id}:${this.fogTool}:${this.fogBrushRadius}`;
+
+    if (sig === this._lastFogBarSig) return;
+    this._lastFogBarSig = sig;
+
+    if (!dm || !map) {
       this.fogSubbar.classList.add("hidden");
       this.viewport.classList.remove("fog-painting", "zone-drawing");
       return;
@@ -731,7 +781,7 @@ export class BattleMapController {
       this.fogSubbar.innerHTML = `
         <strong>Draw Room Zone:</strong>
         <span style="color:var(--text-secondary);">Click &amp; drag a rectangle on the map to assign a room</span>
-        <button id="btn-cancel-zone-draw" class="btn btn-primary btn-xs btn-pill" type="button">Done</button>
+        <button id="btn-cancel-zone-draw" class="btn btn-primary btn-xs btn-pill" type="button" data-help="Finish drawing room zones and return to normal map controls.">Done</button>
       `;
       this.fogSubbar.querySelector("#btn-cancel-zone-draw")?.addEventListener("click", () => this.setZoneDrawMode(false));
       return;
@@ -748,13 +798,13 @@ export class BattleMapController {
 
     this.fogSubbar.innerHTML = `
       <strong>Fog:</strong>
-      <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "off" ? "active" : ""}" data-fog-tool="off" type="button">Move Tokens</button>
-      <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "reveal" ? "active" : ""}" data-fog-tool="reveal" type="button">Reveal Brush</button>
-      <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "hide" ? "active" : ""}" data-fog-tool="hide" type="button">Hide Brush</button>
-      <input id="fog-brush-range" type="range" min="30" max="220" value="${this.fogBrushRadius}" style="width:76px;" />
-      <button id="btn-fog-reveal-all" class="btn btn-xs btn-pill" type="button">Reveal All</button>
-      <button id="btn-fog-cover-all" class="btn btn-xs btn-pill" type="button">Cover All</button>
-      <button id="btn-fog-undo" class="btn btn-xs btn-pill" type="button">Undo</button>
+      <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "off" ? "active" : ""}" data-fog-tool="off" data-help="Switch back to dragging tokens without painting Fog of War." type="button">Move Tokens</button>
+      <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "reveal" ? "active" : ""}" data-fog-tool="reveal" data-help="Drag on the map to reveal Fog of War — updates sync smoothly to players when you release the mouse." type="button">Reveal Brush</button>
+      <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "hide" ? "active" : ""}" data-fog-tool="hide" data-help="Drag on the map to re-cover areas in Fog of War — syncs to players when you release the mouse." type="button">Hide Brush</button>
+      <input id="fog-brush-range" type="range" min="30" max="220" value="${this.fogBrushRadius}" data-help="Adjust the Fog of War brush radius." style="width:76px;" />
+      <button id="btn-fog-reveal-all" class="btn btn-xs btn-pill" data-help="Reveal the entire battle map to all players immediately." type="button">Reveal All</button>
+      <button id="btn-fog-cover-all" class="btn btn-xs btn-pill" data-help="Cover the entire battle map in darkness for players." type="button">Cover All</button>
+      <button id="btn-fog-undo" class="btn btn-xs btn-pill" data-help="Undo the most recent Fog of War brushstroke." type="button">Undo</button>
     `;
 
     this.fogSubbar.querySelectorAll("[data-fog-tool]").forEach((btn) => {
@@ -771,20 +821,43 @@ export class BattleMapController {
     const map = this.getActiveMap();
     const hintPill = document.getElementById("map-hint-pill");
     if (!state || !map || !this.selectedTokenId) {
-      this.quickbar.classList.add("hidden");
-      hintPill?.classList.remove("hidden");
+      if (this._lastQuickbarSig !== "hidden") {
+        this._lastQuickbarSig = "hidden";
+        this.quickbar.classList.add("hidden");
+        hintPill?.classList.remove("hidden");
+      }
       return;
     }
 
     const tok = this.getMapTokens().find((t) => t.id === this.selectedTokenId);
     if (!tok) {
       this.selectedTokenId = null;
-      this.quickbar.classList.add("hidden");
-      hintPill?.classList.remove("hidden");
+      if (this._lastQuickbarSig !== "hidden") {
+        this._lastQuickbarSig = "hidden";
+        this.quickbar.classList.add("hidden");
+        hintPill?.classList.remove("hidden");
+      }
       return;
     }
 
     const dm = this.isDM();
+    const qSig = JSON.stringify({
+      dm,
+      id: tok.id,
+      name: tok.name,
+      faction: tok.faction,
+      size: tok.size,
+      hp: tok.hp,
+      max_hp: tok.max_hp,
+      temp_hp: tok.temp_hp,
+      hp_status: tok.hp_status,
+      hidden: tok.hidden,
+      owner: tok.owner_player_id,
+      me: state.viewer?.player_id,
+    });
+    if (qSig === this._lastQuickbarSig) return;
+    this._lastQuickbarSig = qSig;
+
     this.quickbar.classList.remove("hidden");
     hintPill?.classList.add("hidden");
 
@@ -1542,30 +1615,65 @@ export class BattleMapController {
     g.restore();
   }
 
+  _drawFogStroke(fg, s, scale) {
+    fg.globalCompositeOperation = s.mode === "reveal" ? "destination-out" : "source-over";
+    fg.fillStyle = "#090a0d";
+    fg.strokeStyle = "#090a0d";
+    if (s.shape === "path" && Array.isArray(s.points) && s.points.length > 0) {
+      const r = (s.r || 85) * scale;
+      if (s.points.length === 1) {
+        fg.beginPath();
+        fg.arc(s.points[0][0] * scale, s.points[0][1] * scale, r, 0, Math.PI * 2);
+        fg.fill();
+      } else {
+        fg.lineCap = "round";
+        fg.lineJoin = "round";
+        fg.lineWidth = r * 2;
+        fg.beginPath();
+        fg.moveTo(s.points[0][0] * scale, s.points[0][1] * scale);
+        for (let i = 1; i < s.points.length; i++) {
+          fg.lineTo(s.points[i][0] * scale, s.points[i][1] * scale);
+        }
+        fg.stroke();
+      }
+      return;
+    }
+    fg.beginPath();
+    if (s.shape === "rect") fg.rect(s.x * scale, s.y * scale, s.w * scale, s.h * scale);
+    else fg.arc(s.x * scale, s.y * scale, s.r * scale, 0, Math.PI * 2);
+    fg.fill();
+  }
+
   _renderFogLayer(g, map, isDM) {
     const scale = 0.5;
     const fw = Math.max(1, Math.round(map.width * scale));
     const fh = Math.max(1, Math.round(map.height * scale));
-    if (this.fogCanvas.width !== fw || this.fogCanvas.height !== fh) {
-      this.fogCanvas.width = fw;
-      this.fogCanvas.height = fh;
+    const strokes = map.fog_strokes || [];
+    const pend = this.pendingFogStroke && this.pendingFogStroke.map_id === map.id ? this.pendingFogStroke : null;
+    const lastS = strokes[strokes.length - 1];
+    const fogSig = `${map.id}|${fw}x${fh}|${map.fog_default_hidden !== false}|${strokes.length}|${lastS ? `${lastS.mode}:${lastS.shape}:${lastS.x || 0}:${(lastS.points || []).length}` : ""}|${pend ? pend.points.length : 0}`;
+
+    if (fogSig !== this._lastFogCanvasSig || this.fogCanvas.width !== fw || this.fogCanvas.height !== fh) {
+      this._lastFogCanvasSig = fogSig;
+      if (this.fogCanvas.width !== fw || this.fogCanvas.height !== fh) {
+        this.fogCanvas.width = fw;
+        this.fogCanvas.height = fh;
+      }
+      const fg = this.fogCtx;
+      fg.save();
+      fg.clearRect(0, 0, fw, fh);
+      if (map.fog_default_hidden !== false) {
+        fg.fillStyle = "#090a0d";
+        fg.fillRect(0, 0, fw, fh);
+      }
+      for (const s of strokes) {
+        this._drawFogStroke(fg, s, scale);
+      }
+      if (pend) {
+        this._drawFogStroke(fg, pend, scale);
+      }
+      fg.restore();
     }
-    const fg = this.fogCtx;
-    fg.save();
-    fg.clearRect(0, 0, fw, fh);
-    if (map.fog_default_hidden !== false) {
-      fg.fillStyle = "#090a0d";
-      fg.fillRect(0, 0, fw, fh);
-    }
-    for (const s of map.fog_strokes || []) {
-      fg.globalCompositeOperation = s.mode === "reveal" ? "destination-out" : "source-over";
-      fg.fillStyle = "#090a0d";
-      fg.beginPath();
-      if (s.shape === "rect") fg.rect(s.x * scale, s.y * scale, s.w * scale, s.h * scale);
-      else fg.arc(s.x * scale, s.y * scale, s.r * scale, 0, Math.PI * 2);
-      fg.fill();
-    }
-    fg.restore();
 
     g.save();
     g.globalAlpha = isDM ? 0.52 : 0.99;

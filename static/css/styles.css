@@ -1010,7 +1010,10 @@ body.role-player #dm-status-bar {
 
 .side-panel-body > * {
   flex-shrink: 0;
-  animation: fadeSlideUp 0.22s var(--ease-spring);
+}
+
+.side-panel-body.panel-entering > * {
+  animation: fadeSlideUp 0.24s var(--ease-spring) both;
 }
 
 /* Frosted Cards & Tree Lists */
@@ -1021,7 +1024,7 @@ body.role-player #dm-status-bar {
   padding: 13px;
   box-shadow: var(--specular);
   min-width: 0;
-  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+  transition: border-color 0.18s ease, box-shadow 0.2s var(--ease-spring), transform 0.18s var(--ease-spring);
 }
 
 .panel-card.drop-target-active {
@@ -1407,6 +1410,103 @@ body.role-player #dm-status-bar {
 .weight-bar-fill {
   background: var(--accent-grad);
 }
+
+/* =====================================================
+   3-SECOND DELAYED HELP TOOLTIP BUBBLE
+   ===================================================== */
+.help-bubble {
+  position: fixed;
+  max-width: 280px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--bg-panel-glass);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--specular), var(--shadow-lg);
+  backdrop-filter: blur(18px);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.42;
+  pointer-events: none;
+  z-index: 95;
+  opacity: 0;
+  transform: translateY(6px) scale(0.96);
+  transition: opacity 0.2s var(--ease-spring), transform 0.22s var(--ease-spring);
+}
+
+.help-bubble[data-pos="bottom"] {
+  transform: translateY(-6px) scale(0.96);
+}
+
+.help-bubble.visible {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+/* =====================================================
+   LIVE ENEMY COMBAT TRACKER & SRD AUTOFILL CARDS
+   ===================================================== */
+.enemy-tracker-card {
+  background: var(--grad-upgrade);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--enemy);
+  border-radius: var(--radius-md);
+  padding: 11px 12px;
+  box-shadow: var(--specular);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 0.18s ease, box-shadow 0.2s var(--ease-spring), transform 0.18s var(--ease-spring);
+}
+
+.enemy-tracker-card.ally-card {
+  border-left-color: var(--ally);
+}
+
+.enemy-tracker-card.enemy-defeated {
+  opacity: 0.56;
+}
+
+.enemy-stat-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.enemy-ab-cell {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 4px 2px;
+  text-align: center;
+  font-size: 11px;
+}
+
+.enemy-ab-cell input {
+  width: 100%;
+  border: none;
+  background: transparent;
+  text-align: center;
+  font-size: 12.5px;
+  padding: 1px 0;
+}
+
+.enemy-attack-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+
+/* Smoother spring micro-animations */
+.btn:active:not(:disabled) { transform: scale(0.97); }
+.rail-btn { transition: background 0.18s var(--ease-spring), color 0.16s ease, border-color 0.18s ease, transform 0.14s var(--ease-spring); }
+.rail-btn:active { transform: scale(0.95); }
+.modal-backdrop { transition: opacity 0.2s ease; }
 
 @media (max-width: 900px) {
   .lobby-grid { grid-template-columns: 1fr; }

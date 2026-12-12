@@ -648,10 +648,33 @@ export class CharacterSheetController {
     });
 
     container.querySelector("#btn-add-spell")?.addEventListener("click", () => {
+      const srdSpells = this.ctx.getCompendium?.()?.spells || [];
       this.ctx.openModal(
-        "Add Spell",
+        "Add Spell (with 5e SRD Autofill)",
         `
         <form id="add-spell-form" class="form-stack">
+          ${
+            srdSpells.length
+              ? `
+                <div style="padding:9px; border-radius:9px; background:var(--bg-input); border:1px solid var(--border); display:flex; flex-direction:column; gap:6px;">
+                  <label class="field-label" style="margin:0;">Autofill from 5e SRD Spellbook (${srdSpells.length} Spells)</label>
+                  <input id="sp-srd-search" class="input input-sm" placeholder="Filter by spell name, level, or school..." />
+                  <div style="display:flex; gap:6px;">
+                    <select id="sp-srd-select" class="select select-sm" style="flex:1;">
+                      <option value="">Choose a 5e SRD spell to autofill...</option>
+                      ${srdSpells
+                        .map(
+                          (sp) =>
+                            `<option value="${esc(sp.name)}">${esc(sp.name)} (${sp.level === 0 ? "Cantrip" : `Lvl ${sp.level}`} · ${esc(sp.school)})</option>`
+                        )
+                        .join("")}
+                    </select>
+                    <button type="button" class="btn btn-xs" id="btn-sp-srd-fill">Autofill</button>
+                  </div>
+                </div>
+              `
+              : ""
+          }
           <div class="form-row">
             <div>
               <label class="field-label">Spell Name</label>
@@ -663,8 +686,8 @@ export class CharacterSheetController {
             </div>
           </div>
           <div>
-            <label class="field-label">Notes</label>
-            <input id="sp-notes" class="input" style="width:100%" placeholder="8d6 fire, 20ft sphere, DEX save" />
+            <label class="field-label">Notes (Editable)</label>
+            <textarea id="sp-notes" class="textarea" rows="2" style="width:100%; min-height:56px;" placeholder="8d6 fire, 20ft sphere, DEX save"></textarea>
           </div>
           <div style="display:flex; justify-content:flex-end; gap:8px;">
             <button type="button" class="btn" id="modal-cancel">Cancel</button>
@@ -673,6 +696,37 @@ export class CharacterSheetController {
         </form>
         `,
         (root) => {
+          const searchEl = root.querySelector("#sp-srd-search");
+          const selEl = root.querySelector("#sp-srd-select");
+          searchEl?.addEventListener("input", () => {
+            const q = searchEl.value.trim().toLowerCase();
+            const list = q
+              ? srdSpells.filter(
+                  (sp) =>
+                    sp.name.toLowerCase().includes(q) ||
+                    sp.school.toLowerCase().includes(q) ||
+                    String(sp.level) === q
+                )
+              : srdSpells;
+            selEl.innerHTML =
+              `<option value="">Choose a 5e SRD spell to autofill...</option>` +
+              list
+                .map(
+                  (sp) =>
+                    `<option value="${esc(sp.name)}">${esc(sp.name)} (${sp.level === 0 ? "Cantrip" : `Lvl ${sp.level}`} · ${esc(sp.school)})</option>`
+                )
+                .join("");
+          });
+          const applyFill = () => {
+            const sp = srdSpells.find((x) => x.name === selEl?.value);
+            if (!sp) return;
+            root.querySelector("#sp-name").value = sp.name;
+            root.querySelector("#sp-lvl").value = sp.level;
+            root.querySelector("#sp-notes").value = sp.notes || sp.summary || "";
+          };
+          root.querySelector("#btn-sp-srd-fill")?.addEventListener("click", applyFill);
+          selEl?.addEventListener("change", applyFill);
+
           root.querySelector("#modal-cancel").addEventListener("click", () => this.ctx.closeModal());
           root.querySelector("#add-spell-form").addEventListener("submit", (e) => {
             e.preventDefault();

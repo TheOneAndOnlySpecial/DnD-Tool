@@ -489,6 +489,155 @@ class TabletopEndToEndTest(unittest.TestCase):
             ws_p2.close()
             ws_dm.close()
 
+    def test_security_hardening_srd_enemy_stats_and_path_fog(self):
+        """Test security headers, upload validation, SRD compendium, full enemy stat blocks, path fog strokes, and PIN rate limit."""
+        # 1. Security headers present on root page
+        with urllib.request.urlopen(BASE_URL + "/", timeout=5) as resp:
+            self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
+            self.assertIn("script-src 'self'", resp.headers.get("Content-Security-Policy", ""))
+
+        # 2. SRD Compendium endpoint returns offline 5e monsters & spells
+        st_srd, comp = http_json("GET", "/api/srd/compendium")
+        self.assertEqual(st_srd, 200)
+        self.assertGreaterEqual(len(comp["monsters"]), 40)
+        self.assertGreaterEqual(len(comp["spells"]), 60)
+        owlbear = next(m for m in comp["monsters"] if m["name"] == "Owlbear")
+        self.assertEqual(owlbear["ac"], 13)
+        self.assertEqual(owlbear["hp"], 59)
+
+        # 3. Reject spoofed SVG/XSS upload to /api/maps/upload and fake PDF upload
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        boundary = "----SecTestBoundary"
+        svg_payload = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="evil.png"\r\n'
+            "Content-Type: image/png\r\n\r\n"
+            "<svg onload=alert(1)></svg>\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        req_svg = urllib.request.Request(BASE_URL + "/api/maps/upload", data=svg_payload, method="POST")
+        req_svg.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+        req_svg.add_header("X-DM-Token", dm_auth["token"])
+        with self.assertRaises(urllib.error.HTTPError) as ctx_svg:
+            urllib.request.urlopen(req_svg, timeout=5)
+        self.assertEqual(ctx_svg.exception.code, 400)
+
+        fake_pdf = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="fake.pdf"\r\n'
+            "Content-Type: application/pdf\r\n\r\n"
+            "NOT A REAL PDF FILE\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        req_pdf = urllib.request.Request(BASE_URL + "/api/characters/import-pdf", data=fake_pdf, method="POST")
+        req_pdf.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+        with self.assertRaises(urllib.error.HTTPError) as ctx_pdf:
+            urllib.request.urlopen(req_pdf, timeout=5)
+        self.assertEqual(ctx_pdf.exception.code, 400)
+
+        # 4. Enemy full stat block on live token (visible to DM, stripped for Players) + deferred path fog brushstroke
+        http_json("POST", "/api/demo/populate", {})
+        _, lobby = http_json("GET", "/api/lobby")
+        p1_id = lobby["players"][0]["id"]
+        _, p1_auth = http_json("POST", "/api/auth/player", {"player_id": p1_id})
+
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_auth['token']}", timeout=5)
+        ws_p1 = websocket.create_connection(
+            f"{WS_URL}?role=player&player_id={p1_id}&token={p1_auth['token']}", timeout=5
+        )
+        try:
+            ws_recv_until(ws_dm, "state")
+            ws_recv_until(ws_p1, "state")
+
+            ack_add, st_dm = ws_call(
+                ws_dm,
+                "s1",
+                "add_token",
+                {
+                    "name": owlbear["name"],
+                    "faction": "enemy",
+                    "size": owlbear["size"],
+                    "hp": owlbear["hp"],
+                    "max_hp": owlbear["hp"],
+                    "ac": owlbear["ac"],
+                    "cr": owlbear["cr"],
+                    "speed": owlbear["speed"],
+                    "creature_type": owlbear["creature_type"],
+                    "abilities": owlbear["abilities"],
+                    "attacks": owlbear["attacks"],
+                    "traits": owlbear["traits"],
+                },
+            )
+            self.assertTrue(ack_add["ok"])
+            tok_id = ack_add["token"]["id"]
+
+            # DM updates live enemy AC & abilities
+            ack_upd, st_dm2 = ws_call(
+                ws_dm,
+                "s2",
+                "update_token",
+                {"token_id": tok_id, "ac": 16, "abilities": {"str": 22}, "hp_delta": -15},
+            )
+            self.assertTrue(ack_upd["ok"])
+            dm_tok = next(t for t in st_dm2["tokens"] if t["id"] == tok_id)
+            self.assertEqual(dm_tok["ac"], 16)
+            self.assertEqual(dm_tok["hp"], 44)
+            self.assertEqual(dm_tok["abilities"]["str"], 22)
+
+            # Player receives token WITHOUT private DM stat block fields
+            p_st = None
+            for _ in range(6):
+                ws_p1.settimeout(0.4)
+                try:
+                    fr = json.loads(ws_p1.recv())
+                    if fr.get("type") == "state":
+                        p_st = fr["data"]
+                except Exception:
+                    break
+            ws_p1.settimeout(5)
+            p_tok = next(t for t in p_st["tokens"] if t["id"] == tok_id)
+            self.assertNotIn("ac", p_tok)
+            self.assertNotIn("abilities", p_tok)
+            self.assertNotIn("attacks", p_tok)
+            self.assertNotIn("traits", p_tok)
+
+            # Deferred path fog brushstroke adds 1 stroke and undo removes it cleanly
+            active_mid = st_dm2["active_map_id"]
+            ack_fg, st_fg = ws_call(
+                ws_dm,
+                "s3",
+                "fog_stroke",
+                {
+                    "map_id": active_mid,
+                    "op": "stroke",
+                    "mode": "reveal",
+                    "shape": "path",
+                    "r": 80,
+                    "points": [[120, 120], [220, 180], [340, 210]],
+                },
+            )
+            self.assertTrue(ack_fg["ok"])
+            m_after = next(m for m in st_fg["maps"] if m["id"] == active_mid)
+            self.assertEqual(len(m_after["fog_strokes"]), 1)
+            self.assertEqual(m_after["fog_strokes"][0]["shape"], "path")
+
+            ack_undo, st_undo = ws_call(ws_dm, "s4", "fog_stroke", {"map_id": active_mid, "op": "undo"})
+            self.assertTrue(ack_undo["ok"])
+            m_undo = next(m for m in st_undo["maps"] if m["id"] == active_mid)
+            self.assertEqual(len(m_undo["fog_strokes"]), 0)
+        finally:
+            ws_p1.close()
+            ws_dm.close()
+
+        # 5. DM PIN brute-force lockout triggers HTTP 429 after 8 failed attempts
+        statuses = []
+        for _ in range(9):
+            code, _ = http_json("POST", "/api/auth/dm", {"pin": "0000"})
+            statuses.append(code)
+        self.assertEqual(statuses[:8], [401] * 8)
+        self.assertEqual(statuses[8], 429)
+
 
 if __name__ == "__main__":
     unittest.main()
