@@ -201,16 +201,64 @@ class TabletopApp {
   // --- Theme ---
 
   _initTheme() {
-    this.applyTheme(localStorage.getItem(THEME_KEY) || "dark");
+    let stored = null;
+    try {
+      stored = localStorage.getItem(THEME_KEY);
+    } catch {
+      stored = null;
+    }
+    const mq = typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-color-scheme: light)")
+      : null;
+
+    if (stored === "light" || stored === "dark") {
+      this.applyTheme(stored, { persist: false });
+    } else {
+      this.applyTheme(mq?.matches ? "light" : "dark", { persist: false, syncMetaAuto: true });
+    }
+
+    // Keep Pop-Out TV & multiple tabs in sync when theme changes elsewhere
+    window.addEventListener("storage", (e) => {
+      if (e.key !== THEME_KEY) return;
+      if (e.newValue === "light" || e.newValue === "dark") {
+        this.applyTheme(e.newValue, { persist: false });
+      } else {
+        this.applyTheme(mq?.matches ? "light" : "dark", { persist: false, syncMetaAuto: true });
+      }
+    });
+
+    // Follow OS theme changes when the user hasn't explicitly overridden it
+    mq?.addEventListener?.("change", (e) => {
+      let currentStored = null;
+      try {
+        currentStored = localStorage.getItem(THEME_KEY);
+      } catch {
+        currentStored = null;
+      }
+      if (!currentStored) {
+        this.applyTheme(e.matches ? "light" : "dark", { persist: false, syncMetaAuto: true });
+      }
+    });
   }
 
-  applyTheme(theme) {
+  applyTheme(theme, { persist = true, syncMetaAuto = false } = {}) {
     const next = theme === "light" ? "light" : "dark";
-    document.documentElement.setAttribute("data-theme", next);
-    localStorage.setItem(THEME_KEY, next);
+    document.documentElement.dataset.theme = next;
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (meta) {
+      meta.content = syncMetaAuto ? "light dark" : next;
+    }
+    if (persist) {
+      try {
+        localStorage.setItem(THEME_KEY, next);
+      } catch {
+        // ignore storage restrictions
+      }
+    }
     const sun = document.getElementById("theme-icon-sun");
     const moon = document.getElementById("theme-icon-moon");
     const lobbyBtn = document.getElementById("btn-lobby-theme");
+    const railBtn = document.getElementById("btn-theme-toggle");
     const railLbl = document.getElementById("theme-toggle-label");
     if (sun && moon) {
       sun.classList.toggle("hidden", next === "light");
@@ -218,6 +266,10 @@ class TabletopApp {
     }
     if (lobbyBtn) {
       lobbyBtn.textContent = next === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode";
+      lobbyBtn.setAttribute("aria-pressed", String(next === "light"));
+    }
+    if (railBtn) {
+      railBtn.setAttribute("aria-pressed", String(next === "light"));
     }
     if (railLbl) {
       railLbl.textContent = next === "dark" ? "Light Mode" : "Dark Mode";
@@ -225,8 +277,8 @@ class TabletopApp {
   }
 
   toggleTheme() {
-    const cur = document.documentElement.getAttribute("data-theme") || "dark";
-    this.applyTheme(cur === "dark" ? "light" : "dark");
+    const cur = document.documentElement.dataset.theme || "dark";
+    this.applyTheme(cur === "dark" ? "light" : "dark", { persist: true });
   }
 
   // --- Boot & Global Listeners ---
@@ -298,9 +350,9 @@ class TabletopApp {
     document.getElementById("btn-theme-toggle")?.addEventListener("click", () => this.toggleTheme());
     document.getElementById("btn-lobby-theme")?.addEventListener("click", () => this.toggleTheme());
 
-    document.getElementById("btn-copy-lobby-url")?.addEventListener("click", () => {
-      copyText(this.lobbyInfo?.join_url || window.location.origin);
-      this.showToast("Wi-Fi URL copied!", "success");
+    document.getElementById("btn-copy-lobby-url")?.addEventListener("click", async () => {
+      const ok = await copyText(this.lobbyInfo?.join_url || window.location.origin);
+      this.showToast(ok ? "Wi-Fi URL copied!" : "Copy failed — select and copy the URL manually.", ok ? "success" : "error");
     });
 
     // Lobby 1-Click Test Data
@@ -460,9 +512,7 @@ class TabletopApp {
       this.refreshLobby();
     });
 
-    document.getElementById("modal-root")?.addEventListener("click", (e) => {
-      if (e.target.id === "modal-root") this.closeModal();
-    });
+    this._initModalDialog();
   }
 
   // --- Side Panel ---
@@ -1313,18 +1363,117 @@ class TabletopApp {
     );
   }
 
+  _supportsTopLayerExit() {
+    return (
+      typeof CSS !== "undefined" &&
+      typeof CSS.supports === "function" &&
+      CSS.supports("transition-behavior", "allow-discrete") &&
+      CSS.supports("transition-property", "overlay") &&
+      CSS.supports("selector(:modal)")
+    );
+  }
+
+  _initModalDialog() {
+    const root = document.getElementById("modal-root");
+    if (!root || !(root instanceof HTMLDialogElement)) return;
+
+    this._modalCleanupTimer = null;
+    this._modalCloseFallbackTimer = null;
+
+    // Fallback for browsers without native closedby="any" (Safari / older engines):
+    // Track pointerdown + pointerup outside dialog rect so text-selection drags never dismiss.
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      let pointerDownOutside = false;
+      const isOutside = (e) => {
+        const rect = root.getBoundingClientRect();
+        return (
+          e.clientX < rect.left ||
+          e.clientX > rect.right ||
+          e.clientY < rect.top ||
+          e.clientY > rect.bottom
+        );
+      };
+      root.addEventListener("pointerdown", (e) => {
+        pointerDownOutside = e.target === root && isOutside(e);
+      });
+      root.addEventListener("pointerup", (e) => {
+        const shouldClose = pointerDownOutside && e.target === root && isOutside(e);
+        pointerDownOutside = false;
+        if (shouldClose && root.open) {
+          this.closeModal();
+        }
+      });
+    }
+
+    // Intercept Escape ('cancel') to animate exit smoothly in engines lacking overlay transitions
+    root.addEventListener("cancel", (e) => {
+      if (!this._supportsTopLayerExit() && root.open && !root.hasAttribute("data-closing")) {
+        e.preventDefault();
+        this.closeModal();
+      }
+    });
+
+    // Defer DOM cleanup until exit transition completes so closing fade never flashes empty
+    root.addEventListener("close", () => {
+      delete root.dataset.closing;
+      root.returnValue = "";
+      clearTimeout(this._modalCloseFallbackTimer);
+      clearTimeout(this._modalCleanupTimer);
+      this._modalCleanupTimer = setTimeout(() => {
+        if (!root.open) root.innerHTML = "";
+      }, 240);
+    });
+  }
+
   openModal(title, bodyHtml, onMount) {
     const root = document.getElementById("modal-root");
-    root.innerHTML = `<div class="modal-card"><div class="modal-header"><h3>${esc(title)}</h3><button type="button" class="btn btn-ghost btn-xs" id="modal-x">✕</button></div><div class="modal-body">${bodyHtml}</div></div>`;
-    root.classList.remove("hidden");
+    if (!root) return;
+    clearTimeout(this._modalCleanupTimer);
+    clearTimeout(this._modalCloseFallbackTimer);
+    delete root.dataset.closing;
+
+    root.innerHTML = `
+      <div class="modal-header">
+        <h1 id="modal-title">${esc(title)}</h1>
+        <button type="button" class="btn btn-ghost btn-xs modal-close-btn" id="modal-x" aria-label="Close dialog">✕</button>
+      </div>
+      <div class="modal-body">${bodyHtml}</div>
+    `;
     root.querySelector("#modal-x")?.addEventListener("click", () => this.closeModal());
+
+    if (typeof root.showModal === "function") {
+      if (!root.open) root.showModal();
+    } else {
+      root.classList.remove("hidden");
+    }
     if (onMount) onMount(root);
   }
 
   closeModal() {
     const root = document.getElementById("modal-root");
-    root.classList.add("hidden");
-    root.innerHTML = "";
+    if (!root) return;
+    if (typeof root.close !== "function") {
+      root.classList.add("hidden");
+      root.innerHTML = "";
+      return;
+    }
+    if (!root.open) return;
+
+    if (this._supportsTopLayerExit()) {
+      root.close();
+      return;
+    }
+
+    // Fallback exit animation for engines without discrete top-layer overlay transitions
+    if (root.hasAttribute("data-closing")) return;
+    root.dataset.closing = "";
+    const finishClose = () => {
+      clearTimeout(this._modalCloseFallbackTimer);
+      delete root.dataset.closing;
+      if (root.open) root.close();
+    };
+    root.addEventListener("transitionend", finishClose, { once: true });
+    this._modalCloseFallbackTimer = setTimeout(finishClose, 260);
   }
 
   showToast(message, level = "info", actionBtn = null) {

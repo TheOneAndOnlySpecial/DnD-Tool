@@ -89,24 +89,32 @@ export function initials(name) {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
-export function copyText(text) {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    return navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
+export async function copyText(text) {
+  if (!text) return false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy fallback (e.g. non-HTTPS LAN IP or clipboard permission denial)
+    }
   }
-  return fallbackCopy(text);
+  return legacyCopy(text);
 }
 
-function fallbackCopy(text) {
-  const ta = document.createElement("textarea");
-  ta.value = text;
-  ta.style.position = "fixed";
-  ta.style.opacity = "0";
-  document.body.appendChild(ta);
-  ta.select();
+function legacyCopy(text) {
+  const previousFocus = document.activeElement;
+  const field = Object.assign(document.createElement("textarea"), { value: text });
+  field.setAttribute("readonly", "");
+  field.style.cssText = "position:fixed;inset-block-start:0;opacity:0;pointer-events:none";
+  document.body.append(field);
+  field.select();
   try {
-    document.execCommand("copy");
+    return document.execCommand("copy");
   } catch {
-    // ignore
+    return false;
+  } finally {
+    field.remove();
+    previousFocus?.focus?.({ preventScroll: true });
   }
-  document.body.removeChild(ta);
 }

@@ -24,7 +24,7 @@ export class UpgradesController {
   _startDraft(existing = null) {
     this.showForm = true;
     this.editingId = existing && existing.id ? existing.id : null;
-    this.draftData = existing ? JSON.parse(JSON.stringify(existing)) : null;
+    this.draftData = existing ? structuredClone(existing) : null;
     this.draftItems = existing ? (existing.add_items || []).map((x) => ({ ...x })) : [];
     this.draftSpells = existing ? (existing.add_spells || []).map((x) => ({ ...x })) : [];
   }

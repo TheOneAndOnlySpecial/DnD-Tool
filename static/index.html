@@ -3,9 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
   <meta name="description" content="Locally hosted LAN D&D tabletop with map builder, room builder, PDF character import, Bag of Holding drag-and-drop, and frosted-glass dark/light themes." />
   <title>Tabletop LAN — Local D&amp;D Map &amp; Campaign Studio</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpolygon points='32,4 58,19 58,45 32,60 6,45 6,19' fill='%2318191d' stroke='%23f4f5f7' stroke-width='4'/%3E%3Ctext x='32' y='40' text-anchor='middle' fill='%23f4f5f7' font-family='sans-serif' font-size='22'%3E20%3C/text%3E%3C/svg%3E" />
+  <script src="/static/js/theme-init.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400&family=Plus+Jakarta+Sans:wght@400&display=swap" rel="stylesheet" />
@@ -330,7 +332,7 @@
         <div id="player-roll-prompt-banner" class="player-roll-banner hidden"></div>
 
         <!-- Scene & Handout Spotlight Overlay (Players & Pop-Out TV) -->
-        <div id="spotlight-overlay" class="spotlight-overlay hidden"></div>
+        <div id="spotlight-overlay" class="spotlight-overlay hidden" role="region" aria-label="Scene spotlight"></div>
 
         <!-- Edge-Docked Initiative Bar -->
         <div id="initiative-bar" class="floating-init-bar hidden"></div>
@@ -352,9 +354,9 @@
 
         <!-- Compact Edge Zoom Pill -->
         <div class="floating-zoom-bar">
-          <button id="btn-map-zoom-out" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Zoom out on the battle map (scroll all the way out inside a Room to return to the Whole Map).">−</button>
+          <button id="btn-map-zoom-out" class="btn btn-ghost btn-xs btn-pill" type="button" aria-label="Zoom out" data-help="Zoom out on the battle map (scroll all the way out inside a Room to return to the Whole Map).">−</button>
           <button id="btn-map-fit" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Center and fit the entire battle map neatly inside your screen.">Fit</button>
-          <button id="btn-map-zoom-in" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Zoom in closer on the battle map (or scroll mouse wheel up).">+</button>
+          <button id="btn-map-zoom-in" class="btn btn-ghost btn-xs btn-pill" type="button" aria-label="Zoom in" data-help="Zoom in closer on the battle map (or scroll mouse wheel up).">+</button>
         </div>
 
         <div id="map-hint-pill" class="map-hint-pill">
@@ -380,13 +382,13 @@
   </div>
 
   <!-- RMB Context Menu Popup -->
-  <div id="ctx-menu" class="ctx-menu hidden"></div>
+  <div id="ctx-menu" class="ctx-menu hidden" role="menu"></div>
 
-  <!-- Generic Modal Container -->
-  <div id="modal-root" class="modal-backdrop hidden"></div>
+  <!-- Native Modal Dialog (Top-Layer, Light-Dismiss, Focus Trapping) -->
+  <dialog id="modal-root" class="modal-dialog" closedby="any" aria-labelledby="modal-title"></dialog>
 
   <!-- Toast Notifications -->
-  <div id="toast-stack" class="toast-stack"></div>
+  <div id="toast-stack" class="toast-stack" role="status" aria-live="polite" aria-atomic="false"></div>
 
   <script type="module" src="/static/js/app.js"></script>
 </body>

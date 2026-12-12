@@ -4,6 +4,8 @@
 
 :root,
 [data-theme="dark"] {
+  color-scheme: dark;
+  accent-color: #93c5fd;
   --bg-canvas: #0b0c0f;
   --canvas-dot: rgba(255, 255, 255, 0.045);
   --bg-panel: #15161b;
@@ -64,6 +66,8 @@
 }
 
 [data-theme="light"] {
+  color-scheme: light;
+  accent-color: #1b1d22;
   --bg-canvas: #d4d7dd;
   --canvas-dot: rgba(17, 24, 39, 0.06);
   --bg-panel: #e8eaef;
@@ -125,6 +129,7 @@
 }
 
 :root {
+  color-scheme: light dark;
   --radius-sm: 8px;
   --radius-md: 11px;
   --radius-lg: 15px;
@@ -134,6 +139,9 @@
   --font-sans: "Google Sans", "Product Sans", "Plus Jakarta Sans", "Noto Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "Google Sans", "Product Sans", "Plus Jakarta Sans", ui-monospace, SFMono-Regular, Menlo, sans-serif;
 }
+
+:root[data-theme="dark"] { color-scheme: dark; }
+:root[data-theme="light"] { color-scheme: light; }
 
 *, *::before, *::after {
   box-sizing: border-box;
@@ -161,6 +169,10 @@ h1, h2, h3, h4, h5, h6, strong, b {
   letter-spacing: -0.02em;
 }
 
+h1, h2, h3 {
+  text-wrap: balance;
+}
+
 .mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -168,6 +180,12 @@ h1, h2, h3, h4, h5, h6, strong, b {
 
 button, input, select, textarea { font-family: inherit; font-size: inherit; color: inherit; font-weight: 400; }
 .hidden { display: none !important; }
+
+/* Accessible Keyboard Focus Rings */
+:where(button, a, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--text-primary);
+  outline-offset: 2px;
+}
 
 /* Animations */
 @keyframes fadeSlideUp {
@@ -190,7 +208,11 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
   50% { box-shadow: 0 0 0 4px var(--accent-soft); }
 }
 
-/* Scrollbars */
+/* Scrollbars (Standard CSS + WebKit fallback) */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
 ::-webkit-scrollbar { width: 5px; height: 5px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
@@ -273,9 +295,20 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
   transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
 }
 
+.input:focus-visible, .select:focus-visible, .textarea:focus-visible,
 .input:focus, .select:focus, .textarea:focus {
   border-color: var(--text-primary);
   box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* Post-interaction form validation (:user-invalid / :user-valid) */
+.input:user-invalid, .select:user-invalid, .textarea:user-invalid {
+  border-color: var(--enemy);
+  box-shadow: 0 0 0 2px var(--enemy-soft);
+}
+
+.input:required:user-valid, .textarea:required:user-valid {
+  border-color: rgba(22, 163, 74, 0.55);
 }
 
 .input-sm, .select-sm { padding: 4px 8px; font-size: 12.5px; }
@@ -1002,6 +1035,8 @@ body.role-player #dm-status-bar {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   padding: 14px;
   display: flex;
   flex-direction: column;
@@ -1236,34 +1271,103 @@ body.role-player #dm-status-bar {
 .ctx-item.danger:hover { background: var(--enemy-soft); }
 .ctx-sep { height: 1px; background: var(--border); margin: 3px 6px; }
 
-/* Modals & Toasts */
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.56);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-  z-index: 70;
-  backdrop-filter: blur(6px);
-}
-
-.modal-card {
+/* Native Top-Layer Modal Dialog & Toasts */
+dialog.modal-dialog {
+  padding: 20px;
+  margin: auto;
+  width: min(540px, calc(100vw - 32px));
+  max-width: 540px;
+  max-height: 88dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   background: var(--bg-panel);
+  color: var(--text-primary);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
-  width: 100%;
-  max-width: 540px;
-  max-height: 88vh;
-  overflow-y: auto;
-  padding: 20px;
   box-shadow: var(--specular), var(--shadow-lg);
-  animation: popScale 0.18s var(--ease-spring);
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 0.2s;
+  transition-timing-function: var(--ease-spring);
+  transition-behavior: allow-discrete;
 }
 
-.modal-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
-.modal-header h3 { font-size: 17px; }
+dialog.modal-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.modal-dialog[open]:not([data-closing]) {
+  opacity: 1;
+}
+
+@starting-style {
+  dialog.modal-dialog[open]:not([data-closing]) {
+    opacity: 0;
+  }
+}
+
+dialog.modal-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(0, 0, 0, 0.56);
+  backdrop-filter: blur(6px);
+  opacity: 0;
+  transition-property: opacity, display, overlay;
+  transition-duration: 0.2s;
+  transition-timing-function: ease;
+  transition-behavior: allow-discrete;
+}
+
+dialog.modal-dialog[open]:not([data-closing])::backdrop {
+  opacity: 1;
+}
+
+@starting-style {
+  dialog.modal-dialog[open]:not([data-closing])::backdrop {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.modal-dialog {
+    transform: scale(0.95);
+  }
+  dialog.modal-dialog[open]:not([data-closing]) {
+    transform: scale(1);
+  }
+  @starting-style {
+    dialog.modal-dialog[open]:not([data-closing]) {
+      transform: scale(0.95);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  dialog.modal-dialog,
+  dialog.modal-dialog::backdrop {
+    transition-duration: 0.1s;
+  }
+}
+
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.modal-header h1,
+.modal-header h3 {
+  font-size: 17px;
+  line-height: 1.3;
+  margin: 0;
+}
+.modal-close-btn {
+  min-inline-size: 28px;
+  min-block-size: 28px;
+  padding: 0 6px;
+}
 
 .toast-stack { position: fixed; bottom: 18px; right: 18px; z-index: 85; display: flex; flex-direction: column; gap: 8px; max-width: 360px; }
 .toast {
@@ -1506,7 +1610,6 @@ body.role-player #dm-status-bar {
 .btn:active:not(:disabled) { transform: scale(0.97); }
 .rail-btn { transition: background 0.18s var(--ease-spring), color 0.16s ease, border-color 0.18s ease, transform 0.14s var(--ease-spring); }
 .rail-btn:active { transform: scale(0.95); }
-.modal-backdrop { transition: opacity 0.2s ease; }
 
 .dropzone {
   border: 1.5px dashed var(--border-strong);
@@ -2015,3 +2118,26 @@ body.popout-mode .player-roll-banner {
   font-size: 12px;
 }
 
+/* =========================================================
+   OFFSCREEN LIST RENDERING & REDUCED MOTION ACCESSIBILITY
+   ========================================================= */
+.side-panel-body .dict-card,
+.side-panel-body .upgrade-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 92px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+  dialog.modal-dialog,
+  dialog.modal-dialog::backdrop {
+    transition-duration: 0.1s !important;
+  }
+}

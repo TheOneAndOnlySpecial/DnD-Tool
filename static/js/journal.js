@@ -36,6 +36,10 @@ export class JournalController {
     if (!shouldShow || !spot) {
       overlayEl.classList.add("hidden");
       overlayEl.innerHTML = "";
+      if (this._spotKeyHandler) {
+        window.removeEventListener("keydown", this._spotKeyHandler);
+        this._spotKeyHandler = null;
+      }
       return;
     }
 
@@ -67,11 +71,27 @@ export class JournalController {
       </div>
     `;
 
-    overlayEl.querySelector("#btn-spot-dismiss")?.addEventListener("click", () => {
+    const dismissSpotlight = () => {
       this.dismissedSpotlightId = spot.id;
       this._lastSpotlightSig = "";
       this.renderSpotlightOverlay(overlayEl, isPopout);
-    });
+    };
+
+    overlayEl.querySelector("#btn-spot-dismiss")?.addEventListener("click", dismissSpotlight);
+
+    if (!isPopout) {
+      if (this._spotKeyHandler) {
+        window.removeEventListener("keydown", this._spotKeyHandler);
+      }
+      this._spotKeyHandler = (e) => {
+        if (e.key === "Escape" && !overlayEl.classList.contains("hidden")) {
+          window.removeEventListener("keydown", this._spotKeyHandler);
+          this._spotKeyHandler = null;
+          dismissSpotlight();
+        }
+      };
+      window.addEventListener("keydown", this._spotKeyHandler);
+    }
   }
 
   // =========================================================

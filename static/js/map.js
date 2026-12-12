@@ -284,6 +284,7 @@ export class BattleMapController {
       }
     });
     window.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       const tag = document.activeElement?.tagName;
       const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
       if (e.key === "Control" || e.key === "Meta") {

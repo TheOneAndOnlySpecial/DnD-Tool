@@ -303,7 +303,10 @@ export class DMControlsController {
     container.querySelector("#dm-enemy-hp-mode")?.addEventListener("change", (e) => {
       this.ctx.sendAction("set_all_enemy_hp_bars", { mode: e.target.value, clear_overrides: true });
     });
-    container.querySelector("#btn-dm-copy-url")?.addEventListener("click", () => { copyText(joinUrl); this.ctx.showToast("Wi-Fi URL copied!", "success"); });
+    container.querySelector("#btn-dm-copy-url")?.addEventListener("click", async () => {
+      const ok = await copyText(joinUrl);
+      this.ctx.showToast(ok ? "Wi-Fi URL copied!" : "Copy failed — select and copy the URL manually.", ok ? "success" : "error");
+    });
     container.querySelector("#btn-dm-save-name")?.addEventListener("click", () => { this.ctx.sendAction("update_settings", { campaign_name: container.querySelector("#dm-camp-name").value.trim() || "Tabletop Campaign" }); this.ctx.showToast("Saved title.", "success"); });
     container.querySelector("#btn-dm-save-pin")?.addEventListener("click", () => { this.ctx.sendAction("update_settings", { dm_pin: container.querySelector("#dm-pin-edit").value.trim() || "1234" }); this.ctx.showToast("DM PIN updated.", "success"); });
     container.querySelector("#btn-dm-save-maxp")?.addEventListener("click", () => {

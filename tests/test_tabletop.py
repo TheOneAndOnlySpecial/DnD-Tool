@@ -1592,7 +1592,42 @@ class TabletopEndToEndTest(unittest.TestCase):
                 ws_p1.close()
             ws_dm.close()
 
+    def test_v19_modern_web_guidance_frontend_contract(self):
+        """Verify v1.9 Modern Web Guidance frontend upgrades & strict CSP integrity."""
+        with urllib.request.urlopen(f"{BASE_URL}/", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            csp = resp.headers.get("Content-Security-Policy", "")
+            self.assertIn("script-src 'self'", csp)
+            self.assertNotIn("'unsafe-inline'", csp.split("script-src")[1].split(";")[0])
+            html = resp.read().decode("utf-8")
+
+        self.assertIn('<meta name="color-scheme" content="light dark"', html)
+        self.assertIn('<script src="/static/js/theme-init.js"></script>', html)
+        self.assertIn(
+            '<dialog id="modal-root" class="modal-dialog" closedby="any" aria-labelledby="modal-title"></dialog>',
+            html,
+        )
+        self.assertIn('id="toast-stack" class="toast-stack" role="status" aria-live="polite"', html)
+
+        with urllib.request.urlopen(f"{BASE_URL}/static/js/theme-init.js", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            init_js = resp.read().decode("utf-8")
+        self.assertIn("dnd_tabletop_theme_v1", init_js)
+        self.assertIn('meta[name="color-scheme"]', init_js)
+
+        with urllib.request.urlopen(f"{BASE_URL}/static/css/styles.css", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            css = resp.read().decode("utf-8")
+        self.assertIn("dialog.modal-dialog:modal", css)
+        self.assertIn("overscroll-behavior: contain;", css)
+        self.assertIn("transition-behavior: allow-discrete;", css)
+        self.assertIn("@starting-style", css)
+        self.assertIn(":user-invalid", css)
+        self.assertIn("prefers-reduced-motion: reduce", css)
+        self.assertIn("content-visibility: auto;", css)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
