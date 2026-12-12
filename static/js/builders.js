@@ -586,13 +586,14 @@ export class BuildersController {
     const state = this.ctx.getState();
     if (!state || state.viewer?.role !== "dm") return;
     const all = state.enemy_templates || [];
-    const q = this.enemySearch.trim().toLowerCase();
-    const filtered = q ? all.filter((e) => e.name.toLowerCase().includes(q) || (e.notes || "").toLowerCase().includes(q)) : all;
 
-    const listHtml = filtered.length
-      ? filtered
-          .map(
-            (e) => `
+    const renderListHtml = () => {
+      const q = this.enemySearch.trim().toLowerCase();
+      const filtered = q ? all.filter((e) => e.name.toLowerCase().includes(q) || (e.notes || "").toLowerCase().includes(q)) : all;
+      return filtered.length
+        ? filtered
+            .map(
+              (e) => `
           <div class="item-card" draggable="true" data-drag-enemy="${esc(e.id)}" data-drag-name="${esc(e.name)}">
             <div class="item-top">
               <div>
@@ -608,9 +609,10 @@ export class BuildersController {
             </div>
             ${e.notes ? `<div style="font-size:11.5px; color:var(--text-secondary);">${esc(e.notes)}</div>` : ""}
           </div>`
-          )
-          .join("")
-      : `<div style="color:var(--text-muted); font-size:12px;">No matching enemies. Create a custom enemy above!</div>`;
+            )
+            .join("")
+        : `<div style="color:var(--text-muted); font-size:12px;">No matching enemies. Create a custom enemy above!</div>`;
+    };
 
     container.innerHTML = `
       <div class="panel-card">
@@ -624,44 +626,54 @@ export class BuildersController {
         <input id="enemy-search-input" class="input input-sm" style="width:100%;" placeholder="Search enemies..." value="${esc(this.enemySearch)}" />
       </div>
 
-      <div class="panel-card">
-        ${listHtml}
+      <div id="enemy-list-host" class="panel-card">
+        ${renderListHtml()}
       </div>
     `;
 
+    const bindListEvents = () => {
+      const host = container.querySelector("#enemy-list-host");
+      if (!host) return;
+      host.querySelectorAll("[data-drag-enemy]").forEach((card) => {
+        card.addEventListener("dragstart", (e) => {
+          card.classList.add("dragging");
+          e.dataTransfer.setData("application/x-dnd-drag", JSON.stringify({ kind: "enemy_template", template_id: card.dataset.dragEnemy, name: card.dataset.dragName }));
+        });
+        card.addEventListener("dragend", () => card.classList.remove("dragging"));
+      });
+
+      host.querySelectorAll("[data-spawn-enemy]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const map = this.ctx.mapCtrl.getActiveMap();
+          this.ctx.sendAction("spawn_enemy_template", {
+            template_id: btn.dataset.spawnEnemy,
+            map_id: map?.id,
+            x: map ? Math.round(map.width * 0.65) : 600,
+            y: map ? Math.round(map.height * 0.45) : 400,
+          });
+        });
+      });
+
+      host.querySelectorAll("[data-edit-enemy]").forEach((btn) => {
+        btn.addEventListener("click", () => this.openEnemyTemplateModal(all.find((x) => x.id === btn.dataset.editEnemy)));
+      });
+      host.querySelectorAll("[data-del-enemy]").forEach((btn) => {
+        btn.addEventListener("click", () => this.ctx.sendAction("delete_enemy_template", { template_id: btn.dataset.delEnemy }));
+      });
+    };
+
+    bindListEvents();
+
     container.querySelector("#enemy-search-input")?.addEventListener("input", (e) => {
       this.enemySearch = e.target.value;
-      this.renderEnemiesPanel(container);
+      const host = container.querySelector("#enemy-list-host");
+      if (host) {
+        host.innerHTML = renderListHtml();
+        bindListEvents();
+      }
     });
 
     container.querySelector("#btn-new-enemy-tpl")?.addEventListener("click", () => this.openEnemyTemplateModal(null));
-
-    container.querySelectorAll("[data-drag-enemy]").forEach((card) => {
-      card.addEventListener("dragstart", (e) => {
-        card.classList.add("dragging");
-        e.dataTransfer.setData("application/x-dnd-drag", JSON.stringify({ kind: "enemy_template", template_id: card.dataset.dragEnemy, name: card.dataset.dragName }));
-      });
-      card.addEventListener("dragend", () => card.classList.remove("dragging"));
-    });
-
-    container.querySelectorAll("[data-spawn-enemy]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const map = this.ctx.mapCtrl.getActiveMap();
-        this.ctx.sendAction("spawn_enemy_template", {
-          template_id: btn.dataset.spawnEnemy,
-          map_id: map?.id,
-          x: map ? Math.round(map.width * 0.65) : 600,
-          y: map ? Math.round(map.height * 0.45) : 400,
-        });
-      });
-    });
-
-    container.querySelectorAll("[data-edit-enemy]").forEach((btn) => {
-      btn.addEventListener("click", () => this.openEnemyTemplateModal(all.find((x) => x.id === btn.dataset.editEnemy)));
-    });
-    container.querySelectorAll("[data-del-enemy]").forEach((btn) => {
-      btn.addEventListener("click", () => this.ctx.sendAction("delete_enemy_template", { template_id: btn.dataset.delEnemy }));
-    });
   }
 
   openEnemyTemplateModal(existing = null) {
@@ -702,89 +714,282 @@ export class BuildersController {
   }
 
   // =====================================================
-  // 4. ITEMS MAKER & LIBRARY
+  // 4. ITEMS MAKER, LIBRARY & 5e COMPENDIUM
   // =====================================================
+  _getCompendiumItems() {
+    const comp = this.ctx.getCompendium?.() || {};
+    const eq = (comp.equipment || []).map((e) => ({
+      key: `eq:${e.name}`,
+      name: e.name,
+      category: e.category || "Gear",
+      subtype: e.subtype || e.category || "Gear",
+      rarity: "Common",
+      weight: Number(e.weight || 0),
+      cost: e.cost || "",
+      description: e.stats || "",
+      isMagic: false,
+    }));
+    const mag = (comp.magic_items || []).map((m) => ({
+      key: `mag:${m.name}`,
+      name: m.name,
+      category: m.category || "Magic Item",
+      subtype: m.rarity || "Uncommon",
+      rarity: m.rarity || "Uncommon",
+      weight: Number(m.weight || 0),
+      cost: m.attunement ? "Attunement" : "",
+      description: m.description || "",
+      isMagic: true,
+    }));
+    return [...eq, ...mag];
+  }
+
   renderItemsPanel(container) {
     const state = this.ctx.getState();
     if (!state || state.viewer?.role !== "dm") return;
     const all = state.item_templates || [];
     const players = state.players || [];
-    const q = this.itemSearch.trim().toLowerCase();
-    const filtered = q ? all.filter((it) => it.name.toLowerCase().includes(q) || (it.description || "").toLowerCase().includes(q)) : all;
+    const compItems = this._getCompendiumItems();
+    if (!this.itemSourceTab) this.itemSourceTab = "compendium"; // "compendium" | "custom"
+    if (!this.itemCompCat) this.itemCompCat = "All";
 
     const playerOpts = players.map((p) => `<option value="${esc(p.id)}">${esc(p.sheet?.character_name || p.name)}</option>`).join("");
+    const compCats = ["All", "Weapon", "Armor", "Consumable", "Gear", "Magic"];
 
-    const listHtml = filtered.length
-      ? filtered
-          .map(
-            (it) => `
+    const renderListHtml = () => {
+      const q = this.itemSearch.trim().toLowerCase();
+
+      if (this.itemSourceTab === "custom") {
+        const filtered = q
+          ? all.filter((it) => it.name.toLowerCase().includes(q) || (it.description || "").toLowerCase().includes(q) || (it.category || "").toLowerCase().includes(q))
+          : all;
+        return filtered.length
+          ? filtered
+              .map(
+                (it) => `
+            <div class="item-card">
+              <div class="item-top">
+                <div>
+                  <strong>${esc(it.name)}</strong>
+                  <span class="badge">${esc(it.category)}</span>
+                  <span class="badge mono">${it.weight} lb</span>
+                  ${it.unidentified ? `<span class="badge badge-warning">Unidentified</span>` : ""}
+                </div>
+                <div class="item-actions">
+                  <button class="btn btn-primary btn-xs" data-send-bag="${esc(it.id)}" type="button" data-help="Add this custom item to the party Bag of Holding.">→ Bag</button>
+                  ${
+                    players.length
+                      ? `<select class="select select-sm" data-send-player="${esc(it.id)}" style="padding:2px 6px; font-size:11.5px;"><option value="">Give...</option>${playerOpts}</select>`
+                      : ""
+                  }
+                  <button class="btn btn-xs" data-edit-item="${esc(it.id)}" type="button">Edit</button>
+                  <button class="btn btn-ghost btn-xs" data-del-item="${esc(it.id)}" type="button">✕</button>
+                </div>
+              </div>
+              ${it.description ? `<div style="font-size:11.5px; color:var(--text-secondary);">${esc(it.description)}</div>` : ""}
+            </div>`
+              )
+              .join("")
+          : `<div style="color:var(--text-muted); font-size:12px; padding:10px 0;">No matching custom items. Click "+ Create Item" or save items from the 5e Compendium!</div>`;
+      }
+
+      // 5e Items Compendium tab
+      const filtered = compItems.filter((it) => {
+        if (this.itemCompCat !== "All") {
+          if (this.itemCompCat === "Magic") {
+            if (!it.isMagic) return false;
+          } else if (it.isMagic && this.itemCompCat !== it.category) {
+            return false;
+          } else if (!it.isMagic && it.category !== this.itemCompCat) {
+            return false;
+          }
+        }
+        if (!q) return true;
+        return (
+          it.name.toLowerCase().includes(q) ||
+          it.category.toLowerCase().includes(q) ||
+          it.subtype.toLowerCase().includes(q) ||
+          it.description.toLowerCase().includes(q)
+        );
+      });
+
+      return filtered.length
+        ? filtered
+            .map(
+              (it) => `
           <div class="item-card">
             <div class="item-top">
               <div>
                 <strong>${esc(it.name)}</strong>
-                <span class="badge">${esc(it.category)}</span>
+                <span class="badge">${esc(it.subtype)}</span>
                 <span class="badge mono">${it.weight} lb</span>
-                ${it.unidentified ? `<span class="badge badge-warning">Unidentified</span>` : ""}
+                ${it.cost ? `<span class="badge">${esc(it.cost)}</span>` : ""}
               </div>
               <div class="item-actions">
-                <button class="btn btn-primary btn-xs" data-send-bag="${esc(it.id)}" type="button">→ Bag</button>
+                <button class="btn btn-primary btn-xs" data-comp-bag="${esc(it.key)}" type="button" data-help="Add this compendium item straight into the party Bag of Holding.">→ Bag</button>
                 ${
                   players.length
-                    ? `<select class="select select-sm" data-send-player="${esc(it.id)}" style="padding:2px 6px; font-size:11.5px;"><option value="">Give...</option>${playerOpts}</select>`
+                    ? `<select class="select select-sm" data-comp-player="${esc(it.key)}" style="padding:2px 6px; font-size:11.5px;"><option value="">Give...</option>${playerOpts}</select>`
                     : ""
                 }
-                <button class="btn btn-xs" data-edit-item="${esc(it.id)}" type="button">Edit</button>
-                <button class="btn btn-ghost btn-xs" data-del-item="${esc(it.id)}" type="button">✕</button>
+                <button class="btn btn-xs" data-comp-save="${esc(it.key)}" type="button" data-help="Save a customizable copy into your Custom Item Library.">+ Lib</button>
               </div>
             </div>
-            ${it.description ? `<div style="font-size:11.5px; color:var(--text-secondary);">${esc(it.description)}</div>` : ""}
+            ${it.description ? `<div style="font-size:11.5px; color:var(--text-secondary); margin-top:3px;">${esc(it.description)}</div>` : ""}
           </div>`
-          )
-          .join("")
-      : `<div style="color:var(--text-muted); font-size:12px;">No matching items.</div>`;
+            )
+            .join("")
+        : `<div style="color:var(--text-muted); font-size:12px; padding:10px 0;">No compendium items matched "${esc(this.itemSearch)}".</div>`;
+    };
 
     container.innerHTML = `
       <div class="panel-card">
         <div class="panel-card-header">
-          <h3>Custom Item Maker &amp; Library</h3>
+          <h3>Item Compendium &amp; Maker</h3>
           <button id="btn-new-item-tpl" class="btn btn-primary btn-xs" type="button">+ Create Item</button>
         </div>
         <p style="margin:0 0 8px; font-size:12px; color:var(--text-secondary);">
-          Design custom magic items, potions, and quest loot once — send to the Bag of Holding, any player, or pre-load into Room Chests.
+          Assign built-in 5e weapons, armor, potions, gear &amp; magic items in one click, or craft custom loot.
         </p>
-        <input id="item-search-input" class="input input-sm" style="width:100%;" placeholder="Search items..." value="${esc(this.itemSearch)}" />
+        <div style="display:flex; gap:6px; margin-bottom:8px;">
+          <button type="button" class="btn btn-xs btn-toggle ${this.itemSourceTab === "compendium" ? "active" : ""}" data-item-tab="compendium">5e Compendium (${compItems.length})</button>
+          <button type="button" class="btn btn-xs btn-toggle ${this.itemSourceTab === "custom" ? "active" : ""}" data-item-tab="custom">Custom Library (${all.length})</button>
+        </div>
+        <input id="item-search-input" class="input input-sm" style="width:100%;" placeholder="Search items (e.g. Longsword, Plate, Potion, Rope, Cloak)..." value="${esc(this.itemSearch)}" />
+        ${
+          this.itemSourceTab === "compendium"
+            ? `<div style="display:flex; gap:4px; flex-wrap:wrap; margin-top:8px;">
+                ${compCats
+                  .map(
+                    (c) =>
+                      `<button type="button" class="btn btn-xs btn-pill btn-toggle ${this.itemCompCat === c ? "active" : ""}" data-item-cat="${c}">${c}</button>`
+                  )
+                  .join("")}
+               </div>`
+            : ""
+        }
       </div>
 
-      <div class="panel-card">
-        ${listHtml}
+      <div id="item-list-host" class="panel-card">
+        ${renderListHtml()}
       </div>
     `;
 
+    const bindListEvents = () => {
+      const host = container.querySelector("#item-list-host");
+      if (!host) return;
+      // Custom item buttons
+      host.querySelectorAll("[data-send-bag]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          await this.ctx.sendAction("spawn_item_template", { template_id: btn.dataset.sendBag, target_type: "shared", target_id: "bag_of_holding" });
+          this.ctx.showToast("Item added to Bag of Holding!", "success");
+        });
+      });
+      host.querySelectorAll("[data-send-player]").forEach((sel) => {
+        sel.addEventListener("change", async () => {
+          if (!sel.value) return;
+          await this.ctx.sendAction("spawn_item_template", { template_id: sel.dataset.sendPlayer, target_type: "player", target_id: sel.value });
+          sel.value = "";
+          this.ctx.showToast("Item given to player!", "success");
+        });
+      });
+      host.querySelectorAll("[data-edit-item]").forEach((btn) => {
+        btn.addEventListener("click", () => this.openItemTemplateModal(all.find((x) => x.id === btn.dataset.editItem)));
+      });
+      host.querySelectorAll("[data-del-item]").forEach((btn) => {
+        btn.addEventListener("click", () => this.ctx.sendAction("delete_item_template", { template_id: btn.dataset.delItem }));
+      });
+
+      // Compendium item buttons
+      host.querySelectorAll("[data-comp-bag]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const it = compItems.find((x) => x.key === btn.dataset.compBag);
+          if (!it) return;
+          const res = await this.ctx.sendAction("add_item", {
+            target_type: "shared",
+            target_id: "bag_of_holding",
+            item: {
+              name: it.name,
+              qty: 1,
+              weight: it.weight,
+              category: it.isMagic ? "Magic Item" : it.category,
+              rarity: it.rarity,
+              description: it.description,
+            },
+          });
+          if (res?.ok) this.ctx.showToast(`Added ${it.name} to Bag of Holding!`, "success");
+        });
+      });
+      host.querySelectorAll("[data-comp-player]").forEach((sel) => {
+        sel.addEventListener("change", async () => {
+          if (!sel.value) return;
+          const it = compItems.find((x) => x.key === sel.dataset.compPlayer);
+          const pid = sel.value;
+          sel.value = "";
+          if (!it) return;
+          const res = await this.ctx.sendAction("add_item", {
+            target_type: "player",
+            target_id: pid,
+            item: {
+              name: it.name,
+              qty: 1,
+              weight: it.weight,
+              category: it.isMagic ? "Magic Item" : it.category,
+              rarity: it.rarity,
+              description: it.description,
+            },
+          });
+          const p = players.find((x) => x.id === pid);
+          if (res?.ok) this.ctx.showToast(`Gave ${it.name} to ${p?.sheet?.character_name || p?.name || "player"}!`, "success");
+        });
+      });
+      host.querySelectorAll("[data-comp-save]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const it = compItems.find((x) => x.key === btn.dataset.compSave);
+          if (!it) return;
+          const res = await this.ctx.sendAction("save_item_template", {
+            name: it.name,
+            weight: it.weight,
+            category: it.isMagic ? "Magic Item" : it.category,
+            rarity: it.rarity,
+            description: it.description,
+            unidentified: false,
+          });
+          if (res?.ok) this.ctx.showToast(`Saved ${it.name} to Custom Library!`, "success");
+        });
+      });
+    };
+
+    bindListEvents();
+
     container.querySelector("#item-search-input")?.addEventListener("input", (e) => {
       this.itemSearch = e.target.value;
-      this.renderItemsPanel(container);
+      const host = container.querySelector("#item-list-host");
+      if (host) {
+        host.innerHTML = renderListHtml();
+        bindListEvents();
+      }
     });
+
+    container.querySelectorAll("[data-item-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.itemSourceTab = btn.dataset.itemTab;
+        this.renderItemsPanel(container);
+      });
+    });
+
+    container.querySelectorAll("[data-item-cat]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.itemCompCat = btn.dataset.itemCat;
+        container.querySelectorAll("[data-item-cat]").forEach((b) => b.classList.toggle("active", b.dataset.itemCat === this.itemCompCat));
+        const host = container.querySelector("#item-list-host");
+        if (host) {
+          host.innerHTML = renderListHtml();
+          bindListEvents();
+        }
+      });
+    });
+
     container.querySelector("#btn-new-item-tpl")?.addEventListener("click", () => this.openItemTemplateModal(null));
-    container.querySelectorAll("[data-send-bag]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        await this.ctx.sendAction("spawn_item_template", { template_id: btn.dataset.sendBag, target_type: "shared", target_id: "bag_of_holding" });
-        this.ctx.showToast("Item added to Bag of Holding!", "success");
-      });
-    });
-    container.querySelectorAll("[data-send-player]").forEach((sel) => {
-      sel.addEventListener("change", async () => {
-        if (!sel.value) return;
-        await this.ctx.sendAction("spawn_item_template", { template_id: sel.dataset.sendPlayer, target_type: "player", target_id: sel.value });
-        sel.value = "";
-        this.ctx.showToast("Item given to player!", "success");
-      });
-    });
-    container.querySelectorAll("[data-edit-item]").forEach((btn) => {
-      btn.addEventListener("click", () => this.openItemTemplateModal(all.find((x) => x.id === btn.dataset.editItem)));
-    });
-    container.querySelectorAll("[data-del-item]").forEach((btn) => {
-      btn.addEventListener("click", () => this.ctx.sendAction("delete_item_template", { template_id: btn.dataset.delItem }));
-    });
   }
 
   openItemTemplateModal(existing = null) {

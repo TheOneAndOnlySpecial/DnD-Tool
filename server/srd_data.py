@@ -448,6 +448,57 @@ SRD_CONDITIONS: list[dict[str, Any]] = [
             "Attack rolls have Advantage; any hit within 5 feet is an automatic Critical Hit.",
         ],
     },
+    {
+        "name": "On Fire",
+        "summary": "Burning in flames; takes ongoing fire damage each turn until extinguished.",
+        "bullets": [
+            "Takes ongoing fire damage (typically 1d4 or 1d6) at the start or end of each turn.",
+            "Can usually spend an Action (often DC 10 DEX check or dropping prone and rolling) to douse the flames.",
+        ],
+    },
+    {
+        "name": "Frozen",
+        "summary": "Encased in ice or frost; speed severely reduced or halted.",
+        "bullets": [
+            "Movement speed reduced to 0 (or halved while chilled) until thawed or freed.",
+            "Often grants Advantage to attacks or imposes Disadvantage on DEX saves at DM's discretion.",
+        ],
+    },
+    {
+        "name": "Bleeding",
+        "summary": "Suffering an open wound that drains HP each turn until bandaged or healed.",
+        "bullets": [
+            "Loses HP at the start of each turn until receiving magical healing or a DC 10 Wisdom (Medicine) check.",
+        ],
+    },
+    {
+        "name": "Blessed",
+        "summary": "Bolstered by divine favor (+1d4 to attack rolls and saving throws).",
+        "bullets": [
+            "Whenever you make an attack roll or a saving throw, roll a d4 and add the number rolled to the result.",
+        ],
+    },
+    {
+        "name": "Hasted",
+        "summary": "Supernaturally accelerated (+2 AC, doubled speed, extra action).",
+        "bullets": [
+            "Speed is doubled, +2 bonus to AC, Advantage on Dexterity saving throws, and one additional Action each turn.",
+        ],
+    },
+    {
+        "name": "Cursed",
+        "summary": "Afflicted by a hex, bane, or dark malady.",
+        "bullets": [
+            "Suffers ongoing penalties (such as -1d4 from Bane, Disadvantage on chosen checks, or extra necrotic damage from Hex).",
+        ],
+    },
+    {
+        "name": "Slowed",
+        "summary": "Time drags around the creature (half speed, -2 AC/DEX saves, limited actions).",
+        "bullets": [
+            "Speed is halved, -2 penalty to AC and DEX saving throws, cannot use reactions, and can take either an Action or Bonus Action (not both).",
+        ],
+    },
 ]
 
 SRD_COMBAT_RULES: list[dict[str, Any]] = [
@@ -621,41 +672,92 @@ SRD_COMBAT_RULES: list[dict[str, Any]] = [
 ]
 
 SRD_EQUIPMENT: list[dict[str, Any]] = [
-    # Weapons
+    # Simple Melee Weapons
+    {"name": "Club", "category": "Weapon", "subtype": "Simple Melee", "stats": "1d4 bludgeoning · Light", "cost": "1 sp", "weight": 2.0},
     {"name": "Dagger", "category": "Weapon", "subtype": "Simple Melee", "stats": "1d4 piercing · Finesse, Light, Thrown (20/60)", "cost": "2 gp", "weight": 1.0},
+    {"name": "Greatclub", "category": "Weapon", "subtype": "Simple Melee", "stats": "1d8 bludgeoning · Two-Handed", "cost": "2 sp", "weight": 10.0},
+    {"name": "Handaxe", "category": "Weapon", "subtype": "Simple Melee", "stats": "1d6 slashing · Light, Thrown (20/60)", "cost": "5 gp", "weight": 2.0},
+    {"name": "Javelin", "category": "Weapon", "subtype": "Simple Melee", "stats": "1d6 piercing · Thrown (30/120)", "cost": "5 sp", "weight": 2.0},
+    {"name": "Light Hammer", "category": "Weapon", "subtype": "Simple Melee", "stats": "1d4 bludgeoning · Light, Thrown (20/60)", "cost": "2 gp", "weight": 2.0},
+    {"name": "Mace", "category": "Weapon", "subtype": "Simple Melee", "stats": "1d6 bludgeoning", "cost": "5 gp", "weight": 4.0},
     {"name": "Quarterstaff", "category": "Weapon", "subtype": "Simple Melee", "stats": "1d6 bludgeoning · Versatile (1d8)", "cost": "2 sp", "weight": 4.0},
+    {"name": "Sickle", "category": "Weapon", "subtype": "Simple Melee", "stats": "1d4 slashing · Light", "cost": "1 gp", "weight": 2.0},
     {"name": "Spear", "category": "Weapon", "subtype": "Simple Melee", "stats": "1d6 piercing · Thrown (20/60), Versatile (1d8)", "cost": "1 gp", "weight": 3.0},
+    # Simple Ranged Weapons
     {"name": "Light Crossbow", "category": "Weapon", "subtype": "Simple Ranged", "stats": "1d8 piercing · Range 80/320, Loading, Two-Handed", "cost": "25 gp", "weight": 5.0},
+    {"name": "Dart", "category": "Weapon", "subtype": "Simple Ranged", "stats": "1d4 piercing · Finesse, Thrown (20/60)", "cost": "5 cp", "weight": 0.25},
     {"name": "Shortbow", "category": "Weapon", "subtype": "Simple Ranged", "stats": "1d6 piercing · Range 80/320, Two-Handed", "cost": "25 gp", "weight": 2.0},
+    {"name": "Sling", "category": "Weapon", "subtype": "Simple Ranged", "stats": "1d4 bludgeoning · Range 30/120", "cost": "1 sp", "weight": 0.0},
+    # Martial Melee Weapons
+    {"name": "Battleaxe", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d8 slashing · Versatile (1d10)", "cost": "10 gp", "weight": 4.0},
+    {"name": "Flail", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d8 bludgeoning", "cost": "10 gp", "weight": 2.0},
     {"name": "Greataxe", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d12 slashing · Heavy, Two-Handed", "cost": "30 gp", "weight": 7.0},
     {"name": "Greatsword", "category": "Weapon", "subtype": "Martial Melee", "stats": "2d6 slashing · Heavy, Two-Handed", "cost": "50 gp", "weight": 6.0},
     {"name": "Halberd / Glaive", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d10 slashing · Heavy, Reach (10 ft), Two-Handed", "cost": "20 gp", "weight": 6.0},
     {"name": "Longsword", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d8 slashing · Versatile (1d10)", "cost": "15 gp", "weight": 3.0},
+    {"name": "Maul", "category": "Weapon", "subtype": "Martial Melee", "stats": "2d6 bludgeoning · Heavy, Two-Handed", "cost": "10 gp", "weight": 10.0},
+    {"name": "Morningstar", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d8 piercing", "cost": "15 gp", "weight": 4.0},
+    {"name": "Pike", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d10 piercing · Heavy, Reach (10 ft), Two-Handed", "cost": "5 gp", "weight": 18.0},
     {"name": "Rapier", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d8 piercing · Finesse", "cost": "25 gp", "weight": 2.0},
     {"name": "Scimitar", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d6 slashing · Finesse, Light", "cost": "25 gp", "weight": 3.0},
     {"name": "Shortsword", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d6 piercing · Finesse, Light", "cost": "10 gp", "weight": 2.0},
+    {"name": "Trident", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d6 piercing · Thrown (20/60), Versatile (1d8)", "cost": "5 gp", "weight": 4.0},
     {"name": "Warhammer", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d8 bludgeoning · Versatile (1d10)", "cost": "15 gp", "weight": 2.0},
+    {"name": "Whip", "category": "Weapon", "subtype": "Martial Melee", "stats": "1d4 slashing · Finesse, Reach (10 ft)", "cost": "2 gp", "weight": 3.0},
+    # Martial Ranged Weapons
     {"name": "Hand Crossbow", "category": "Weapon", "subtype": "Martial Ranged", "stats": "1d6 piercing · Range 30/120, Light, Loading", "cost": "75 gp", "weight": 3.0},
+    {"name": "Heavy Crossbow", "category": "Weapon", "subtype": "Martial Ranged", "stats": "1d10 piercing · Range 100/400, Heavy, Loading, Two-Handed", "cost": "50 gp", "weight": 18.0},
     {"name": "Longbow", "category": "Weapon", "subtype": "Martial Ranged", "stats": "1d8 piercing · Range 150/600, Heavy, Two-Handed", "cost": "50 gp", "weight": 2.0},
-    # Armor
+    # Armor & Shields
+    {"name": "Padded Armor", "category": "Armor", "subtype": "Light Armor", "stats": "AC 11 + DEX mod · Stealth Disadvantage", "cost": "5 gp", "weight": 8.0},
     {"name": "Leather Armor", "category": "Armor", "subtype": "Light Armor", "stats": "AC 11 + DEX mod", "cost": "10 gp", "weight": 10.0},
     {"name": "Studded Leather", "category": "Armor", "subtype": "Light Armor", "stats": "AC 12 + DEX mod", "cost": "45 gp", "weight": 13.0},
+    {"name": "Hide Armor", "category": "Armor", "subtype": "Medium Armor", "stats": "AC 12 + DEX (max 2)", "cost": "10 gp", "weight": 12.0},
     {"name": "Chain Shirt", "category": "Armor", "subtype": "Medium Armor", "stats": "AC 13 + DEX (max 2)", "cost": "50 gp", "weight": 20.0},
+    {"name": "Scale Mail", "category": "Armor", "subtype": "Medium Armor", "stats": "AC 14 + DEX (max 2) · Stealth Disadvantage", "cost": "50 gp", "weight": 45.0},
     {"name": "Breastplate", "category": "Armor", "subtype": "Medium Armor", "stats": "AC 14 + DEX (max 2) · No Stealth penalty", "cost": "400 gp", "weight": 20.0},
     {"name": "Half Plate", "category": "Armor", "subtype": "Medium Armor", "stats": "AC 15 + DEX (max 2) · Stealth Disadvantage", "cost": "750 gp", "weight": 40.0},
+    {"name": "Ring Mail", "category": "Armor", "subtype": "Heavy Armor", "stats": "AC 14 · Stealth Disadvantage", "cost": "30 gp", "weight": 40.0},
     {"name": "Chain Mail", "category": "Armor", "subtype": "Heavy Armor", "stats": "AC 16 · STR 13 req · Stealth Disadvantage", "cost": "75 gp", "weight": 55.0},
     {"name": "Splint Armor", "category": "Armor", "subtype": "Heavy Armor", "stats": "AC 17 · STR 15 req · Stealth Disadvantage", "cost": "200 gp", "weight": 60.0},
     {"name": "Plate Armor", "category": "Armor", "subtype": "Heavy Armor", "stats": "AC 18 · STR 15 req · Stealth Disadvantage", "cost": "1,500 gp", "weight": 65.0},
     {"name": "Shield", "category": "Armor", "subtype": "Shield", "stats": "+2 AC (requires 1 free hand)", "cost": "10 gp", "weight": 6.0},
-    # Gear
-    {"name": "Alchemist's Fire", "category": "Gear", "subtype": "Consumable", "stats": "Thrown 20 ft; 1d4 fire/turn until DC 10 DEX action to extinguish", "cost": "50 gp", "weight": 1.0},
+    # Consumables & Potions
+    {"name": "Acid (Vial)", "category": "Consumable", "subtype": "Consumable", "stats": "Thrown 20 ft; 2d6 acid damage on hit", "cost": "25 gp", "weight": 1.0},
+    {"name": "Alchemist's Fire", "category": "Consumable", "subtype": "Consumable", "stats": "Thrown 20 ft; 1d4 fire/turn until DC 10 DEX action to extinguish", "cost": "50 gp", "weight": 1.0},
+    {"name": "Antitoxin (Vial)", "category": "Consumable", "subtype": "Consumable", "stats": "Advantage on saving throws against poison for 1 hour", "cost": "50 gp", "weight": 0.1},
+    {"name": "Basic Poison (Vial)", "category": "Consumable", "subtype": "Consumable", "stats": "Coat weapon or 3 ammo; DC 10 CON save or +1d4 poison damage", "cost": "100 gp", "weight": 0.1},
+    {"name": "Holy Water (Flask)", "category": "Consumable", "subtype": "Consumable", "stats": "Thrown 20 ft; 2d6 radiant damage to Fiends or Undead", "cost": "25 gp", "weight": 1.0},
+    {"name": "Oil (Flask)", "category": "Consumable", "subtype": "Consumable", "stats": "Splash 20 ft (+5 fire dmg if lit) or burn 5-ft square for 5 fire dmg/turn", "cost": "1 sp", "weight": 1.0},
+    {"name": "Rations (1 Day)", "category": "Consumable", "subtype": "Food", "stats": "Dry trail food (jerky, hardtack, dried fruit) for one day", "cost": "5 sp", "weight": 2.0},
+    # Adventuring Gear, Packs & Tools
+    {"name": "Arrows (20)", "category": "Gear", "subtype": "Ammunition", "stats": "Standard quiver of 20 bow arrows", "cost": "1 gp", "weight": 1.0},
+    {"name": "Crossbow Bolts (20)", "category": "Gear", "subtype": "Ammunition", "stats": "Case of 20 crossbow bolts", "cost": "1 gp", "weight": 1.5},
+    {"name": "Arcane Focus (Crystal / Wand)", "category": "Gear", "subtype": "Focus", "stats": "Spellcasting focus for Wizards, Sorcerers, and Warlocks", "cost": "10 gp", "weight": 1.0},
+    {"name": "Component Pouch", "category": "Gear", "subtype": "Focus", "stats": "Belt pouch with all non-costly material spell components", "cost": "25 gp", "weight": 2.0},
+    {"name": "Holy Symbol", "category": "Gear", "subtype": "Focus", "stats": "Spellcasting focus for Clerics and Paladins (amulet or shield emblem)", "cost": "5 gp", "weight": 1.0},
+    {"name": "Spellbook", "category": "Gear", "subtype": "Focus", "stats": "100 blank vellum pages bound in leather for recording Wizard spells", "cost": "50 gp", "weight": 3.0},
+    {"name": "Backpack", "category": "Gear", "subtype": "Container", "stats": "Holds up to 30 lbs / 1 cubic foot of gear", "cost": "2 gp", "weight": 5.0},
+    {"name": "Ball Bearings (Bag of 1,000)", "category": "Gear", "subtype": "Utility", "stats": "Covers 10-ft square; DC 10 DEX save or fall Prone", "cost": "1 gp", "weight": 2.0},
+    {"name": "Bedroll", "category": "Gear", "subtype": "Camp", "stats": "Warm sleeping roll for long rests in the wild", "cost": "1 gp", "weight": 7.0},
     {"name": "Caltrops (Bag of 20)", "category": "Gear", "subtype": "Utility", "stats": "Covers 5-ft square; DC 15 DEX or stop moving & take 1 piercing", "cost": "1 gp", "weight": 2.0},
+    {"name": "Climber's Kit", "category": "Gear", "subtype": "Tool", "stats": "Pitons, boot tips, gloves, harness; anchor to prevent >25 ft falls", "cost": "25 gp", "weight": 12.0},
+    {"name": "Crowbar", "category": "Gear", "subtype": "Utility", "stats": "Grants Advantage on Strength checks where leverage applies", "cost": "2 gp", "weight": 5.0},
+    {"name": "Explorer's Pack", "category": "Gear", "subtype": "Pack", "stats": "Backpack, bedroll, mess kit, tinderbox, 10 torches, 10 rations, waterskin, 50 ft rope", "cost": "10 gp", "weight": 59.0},
+    {"name": "Dungeoneer's Pack", "category": "Gear", "subtype": "Pack", "stats": "Backpack, crowbar, hammer, 10 pitons, 10 torches, tinderbox, 10 rations, waterskin, 50 ft rope", "cost": "12 gp", "weight": 61.5},
+    {"name": "Grappling Hook", "category": "Gear", "subtype": "Utility", "stats": "Iron hook tied to rope for scaling walls or crossing chasms", "cost": "2 gp", "weight": 4.0},
     {"name": "Healer's Kit", "category": "Gear", "subtype": "Utility", "stats": "10 uses; stabilize a 0-HP creature as an Action without a check", "cost": "5 gp", "weight": 3.0},
-    {"name": "Holy Water (Flask)", "category": "Gear", "subtype": "Consumable", "stats": "Thrown 20 ft; 2d6 radiant damage to Fiends or Undead", "cost": "25 gp", "weight": 1.0},
+    {"name": "Lantern, Bullseye", "category": "Gear", "subtype": "Light", "stats": "60 ft bright / +60 ft dim cone of light for 6 hrs per pint of oil", "cost": "10 gp", "weight": 2.0},
     {"name": "Lantern, Hooded", "category": "Gear", "subtype": "Light", "stats": "30 ft bright / +30 ft dim light for 6 hrs per pint of oil", "cost": "5 gp", "weight": 2.0},
-    {"name": "Rope, Silk (50 ft)", "category": "Gear", "subtype": "Utility", "stats": "2 HP, DC 17 STR to burst", "cost": "10 gp", "weight": 5.0},
+    {"name": "Manacles", "category": "Gear", "subtype": "Utility", "stats": "Restrains Small/Medium creature (DC 20 DEX to slip, DC 20 STR to break)", "cost": "2 gp", "weight": 6.0},
+    {"name": "Rope, Hempen (50 ft)", "category": "Gear", "subtype": "Utility", "stats": "2 HP, DC 17 STR to burst", "cost": "1 gp", "weight": 10.0},
+    {"name": "Rope, Silk (50 ft)", "category": "Gear", "subtype": "Utility", "stats": "2 HP, DC 17 STR to burst (half weight of hempen rope)", "cost": "10 gp", "weight": 5.0},
+    {"name": "Spyglass", "category": "Gear", "subtype": "Utility", "stats": "Objects viewed through it are magnified to twice their size", "cost": "1,000 gp", "weight": 1.0},
+    {"name": "Tent, Two-Person", "category": "Gear", "subtype": "Camp", "stats": "Simple canvas shelter sleeping two creatures", "cost": "2 gp", "weight": 20.0},
     {"name": "Thieves' Tools", "category": "Gear", "subtype": "Tool", "stats": "Pick locks and disarm traps (add proficiency if proficient)", "cost": "25 gp", "weight": 1.0},
+    {"name": "Tinderbox", "category": "Gear", "subtype": "Light", "stats": "Flint, fire steel, and tinder to light torches or campfires as an Action", "cost": "5 sp", "weight": 1.0},
     {"name": "Torch", "category": "Gear", "subtype": "Light", "stats": "20 ft bright / +20 ft dim light for 1 hr; 1 fire dmg as improvised melee", "cost": "1 cp", "weight": 1.0},
+    {"name": "Waterskin", "category": "Gear", "subtype": "Camp", "stats": "Holds 4 pints of liquid", "cost": "2 sp", "weight": 5.0},
 ]
 
 SRD_MAGIC_ITEMS: list[dict[str, Any]] = [

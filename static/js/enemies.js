@@ -10,17 +10,27 @@ import { abilityMod, esc, fmtMod } from "./utils.js";
 
 const ABILITIES = ["str", "dex", "con", "int", "wis", "cha"];
 const ENEMY_CONDITIONS = [
+  "On Fire",
+  "Frozen",
+  "Poisoned",
+  "Bleeding",
   "Blinded",
   "Charmed",
   "Concentrating",
   "Frightened",
   "Grappled",
   "Incapacitated",
+  "Invisible",
   "Paralyzed",
-  "Poisoned",
+  "Petrified",
   "Prone",
   "Restrained",
   "Stunned",
+  "Unconscious",
+  "Blessed",
+  "Hasted",
+  "Cursed",
+  "Slowed",
 ];
 
 export class EnemyTrackerController {

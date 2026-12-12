@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import math
 import random
 import re
 from pathlib import Path
@@ -108,6 +109,7 @@ class CampaignManager:
         self.db = CampaignDB(db_path)
         self.connections: list[ClientConnection] = []
         self._lock = asyncio.Lock()
+        self.dm_viewport: dict[str, Any] | None = None
         self.state = self._load_or_init(dm_pin)
 
     def _load_or_init(self, dm_pin: str) -> dict[str, Any]:
@@ -368,7 +370,79 @@ class CampaignManager:
             if d in self.connections:
                 self.connections.remove(d)
 
-    # --- Server-Side Visibility Filtering ---
+    async def broadcast_dm_viewport(self, viewport: dict[str, Any]) -> None:
+        """Broadcast the DM's live camera viewport to players & player-preview clients (no full state flicker)."""
+        dead: list[ClientConnection] = []
+        for conn in list(self.connections):
+            if conn.role == "dm" and not conn.preview_as_player_id:
+                continue
+            ok = await self.send_to_conn(
+                conn,
+                {
+                    "type": "dm_viewport",
+                    "viewport": viewport,
+                },
+            )
+            if not ok:
+                dead.append(conn)
+        for d in dead:
+            if d in self.connections:
+                self.connections.remove(d)
+
+    # --- Server-Side Visibility & No-Go Zone Filtering ---
+
+    @staticmethod
+    def _dist_point_to_segment(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+        dx = x2 - x1
+        dy = y2 - y1
+        if dx == 0 and dy == 0:
+            return math.hypot(px - x1, py - y1)
+        t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)))
+        return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+    def is_point_in_no_go_zone(self, m: dict[str, Any] | None, x: float, y: float) -> bool:
+        """Evaluate ordered No-Go Zone strokes (rect, circle, path, erase) at world coordinates (x, y)."""
+        if not m:
+            return False
+        strokes = m.get("no_go_strokes") or []
+        if not strokes:
+            return False
+        blocked = False
+        for st in strokes:
+            shape = st.get("shape") or "rect"
+            hit = False
+            if shape == "rect":
+                rx = float(st.get("x", 0))
+                ry = float(st.get("y", 0))
+                rw = float(st.get("w", 0))
+                rh = float(st.get("h", 0))
+                if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                    hit = True
+            elif shape == "circle":
+                cx = float(st.get("x", 0))
+                cy = float(st.get("y", 0))
+                cr = max(1.0, float(st.get("r", 32)))
+                if math.hypot(x - cx, y - cy) <= cr:
+                    hit = True
+            elif shape == "path":
+                pts = st.get("points") or []
+                cr = max(4.0, float(st.get("r", 36)))
+                if len(pts) == 1:
+                    if math.hypot(x - float(pts[0][0]), y - float(pts[0][1])) <= cr:
+                        hit = True
+                else:
+                    for i in range(len(pts) - 1):
+                        d = self._dist_point_to_segment(
+                            x, y,
+                            float(pts[i][0]), float(pts[i][1]),
+                            float(pts[i + 1][0]), float(pts[i + 1][1]),
+                        )
+                        if d <= cr:
+                            hit = True
+                            break
+            if hit:
+                blocked = (st.get("mode") != "erase")
+        return blocked
 
     def _is_in_revealed_zone(self, active_map: dict[str, Any] | None, x: float, y: float) -> bool:
         if not active_map or not active_map.get("exploration_mode"):
@@ -420,6 +494,7 @@ class CampaignManager:
                 },
                 "settings": settings,
                 "active_map_id": self.state["active_map_id"],
+                "dm_viewport": copy.deepcopy(self.dm_viewport) if settings.get("master_control_active") else None,
                 "map_hidden": False,
                 "maps": copy.deepcopy(self.state["maps"]),
                 "tokens": copy.deepcopy(self.state["tokens"]),
@@ -445,6 +520,7 @@ class CampaignManager:
         public_settings.pop("dm_pin", None)
 
         map_visible = bool(settings.get("map_visible_to_players", True))
+        master_control = bool(settings.get("master_control_active", False))
         active_map_id = self.state["active_map_id"]
         active_map = self.find_map(active_map_id) if map_visible else None
 
@@ -476,6 +552,15 @@ class CampaignManager:
                 pc = {k: v for k, v in prt.items() if k != "notes"}
                 if pc.get("kind") == "hidden_door" and not pc.get("opened") and not pc.get("discovered"):
                     pc["label"] = "Suspicious Wall (?)"
+                # Annotate whether target room is already unlocked for free player entry
+                t_id = pc.get("target_map_id")
+                t_map = self.find_map(t_id) if t_id else None
+                if t_map:
+                    pc["target_unlocked"] = bool(
+                        t_map.get("map_kind") != "room" or t_map.get("player_unlocked", False)
+                    ) and not bool(pc.get("locked", False)) and (
+                        pc.get("kind") != "hidden_door" or bool(pc.get("opened", False))
+                    )
                 filtered_portals.append(pc)
             mc["portals"] = filtered_portals
             # Filter decorations (hide DM-only traps/props)
@@ -484,29 +569,48 @@ class CampaignManager:
                 for dec in (mc.get("decorations") or [])
                 if not dec.get("hidden")
             ]
+            mc.pop("no_go_redo", None)
+            mc.pop("fog_redo", None)
             return mc
 
+        visible_map_objs: dict[str, dict[str, Any]] = {}
         if map_visible and active_map:
-            maps_out = [_filter_map_for_player(active_map)]
+            visible_map_objs[active_map["id"]] = active_map
             parent_id = active_map.get("parent_map_id")
             if parent_id and bool(settings.get("allow_player_big_map_view", True)):
                 parent_map = self.find_map(parent_id)
-                if parent_map and parent_map["id"] != active_map["id"]:
-                    maps_out.append(_filter_map_for_player(parent_map))
+                if parent_map:
+                    visible_map_objs[parent_map["id"]] = parent_map
+            # Include any unlocked rooms so players can freely enter & exit them after first DM approval
+            for rm in self.state.get("maps", []):
+                if rm.get("map_kind") == "room" and rm.get("player_unlocked", False):
+                    visible_map_objs[rm["id"]] = rm
+                    r_parent = rm.get("parent_map_id")
+                    if r_parent and bool(settings.get("allow_player_big_map_view", True)):
+                        pm = self.find_map(r_parent)
+                        if pm:
+                            visible_map_objs[pm["id"]] = pm
+            # When DM Master Control / Screen Mirror is active, ensure the mirrored DM map is available (still filtered with Player Fog of War!)
+            if master_control and self.dm_viewport and self.dm_viewport.get("map_id"):
+                dm_m = self.find_map(self.dm_viewport["map_id"])
+                if dm_m:
+                    visible_map_objs[dm_m["id"]] = dm_m
+            maps_out = [_filter_map_for_player(m) for m in visible_map_objs.values()]
         else:
             maps_out = []
 
-        # Filter tokens (hide hidden tokens AND hide non-player tokens inside unrevealed rooms)
+        # Filter tokens across all visible maps (hide hidden tokens & non-player tokens inside unrevealed zones)
         tokens_out = []
-        if map_visible:
+        if map_visible and visible_map_objs:
             enemy_hp_mode = settings.get("enemy_hp_visibility", "status")
             show_enemy_names = bool(settings.get("show_enemy_names", True))
             for t in self.state["tokens"]:
-                if t["map_id"] != active_map_id:
+                t_map = visible_map_objs.get(t["map_id"])
+                if not t_map:
                     continue
                 if t.get("hidden"):
                     continue
-                if t["faction"] != "player" and not self._is_in_revealed_zone(active_map, t["x"], t["y"]):
+                if t["faction"] != "player" and not self._is_in_revealed_zone(t_map, t["x"], t["y"]):
                     continue
                 tc = copy.deepcopy(t)
                 for secret_key in ("notes", "ac", "cr", "speed", "creature_type", "abilities", "attacks", "traits", "hp_bar_visible"):
@@ -554,18 +658,19 @@ class CampaignManager:
                     tc["hp_status"] = hp_status_label(
                         int(tc.get("hp") or 0), int(tc.get("max_hp") or 1)
                     )
-                tc["can_move"] = self.can_player_move_token(effective_player_id, t)
+                tc["can_move"] = (not master_control) and self.can_player_move_token(effective_player_id, t)
                 tokens_out.append(tc)
 
-        # Filter chests/props for active map & revealed rooms
+        # Filter chests/props across visible maps & revealed rooms
         chests_out = []
-        if map_visible:
+        if map_visible and visible_map_objs:
             for ch in self.state.get("chests", []):
-                if ch["map_id"] != active_map_id:
+                c_map = visible_map_objs.get(ch["map_id"])
+                if not c_map:
                     continue
                 if ch.get("hidden"):
                     continue
-                if not self._is_in_revealed_zone(active_map, ch["x"], ch["y"]):
+                if not self._is_in_revealed_zone(c_map, ch["x"], ch["y"]):
                     continue
                 chc = copy.deepcopy(ch)
                 chc.pop("notes", None)
@@ -691,6 +796,7 @@ class CampaignManager:
             },
             "settings": public_settings,
             "active_map_id": active_map_id if map_visible else None,
+            "dm_viewport": copy.deepcopy(self.dm_viewport) if master_control else None,
             "map_hidden": not map_visible,
             "maps": maps_out,
             "tokens": tokens_out,
@@ -712,6 +818,8 @@ class CampaignManager:
 
     def can_player_move_token(self, player_id: str | None, token: dict[str, Any]) -> bool:
         if not player_id:
+            return False
+        if self.state["settings"].get("master_control_active", False):
             return False
         if self.state["settings"].get("freeze_all_tokens", False):
             return False
@@ -914,6 +1022,32 @@ class CampaignManager:
                 await self.send_to_conn(conn, {"type": "state", "data": view})
                 return {"ok": True}
 
+            # --- DM Live Viewport Mirror Sync (DM only, lightweight — no full state flicker!) ---
+            if action == "dm_viewport_sync":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can broadcast screen mirror viewport."}
+                vp_map_id = str(payload.get("map_id") or self.state["active_map_id"])
+                prev_map_id = (self.dm_viewport or {}).get("map_id")
+                self.dm_viewport = {
+                    "map_id": vp_map_id,
+                    "cx": round(float(payload.get("cx", 0)), 1),
+                    "cy": round(float(payload.get("cy", 0)), 1),
+                    "zoom": max(0.15, min(4.0, round(float(payload.get("zoom", 1.0)), 4))),
+                    "ts": now_ts(),
+                }
+                if self.state["settings"].get("master_control_active", False):
+                    if prev_map_id != vp_map_id:
+                        await self.broadcast_state()
+                    await self.broadcast_dm_viewport(self.dm_viewport)
+                return {"ok": True}
+
+            # --- Master Control Lockout (locks all player controls while mirroring DM screen) ---
+            if not is_dm and self.state["settings"].get("master_control_active", False):
+                return {
+                    "ok": False,
+                    "error": "DM Master Control is active — your screen is mirroring the DM and controls are locked.",
+                }
+
             # --- Map Ping ---
             if action == "map_ping":
                 x = float(payload.get("x", 0))
@@ -1019,6 +1153,8 @@ class CampaignManager:
                     "fog_default_hidden",
                     "fog_texture_opacity",
                     "exploration_mode",
+                    "player_unlocked",
+                    "no_go_visible_to_players",
                 )
                 for f in allowed_fields:
                     if f in payload:
@@ -1028,8 +1164,109 @@ class CampaignManager:
                             m[f] = max(320, min(6000, int(payload[f])))
                         elif f == "map_kind":
                             m[f] = "room" if payload[f] == "room" else "world"
+                        elif f in ("player_unlocked", "no_go_visible_to_players"):
+                            m[f] = bool(payload[f])
                         else:
                             m[f] = payload[f]
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "set_room_lock":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can lock or unlock rooms."}
+                m = self.find_map(payload.get("map_id"))
+                if not m:
+                    return {"ok": False, "error": "Room not found."}
+                locked = bool(payload.get("locked", True))
+                m["player_unlocked"] = not locked
+                # Keep portals pointing to this room consistent with lock state when re-locking/unlocking
+                for other_m in self.state.get("maps", []):
+                    for prt in other_m.get("portals") or []:
+                        if prt.get("target_map_id") == m["id"]:
+                            if locked:
+                                prt["locked"] = True
+                            else:
+                                prt["locked"] = False
+                                if prt.get("kind") == "hidden_door":
+                                    prt["opened"] = True
+                                    prt["discovered"] = True
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "map_id": m["id"], "player_unlocked": m["player_unlocked"]}
+
+            if action == "no_go_stroke":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can edit No-Go Zones."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                op = str(payload.get("op") or "stroke")
+                if op == "clear":
+                    m["no_go_strokes"] = []
+                    m["no_go_redo"] = []
+                elif op == "undo":
+                    if m.get("no_go_strokes"):
+                        popped = m["no_go_strokes"].pop()
+                        m.setdefault("no_go_redo", []).append(popped)
+                elif op == "redo":
+                    if m.get("no_go_redo"):
+                        restored = m["no_go_redo"].pop()
+                        m.setdefault("no_go_strokes", []).append(restored)
+                elif op == "update_rect":
+                    sid = payload.get("stroke_id")
+                    for st in m.get("no_go_strokes") or []:
+                        if st.get("id") == sid and st.get("shape") == "rect":
+                            for nf in ("x", "y", "w", "h"):
+                                if nf in payload and payload[nf] is not None:
+                                    st[nf] = round(float(payload[nf]), 1)
+                            break
+                else:
+                    shape = str(payload.get("shape") or "rect")
+                    mode = "erase" if payload.get("mode") == "erase" else "block"
+                    if shape == "path":
+                        raw_pts = payload.get("points") or []
+                        pts = [
+                            [round(float(pt[0]), 1), round(float(pt[1]), 1)]
+                            for pt in raw_pts[:600]
+                            if isinstance(pt, (list, tuple)) and len(pt) >= 2
+                        ]
+                        if pts:
+                            stroke = {
+                                "id": new_id("ngz"),
+                                "mode": mode,
+                                "shape": "path",
+                                "r": max(8.0, min(300.0, round(float(payload.get("r", 36)), 1))),
+                                "points": pts,
+                            }
+                            m.setdefault("no_go_strokes", []).append(stroke)
+                            m["no_go_redo"] = []
+                    elif shape == "circle":
+                        stroke = {
+                            "id": new_id("ngz"),
+                            "mode": mode,
+                            "shape": "circle",
+                            "x": round(float(payload.get("x", 0)), 1),
+                            "y": round(float(payload.get("y", 0)), 1),
+                            "r": max(8.0, min(400.0, round(float(payload.get("r", 48)), 1))),
+                        }
+                        m.setdefault("no_go_strokes", []).append(stroke)
+                        m["no_go_redo"] = []
+                    else:
+                        w = max(8.0, round(float(payload.get("w", 0)), 1))
+                        h = max(8.0, round(float(payload.get("h", 0)), 1))
+                        stroke = {
+                            "id": new_id("ngz"),
+                            "mode": mode,
+                            "shape": "rect",
+                            "x": round(float(payload.get("x", 0)), 1),
+                            "y": round(float(payload.get("y", 0)), 1),
+                            "w": w,
+                            "h": h,
+                            "label": str(payload.get("label") or "")[:40],
+                        }
+                        m.setdefault("no_go_strokes", []).append(stroke)
+                        m["no_go_redo"] = []
                 self.save()
                 await self.broadcast_state()
                 return {"ok": True}
@@ -1071,6 +1308,10 @@ class CampaignManager:
                     "decorations": [],
                     "markers": [],
                     "annotations": [],
+                    "player_unlocked": False,
+                    "no_go_strokes": [],
+                    "no_go_redo": [],
+                    "no_go_visible_to_players": False,
                 }
                 self.state["maps"].append(new_room)
                 if payload.get("activate", False):
@@ -1157,7 +1398,7 @@ class CampaignManager:
                 target_id = prt.get("target_map_id")
                 target_map = self.find_map(target_id) if target_id else None
 
-                # Player interacting with Hidden Door or Locked Door -> Ask DM for approval!
+                # Player interacting with Hidden Door, Locked Door, or First-Time Room Entry -> Ask DM once!
                 if not is_dm:
                     if prt.get("kind") == "hidden_door" and not prt.get("opened"):
                         dest_desc = f" → {target_map['name']}" if target_map else ""
@@ -1192,21 +1433,30 @@ class CampaignManager:
                         }
                     if not target_map:
                         return {"ok": False, "error": "No room is linked to this door yet."}
-                    # Players can ask DM or enter if unlocked — DM always has ultimate authority
-                    return {
-                        "ok": False,
-                        "error": f"Ask the DM to move the party into {target_map['name']}.",
-                        "can_request_approval": True,
-                        "approval_hint": {
-                            "action_type": "open_hidden_door",
-                            "summary": f"Enter \"{target_map['name']}\" via {prt.get('label') or 'door'}",
-                            "payload": {
-                                "map_id": src_map["id"],
-                                "portal_id": prt["id"],
-                                "enter": True,
+
+                    # First time entering a room (while player_unlocked is False) -> Ask DM for approval once!
+                    is_room_locked = target_map.get("map_kind") == "room" and not bool(target_map.get("player_unlocked", False))
+                    if is_room_locked:
+                        return {
+                            "ok": False,
+                            "error": f"First time entering {target_map['name']} — ask the DM to unlock it.",
+                            "can_request_approval": True,
+                            "approval_hint": {
+                                "action_type": "open_hidden_door",
+                                "summary": f"Unlock & enter \"{target_map['name']}\" (first visit)",
+                                "payload": {
+                                    "map_id": src_map["id"],
+                                    "portal_id": prt["id"],
+                                    "enter": True,
+                                },
                             },
-                        },
-                    }
+                        }
+
+                    # Already unlocked! Players may go in and out freely without asking DM again.
+                    self.ensure_player_tokens_on_map(target_map["id"])
+                    self.save()
+                    await self.broadcast_state()
+                    return {"ok": True, "map_id": target_map["id"], "unlocked": True, "local_only": True}
 
                 # DM enters immediately!
                 if not target_map:
@@ -1219,7 +1469,7 @@ class CampaignManager:
 
             if action == "open_hidden_door":
                 if not is_dm:
-                    return {"ok": False, "error": "Only the DM can approve opening a hidden door."}
+                    return {"ok": False, "error": "Only the DM can approve opening a door or unlocking a room."}
                 src_map = self.find_map(payload.get("map_id") or self.state["active_map_id"])
                 if not src_map:
                     return {"ok": False, "error": "Map not found."}
@@ -1230,12 +1480,15 @@ class CampaignManager:
                 prt["discovered"] = True
                 prt["locked"] = False
                 entered_map_id = None
-                if payload.get("enter", True) and prt.get("target_map_id"):
+                if prt.get("target_map_id"):
                     dest = self.find_map(prt["target_map_id"])
                     if dest:
-                        self.state["active_map_id"] = dest["id"]
-                        self.ensure_player_tokens_on_map(dest["id"])
-                        entered_map_id = dest["id"]
+                        # Mark target room unlocked so players can freely enter & leave afterwards until DM re-locks!
+                        dest["player_unlocked"] = True
+                        if payload.get("enter", True):
+                            self.state["active_map_id"] = dest["id"]
+                            self.ensure_player_tokens_on_map(dest["id"])
+                            entered_map_id = dest["id"]
                 self.save()
                 await self.broadcast_state()
                 return {"ok": True, "portal": prt, "entered_map_id": entered_map_id}
@@ -1625,6 +1878,11 @@ class CampaignManager:
                 if m:
                     nx = max(10.0, min(float(m["width"]) - 10.0, nx))
                     ny = max(10.0, min(float(m["height"]) - 10.0, ny))
+                    if not is_dm and self.is_point_in_no_go_zone(m, nx, ny):
+                        return {
+                            "ok": False,
+                            "error": "Out of bounds — the DM marked this area as a No-Go Zone.",
+                        }
                 tok["x"] = round(nx, 1)
                 tok["y"] = round(ny, 1)
                 self.save()

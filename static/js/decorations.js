@@ -515,14 +515,178 @@ function _drawEnemyEmblemWatermark(g, tok, tx, ty, r) {
   g.restore();
 }
 
+export const STATUS_EFFECT_STYLES = {
+  "On Fire": { color: "#f97316", tint: "rgba(249, 115, 22, 0.34)", rim: "#fb923c", glyph: "fire", priority: 10 },
+  Frozen: { color: "#38bdf8", tint: "rgba(56, 189, 248, 0.38)", rim: "#7dd3fc", glyph: "ice", priority: 10 },
+  Poisoned: { color: "#22c55e", tint: "rgba(34, 197, 94, 0.32)", rim: "#4ade80", glyph: "poison", priority: 9 },
+  Bleeding: { color: "#ef4444", tint: "rgba(220, 38, 38, 0.28)", rim: "#f87171", glyph: "bleed", priority: 8 },
+  Paralyzed: { color: "#facc15", tint: "rgba(250, 204, 21, 0.28)", rim: "#fde047", glyph: "bolt", priority: 8 },
+  Stunned: { color: "#eab308", tint: "rgba(234, 179, 8, 0.26)", rim: "#facc15", glyph: "bolt", priority: 7 },
+  Invisible: { color: "#cbd5e1", tint: "rgba(226, 232, 240, 0.14)", rim: "#e2e8f0", glyph: "ghost", priority: 9 },
+  Charmed: { color: "#ec4899", tint: "rgba(236, 72, 153, 0.28)", rim: "#f472b6", glyph: "heart", priority: 6 },
+  Frightened: { color: "#a855f7", tint: "rgba(168, 85, 247, 0.28)", rim: "#c084fc", glyph: "fear", priority: 6 },
+  Blinded: { color: "#64748b", tint: "rgba(15, 23, 42, 0.42)", rim: "#94a3b8", glyph: "blind", priority: 5 },
+  Unconscious: { color: "#71717a", tint: "rgba(24, 24, 27, 0.46)", rim: "#a1a1aa", glyph: "sleep", priority: 9 },
+  Incapacitated: { color: "#71717a", tint: "rgba(39, 39, 42, 0.34)", rim: "#a1a1aa", glyph: "sleep", priority: 5 },
+  Petrified: { color: "#94a3b8", tint: "rgba(148, 163, 184, 0.46)", rim: "#cbd5e1", glyph: "stone", priority: 8 },
+  Concentrating: { color: "#60a5fa", tint: "rgba(96, 165, 250, 0.22)", rim: "#93c5fd", glyph: "focus", priority: 4 },
+  Blessed: { color: "#fde047", tint: "rgba(254, 240, 138, 0.24)", rim: "#fef08a", glyph: "sparkle", priority: 5 },
+  Hasted: { color: "#34d399", tint: "rgba(52, 211, 153, 0.22)", rim: "#6ee7b7", glyph: "sparkle", priority: 5 },
+  Cursed: { color: "#9333ea", tint: "rgba(147, 51, 234, 0.32)", rim: "#c084fc", glyph: "curse", priority: 7 },
+  Prone: { color: "#f59e0b", tint: "rgba(245, 158, 11, 0.2)", rim: "#fbbf24", glyph: "down", priority: 4 },
+  Restrained: { color: "#d97706", tint: "rgba(217, 119, 6, 0.24)", rim: "#f59e0b", glyph: "chain", priority: 5 },
+  Grappled: { color: "#ea580c", tint: "rgba(234, 88, 12, 0.22)", rim: "#fb923c", glyph: "chain", priority: 4 },
+  Exhausted: { color: "#a16207", tint: "rgba(161, 98, 7, 0.26)", rim: "#ca8a04", glyph: "slow", priority: 4 },
+  Slowed: { color: "#6366f1", tint: "rgba(99, 102, 241, 0.24)", rim: "#818cf8", glyph: "slow", priority: 5 },
+  Deafened: { color: "#78716c", tint: "rgba(120, 113, 108, 0.22)", rim: "#a8a29e", glyph: "blind", priority: 3 },
+};
+
+function _drawStatusGlyph(g, glyph, cx, cy, sz) {
+  g.save();
+  g.translate(cx, cy);
+  g.fillStyle = "#ffffff";
+  g.strokeStyle = "#ffffff";
+  g.lineWidth = Math.max(1.2, sz * 0.2);
+  g.lineCap = "round";
+  g.lineJoin = "round";
+
+  if (glyph === "fire") {
+    // Stylized teardrop flame
+    g.beginPath();
+    g.moveTo(0, -sz * 0.68);
+    g.bezierCurveTo(sz * 0.52, -sz * 0.1, sz * 0.48, sz * 0.55, 0, sz * 0.65);
+    g.bezierCurveTo(-sz * 0.48, sz * 0.55, -sz * 0.52, -sz * 0.1, 0, -sz * 0.68);
+    g.fill();
+    g.fillStyle = "#fef08a";
+    g.beginPath();
+    g.arc(0, sz * 0.22, sz * 0.22, 0, Math.PI * 2);
+    g.fill();
+  } else if (glyph === "ice") {
+    // 6-spoke ice crystal snowflake
+    for (let i = 0; i < 3; i++) {
+      const a = (i * Math.PI) / 3;
+      g.beginPath();
+      g.moveTo(Math.cos(a) * -sz * 0.62, Math.sin(a) * -sz * 0.62);
+      g.lineTo(Math.cos(a) * sz * 0.62, Math.sin(a) * sz * 0.62);
+      g.stroke();
+    }
+    g.fillStyle = "#e0f2fe";
+    g.beginPath();
+    g.arc(0, 0, sz * 0.2, 0, Math.PI * 2);
+    g.fill();
+  } else if (glyph === "poison" || glyph === "bleed") {
+    // Venom / blood droplet
+    g.beginPath();
+    g.moveTo(0, -sz * 0.62);
+    g.quadraticCurveTo(sz * 0.56, sz * 0.12, 0, sz * 0.62);
+    g.quadraticCurveTo(-sz * 0.56, sz * 0.12, 0, -sz * 0.62);
+    g.fill();
+  } else if (glyph === "bolt") {
+    // Lightning bolt
+    g.beginPath();
+    g.moveTo(sz * 0.16, -sz * 0.64);
+    g.lineTo(-sz * 0.34, sz * 0.05);
+    g.lineTo(sz * 0.05, sz * 0.05);
+    g.lineTo(-sz * 0.18, sz * 0.64);
+    g.lineTo(sz * 0.36, -sz * 0.08);
+    g.lineTo(-sz * 0.04, -sz * 0.08);
+    g.closePath();
+    g.fill();
+  } else if (glyph === "heart") {
+    g.beginPath();
+    g.moveTo(0, sz * 0.52);
+    g.bezierCurveTo(-sz * 0.68, sz * 0.05, -sz * 0.55, -sz * 0.55, 0, -sz * 0.18);
+    g.bezierCurveTo(sz * 0.55, -sz * 0.55, sz * 0.68, sz * 0.05, 0, sz * 0.52);
+    g.fill();
+  } else if (glyph === "sparkle" || glyph === "focus") {
+    // 4-point star / arcane diamond
+    g.beginPath();
+    g.moveTo(0, -sz * 0.65);
+    g.quadraticCurveTo(0, 0, sz * 0.65, 0);
+    g.quadraticCurveTo(0, 0, 0, sz * 0.65);
+    g.quadraticCurveTo(0, 0, -sz * 0.65, 0);
+    g.quadraticCurveTo(0, 0, 0, -sz * 0.65);
+    g.fill();
+  } else if (glyph === "ghost" || glyph === "blind") {
+    // Crossed eye
+    g.beginPath();
+    g.ellipse(0, 0, sz * 0.56, sz * 0.34, 0, 0, Math.PI * 2);
+    g.stroke();
+    g.beginPath();
+    g.moveTo(-sz * 0.52, sz * 0.48);
+    g.lineTo(sz * 0.52, -sz * 0.48);
+    g.stroke();
+  } else if (glyph === "down") {
+    // Downward chevron (Prone)
+    g.beginPath();
+    g.moveTo(-sz * 0.46, -sz * 0.22);
+    g.lineTo(0, sz * 0.38);
+    g.lineTo(sz * 0.46, -sz * 0.22);
+    g.stroke();
+  } else if (glyph === "chain") {
+    // Interlocked ring links
+    g.beginPath();
+    g.arc(-sz * 0.22, 0, sz * 0.32, 0, Math.PI * 2);
+    g.stroke();
+    g.beginPath();
+    g.arc(sz * 0.22, 0, sz * 0.32, 0, Math.PI * 2);
+    g.stroke();
+  } else if (glyph === "sleep") {
+    g.font = `400 ${Math.max(8, Math.round(sz * 1.15))}px "Google Sans", sans-serif`;
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.fillText("z", 0, 0.5);
+  } else if (glyph === "curse" || glyph === "fear") {
+    g.beginPath();
+    g.moveTo(0, -sz * 0.55);
+    g.lineTo(0, sz * 0.14);
+    g.stroke();
+    g.beginPath();
+    g.arc(0, sz * 0.45, sz * 0.12, 0, Math.PI * 2);
+    g.fill();
+  } else if (glyph === "stone" || glyph === "slow") {
+    g.beginPath();
+    g.moveTo(-sz * 0.44, -sz * 0.46);
+    g.lineTo(sz * 0.44, -sz * 0.46);
+    g.lineTo(0, 0);
+    g.lineTo(sz * 0.44, sz * 0.46);
+    g.lineTo(-sz * 0.44, sz * 0.46);
+    g.lineTo(0, 0);
+    g.closePath();
+    g.stroke();
+  }
+  g.restore();
+}
+
 export function drawSculptedToken(g, tok, tx, ty, r, opts) {
   const { now, zoom, dm, isSelected, isMine, isActiveTurn, resizingToken, drawSize } = opts;
   const isEnemy = tok.faction === "enemy";
   const isAlly = tok.faction === "ally";
   const isDefeated = tok.hp !== null && tok.hp !== undefined && tok.hp <= 0;
+  const conds = Array.isArray(tok.conditions) ? tok.conditions : [];
+  const condSet = new Set(conds);
+
+  // Pick primary visual status effect (highest priority) for token aura & color shift
+  let primaryStatus = null;
+  let primaryName = null;
+  for (const cname of conds) {
+    const meta = STATUS_EFFECT_STYLES[cname];
+    if (meta && (!primaryStatus || meta.priority > primaryStatus.priority)) {
+      primaryStatus = meta;
+      primaryName = cname;
+    }
+  }
+  const isInvisible = condSet.has("Invisible");
+  const isOnFire = condSet.has("On Fire");
+  const isFrozen = condSet.has("Frozen");
+  const isPoisoned = condSet.has("Poisoned");
+  const isParalyzed = condSet.has("Paralyzed") || condSet.has("Stunned");
 
   g.save();
-  if (tok.hidden && dm) g.globalAlpha = 0.48;
+  let baseAlpha = 1.0;
+  if (tok.hidden && dm) baseAlpha *= 0.48;
+  if (isInvisible) baseAlpha *= 0.46;
+  g.globalAlpha = baseAlpha;
 
   // Active Initiative Turn Halo
   if (isActiveTurn) {
@@ -532,6 +696,75 @@ export function drawSculptedToken(g, tok, tx, ty, r, opts) {
     g.strokeStyle = isEnemy ? `rgba(252,165,165,${pulse})` : `rgba(255,255,255,${pulse})`;
     g.lineWidth = 4.2;
     g.stroke();
+  }
+
+  // Elemental / Status Effect Outer Aura (behind token body)
+  if (primaryStatus && !isDefeated) {
+    const wave = 0.68 + 0.32 * Math.sin(now / (isOnFire ? 130 : isParalyzed ? 110 : 320) + tx * 0.05);
+    const auraR = r + (isOnFire ? 11 : 9) * (0.9 + 0.1 * wave);
+    const sAura = g.createRadialGradient(tx, ty, r * 0.72, tx, ty, auraR);
+    sAura.addColorStop(0, primaryStatus.tint);
+    sAura.addColorStop(1, "rgba(0,0,0,0)");
+    g.fillStyle = sAura;
+    g.beginPath();
+    g.arc(tx, ty, auraR, 0, Math.PI * 2);
+    g.fill();
+
+    // Animated flame tongues around rim when On Fire
+    if (isOnFire) {
+      g.save();
+      for (let i = 0; i < 6; i++) {
+        const ang = (i / 6) * Math.PI * 2 + Math.sin(now / 220 + i) * 0.16;
+        const fx = tx + Math.cos(ang) * (r + 2.5);
+        const fy = ty + Math.sin(ang) * (r + 2.5);
+        const fr = Math.max(3, r * 0.16) * (0.8 + 0.3 * Math.sin(now / 110 + i * 1.9));
+        g.fillStyle = i % 2 === 0 ? "rgba(249,115,22,0.85)" : "rgba(253,224,71,0.8)";
+        g.beginPath();
+        g.arc(fx, fy, fr, 0, Math.PI * 2);
+        g.fill();
+      }
+      g.restore();
+    }
+
+    // Crystalline frost spikes around rim when Frozen
+    if (isFrozen) {
+      g.save();
+      g.fillStyle = "rgba(186, 230, 253, 0.85)";
+      g.strokeStyle = "rgba(14, 165, 233, 0.9)";
+      g.lineWidth = 1.1;
+      for (let i = 0; i < 6; i++) {
+        const ang = (i / 6) * Math.PI * 2 + Math.PI / 6;
+        const baseX = tx + Math.cos(ang) * (r - 1);
+        const baseY = ty + Math.sin(ang) * (r - 1);
+        const tipX = tx + Math.cos(ang) * (r + Math.max(4.5, r * 0.2));
+        const tipY = ty + Math.sin(ang) * (r + Math.max(4.5, r * 0.2));
+        const px = -Math.sin(ang) * 3;
+        const py = Math.cos(ang) * 3;
+        g.beginPath();
+        g.moveTo(baseX - px, baseY - py);
+        g.lineTo(tipX, tipY);
+        g.lineTo(baseX + px, baseY + py);
+        g.closePath();
+        g.fill();
+        g.stroke();
+      }
+      g.restore();
+    }
+
+    // Rising toxic bubbles when Poisoned
+    if (isPoisoned) {
+      g.save();
+      for (let i = 0; i < 4; i++) {
+        const phase = ((now / 700) + i * 0.27) % 1;
+        const bx = tx + Math.sin(i * 2.1 + now / 500) * (r * 0.7);
+        const by = ty + r * 0.4 - phase * (r * 1.45);
+        g.fillStyle = `rgba(74, 222, 128, ${(1 - phase) * 0.85})`;
+        g.beginPath();
+        g.arc(bx, by, Math.max(2.2, r * 0.11 * (1 - phase * 0.4)), 0, Math.PI * 2);
+        g.fill();
+      }
+      g.restore();
+    }
   }
 
   // Deep ambient drop shadow
@@ -560,6 +793,10 @@ export function drawSculptedToken(g, tok, tx, ty, r, opts) {
     } else if (isDefeated) {
       ringGrad.addColorStop(0, "#52525b");
       ringGrad.addColorStop(1, "#27272a");
+    } else if (primaryStatus) {
+      ringGrad.addColorStop(0, primaryStatus.rim);
+      ringGrad.addColorStop(0.55, primaryStatus.color);
+      ringGrad.addColorStop(1, "#1f1417");
     } else {
       ringGrad.addColorStop(0, "#fca5a5");
       ringGrad.addColorStop(0.45, "#7f1d1d");
@@ -572,7 +809,7 @@ export function drawSculptedToken(g, tok, tx, ty, r, opts) {
 
     // 4 Cardinal Forged Diamond Notches on enemy rim (distinct tactical silhouette!)
     const notchR = Math.max(3, Math.min(6.5, r * 0.14));
-    g.fillStyle = isSelected ? "#ffffff" : isDefeated ? "#52525b" : "#ef4444";
+    g.fillStyle = isSelected ? "#ffffff" : isDefeated ? "#52525b" : primaryStatus ? primaryStatus.rim : "#ef4444";
     g.strokeStyle = "#18181b";
     g.lineWidth = 1.2;
     for (const ang of [0, Math.PI / 2, Math.PI, (3 * Math.PI) / 2]) {
@@ -605,6 +842,14 @@ export function drawSculptedToken(g, tok, tx, ty, r, opts) {
     // Subtle creature-type emblem watermark
     _drawEnemyEmblemWatermark(g, tok, tx, ty, innerR);
 
+    // Status Color Glaze over token core
+    if (primaryStatus && !isDefeated) {
+      g.beginPath();
+      g.arc(tx, ty, innerR, 0, Math.PI * 2);
+      g.fillStyle = primaryStatus.tint;
+      g.fill();
+    }
+
     // Inner specular bevel arc
     g.beginPath();
     g.arc(tx, ty, innerR - 0.8, -Math.PI * 0.85, -Math.PI * 0.15);
@@ -619,6 +864,14 @@ export function drawSculptedToken(g, tok, tx, ty, r, opts) {
     g.fillStyle = baseFill;
     g.fill();
 
+    // Status Color Glaze over player/ally token core (e.g. icy blue tint, fiery orange glow, toxic green)
+    if (primaryStatus && !isDefeated) {
+      g.beginPath();
+      g.arc(tx, ty, r, 0, Math.PI * 2);
+      g.fillStyle = primaryStatus.tint;
+      g.fill();
+    }
+
     const sheen = g.createRadialGradient(tx - r * 0.3, ty - r * 0.3, r * 0.1, tx, ty, r);
     sheen.addColorStop(0, "rgba(255,255,255,0.28)");
     sheen.addColorStop(0.6, "rgba(255,255,255,0.03)");
@@ -626,14 +879,16 @@ export function drawSculptedToken(g, tok, tx, ty, r, opts) {
     g.fillStyle = sheen;
     g.fill();
 
-    g.lineWidth = isSelected ? 3.8 : isMine ? 3.5 : 2.6;
-    g.strokeStyle = isSelected ? "#ffffff" : "#bfdbfe";
+    g.lineWidth = isSelected ? 3.8 : primaryStatus ? 3.4 : isMine ? 3.5 : 2.6;
+    if (isInvisible) g.setLineDash([4, 3]);
+    g.strokeStyle = isSelected ? "#ffffff" : primaryStatus ? primaryStatus.rim : "#bfdbfe";
     g.stroke();
+    g.setLineDash([]);
 
     if (tok.faction === "player") {
       g.beginPath();
       g.arc(tx, ty, Math.max(4, r - 4), 0, Math.PI * 2);
-      g.strokeStyle = "rgba(255,255,255,0.35)";
+      g.strokeStyle = primaryStatus ? primaryStatus.rim : "rgba(255,255,255,0.35)";
       g.lineWidth = 1.4;
       g.stroke();
     }
@@ -658,21 +913,30 @@ export function drawSculptedToken(g, tok, tx, ty, r, opts) {
   g.textBaseline = "middle";
   g.fillText(initials(tok.name), tx, ty + 0.5);
 
-  // Condition Pips on bottom rim if conditions exist
-  const conds = tok.conditions || [];
+  // Sculpted Status Effect Icon Badges around top-right / perimeter rim (up to 4 crisp vector badges)
   if (conds.length > 0) {
-    const pipCount = Math.min(4, conds.length);
-    for (let i = 0; i < pipCount; i++) {
-      const px = tx - ((pipCount - 1) * 7) / 2 + i * 7;
-      const py = ty + r - 3;
+    g.save();
+    g.globalAlpha = tok.hidden && dm ? 0.65 : 1;
+    const shown = conds.slice(0, 4);
+    const badgeR = Math.max(7, Math.min(11, r * 0.3));
+    const orbitR = r + 1.5;
+    const startAng = -Math.PI * 0.25; // top-right
+    const stepAng = Math.max(0.48, (badgeR * 2.15) / Math.max(16, orbitR));
+    shown.forEach((cname, idx) => {
+      const meta = STATUS_EFFECT_STYLES[cname] || { color: "#facc15", rim: "#fef08a", glyph: "curse" };
+      const ang = startAng + idx * stepAng;
+      const bx = tx + Math.cos(ang) * orbitR;
+      const by = ty + Math.sin(ang) * orbitR;
       g.beginPath();
-      g.arc(px, py, 3, 0, Math.PI * 2);
-      g.fillStyle = "#facc15";
+      g.arc(bx, by, badgeR, 0, Math.PI * 2);
+      g.fillStyle = meta.color;
       g.fill();
-      g.strokeStyle = "#18181b";
-      g.lineWidth = 1;
+      g.strokeStyle = "#111216";
+      g.lineWidth = 1.6;
       g.stroke();
-    }
+      _drawStatusGlyph(g, meta.glyph, bx, by, badgeR * 0.85);
+    });
+    g.restore();
   }
 
   // Name pill

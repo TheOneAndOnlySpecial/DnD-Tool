@@ -5,8 +5,17 @@
  *  - Room Exploration Mode: Only shows opened rooms to players; DM opens any room with 1 click!
  */
 
-import { DECORATION_CATALOG, drawDecoration, drawSculptedToken } from "./decorations.js";
+import { DECORATION_CATALOG, STATUS_EFFECT_STYLES, drawDecoration, drawSculptedToken } from "./decorations.js";
 import { CONDITIONS, SIZE_SCALE_MAP, TOKEN_SIZES, esc, initials } from "./utils.js";
+
+const CONTROLS_STORAGE_KEY = "dnd_tabletop_controls_v1";
+const DEFAULT_CONTROLS = {
+  panMode: "lmb", // "lmb" | "ctrl_drag" | "space_drag" | "rmb_mid"
+  zoomMode: "scroll", // "scroll" | "ctrl_scroll"
+  fogScrollBrushSize: true,
+  zoomSpeed: "normal", // "slow" | "normal" | "fast"
+  invertZoom: false,
+};
 
 export class BattleMapController {
   constructor(ctx) {
@@ -25,6 +34,12 @@ export class BattleMapController {
     this.panY = 20;
     this.hasAutoFitMapId = null;
 
+    // User control preferences (persisted per browser)
+    this.controls = this._loadControls();
+    this._keys = { ctrl: false, space: false, alt: false, shift: false };
+    this._lastPointerClient = null;
+    this._brushHudMsg = null; // { text, untilTs }
+
     // Multi-map / Room navigation & smooth zoom transitions
     this.localViewMapId = null; // null = follow server active_map_id
     this.dmSyncParty = true; // DM: true = switch everyone when entering portals; false = DM Peek
@@ -33,6 +48,11 @@ export class BattleMapController {
     this._transitionFade = 0;
     this._wheelZoomOutTicks = 0;
 
+    // DM Master Control / Screen Mirror viewport sync
+    this._mirrorTarget = null; // { map_id, cx, cy, zoom }
+    this._lastBroadcastVp = null;
+    this._lastBroadcastVpTs = 0;
+
     this.imgCache = new Map();
     this.fogCanvas = document.createElement("canvas");
     this.fogCtx = this.fogCanvas.getContext("2d");
@@ -40,12 +60,19 @@ export class BattleMapController {
     this.fogBaseCtx = this.fogBaseCanvas.getContext("2d");
     this.zoneMaskCanvas = document.createElement("canvas");
     this.zoneMaskCtx = this.zoneMaskCanvas.getContext("2d");
+    this.noGoCanvas = document.createElement("canvas");
+    this.noGoCtx = this.noGoCanvas.getContext("2d");
+    this._noGoHatchTile = this._buildNoGoHatchPattern();
+    this._lastNoGoSig = "";
+    this._noGoBumpFlashTs = 0;
     this._fogNoiseTile = this._buildProceduralFogTexture();
     this._fogPatternCache = { key: "", canvas: null };
 
     // Interaction state
     this.selectedTokenId = null;
     this.selectedDecorationId = null;
+    this.selectedPortalId = null;
+    this.selectedNoGoId = null;
     this.draggingToken = null;
     this.draggingChest = null;
     this.draggingMarker = null;
@@ -53,6 +80,7 @@ export class BattleMapController {
     this.draggingDecoration = null;
     this.draggingPortal = null;
     this.resizingToken = null;
+    this.resizingBox = null; // { kind: "portal"|"nogo", id, corner: "nw"|"ne"|"sw"|"se", x, y, w, h }
     this.panning = null;
     this.rmbDown = null; // { clientX, clientY, worldX, worldY, moved }
     this.fogPainting = false;
@@ -66,6 +94,14 @@ export class BattleMapController {
     this.drawingFogBox = null; // { mode, startX, startY, curX, curY }
     this.drawingFogCircle = null; // { mode, cx, cy, r }
     this.fogPolyPoints = []; // [[x, y], ...]
+    // No-Go Zone editing state
+    this.noGoTool = "off"; // "off" | "box" | "brush" | "erase"
+    this.noGoBrushRadius = 42;
+    this.noGoPainting = false;
+    this.pendingNoGoStroke = null;
+    this.lastNoGoStamp = null;
+    this.drawingNoGoBox = null; // { startX, startY, curX, curY }
+
     this._lastFogBaseSig = "";
     this._lastFogCanvasSig = "";
     this._lastFogBarSig = "";
@@ -83,7 +119,69 @@ export class BattleMapController {
     this.pings = [];
 
     this._bindEvents();
+    this.updateControlHintPill();
     this._startLoop();
+  }
+
+  _loadControls() {
+    try {
+      const raw = localStorage.getItem(CONTROLS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return { ...DEFAULT_CONTROLS, ...(parsed && typeof parsed === "object" ? parsed : {}) };
+      }
+    } catch {
+      // ignore
+    }
+    return { ...DEFAULT_CONTROLS };
+  }
+
+  saveControls(updates) {
+    this.controls = { ...this.controls, ...updates };
+    try {
+      localStorage.setItem(CONTROLS_STORAGE_KEY, JSON.stringify(this.controls));
+    } catch {
+      // ignore
+    }
+    this.updateControlHintPill();
+    this._updateCursor();
+  }
+
+  updateControlHintPill() {
+    const pill = document.getElementById("map-hint-pill");
+    if (!pill) return;
+    if (this.isMasterControlLockedForViewer()) {
+      pill.textContent = "DM Master Control Active · Viewing Mirrored DM Screen (Controls Locked)";
+      return;
+    }
+    const panText =
+      this.controls.panMode === "ctrl_drag"
+        ? "Ctrl+Drag: Pan"
+        : this.controls.panMode === "space_drag"
+        ? "Space+Drag: Pan"
+        : this.controls.panMode === "rmb_mid"
+        ? "RMB/Mid-Drag: Pan"
+        : "Drag BG: Pan";
+    const zoomText = this.controls.zoomMode === "ctrl_scroll" ? "Ctrl+Scroll: Zoom" : "Scroll: Zoom";
+    pill.textContent = `LMB: Select/Move · ${panText} · ${zoomText} · RMB: Menu · Dbl-Click Box: Enter`;
+  }
+
+  _buildNoGoHatchPattern() {
+    const tile = document.createElement("canvas");
+    tile.width = 24;
+    tile.height = 24;
+    const g = tile.getContext("2d");
+    g.fillStyle = "rgba(220, 38, 38, 0.22)";
+    g.fillRect(0, 0, 24, 24);
+    g.strokeStyle = "rgba(248, 113, 113, 0.65)";
+    g.lineWidth = 2.4;
+    g.beginPath();
+    g.moveTo(-6, 24);
+    g.lineTo(24, -6);
+    g.moveTo(6, 30);
+    g.lineTo(30, 6);
+    g.stroke();
+    return tile;
   }
 
   _buildProceduralFogTexture() {
@@ -187,17 +285,38 @@ export class BattleMapController {
     });
     window.addEventListener("keydown", (e) => {
       const tag = document.activeElement?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const isTyping = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+      if (e.key === "Control" || e.key === "Meta") {
+        this._keys.ctrl = true;
+        this._updateCursor();
+      }
+      if (e.key === "Alt") {
+        this._keys.alt = true;
+        this._updateCursor();
+      }
+      if (e.key === "Shift") {
+        this._keys.shift = true;
+      }
+      if (e.code === "Space" && !isTyping) {
+        if (this.controls.panMode === "space_drag") e.preventDefault();
+        this._keys.space = true;
+        this._updateCursor();
+      }
+      if (isTyping) return;
       if (e.key === "Escape") {
         this.hideContextMenu();
         if (this.zoneDrawMode) this.setZoneDrawMode(false);
         if (this.portalDrawMode !== "off") this.setPortalDrawMode("off");
+        if (this.noGoTool !== "off") this.setNoGoTool("off");
         if (this.fogPolyPoints.length) {
           this.fogPolyPoints = [];
           this._lastFogBarSig = "";
           this.renderFogSubbar();
         }
         if (this.annotationTool !== "off") this.setAnnotationTool("off");
+        this.selectedPortalId = null;
+        this.selectedNoGoId = null;
+        this._updateCursor();
       } else if (e.key === "Enter" && this.fogPolyPoints.length >= 3) {
         this.commitFogPolygon();
       } else if ((e.key === "r" || e.key === "R") && this.isDM() && this.selectedDecorationId) {
@@ -211,6 +330,17 @@ export class BattleMapController {
           });
         }
       }
+    });
+    window.addEventListener("keyup", (e) => {
+      if (e.key === "Control" || e.key === "Meta") this._keys.ctrl = false;
+      if (e.key === "Alt") this._keys.alt = false;
+      if (e.key === "Shift") this._keys.shift = false;
+      if (e.code === "Space") this._keys.space = false;
+      this._updateCursor();
+    });
+    window.addEventListener("blur", () => {
+      this._keys = { ctrl: false, space: false, alt: false, shift: false };
+      this._updateCursor();
     });
 
     // HTML5 Drag & Drop onto the Battle Map (Enemies, Chests, Decorations -> Place at drop point!)
@@ -273,17 +403,25 @@ export class BattleMapController {
     });
 
     document.getElementById("btn-map-zoom-in")?.addEventListener("click", () => {
+      if (this.isMasterControlLockedForViewer()) return;
       this.zoom = Math.min(3.5, this.zoom * 1.18);
+      this._maybeBroadcastDMViewport(true);
     });
     document.getElementById("btn-map-zoom-out")?.addEventListener("click", () => {
+      if (this.isMasterControlLockedForViewer()) return;
       const next = Math.max(0.2, this.zoom * 0.84);
       if (this.zoom <= 0.28 && this.getParentBigMap()) {
         this.zoomOutToParentMap();
         return;
       }
       this.zoom = next;
+      this._maybeBroadcastDMViewport(true);
     });
-    document.getElementById("btn-map-fit")?.addEventListener("click", () => this.fitToScreen());
+    document.getElementById("btn-map-fit")?.addEventListener("click", () => {
+      if (this.isMasterControlLockedForViewer()) return;
+      this.fitToScreen();
+      this._maybeBroadcastDMViewport(true);
+    });
   }
 
   resizeCanvas() {
@@ -363,6 +501,81 @@ export class BattleMapController {
     return this.ctx.getState()?.viewer?.role === "dm";
   }
 
+  isMasterControlLockedForViewer() {
+    const state = this.ctx.getState();
+    return Boolean(state && state.viewer?.role !== "dm" && state.settings?.master_control_active);
+  }
+
+  applyMirroredViewport(vp) {
+    if (!vp || !this.isMasterControlLockedForViewer()) return;
+    this._mirrorTarget = {
+      map_id: vp.map_id,
+      cx: Number(vp.cx || 0),
+      cy: Number(vp.cy || 0),
+      zoom: Math.max(0.15, Math.min(4.0, Number(vp.zoom || 1.0))),
+    };
+    const state = this.ctx.getState();
+    if (vp.map_id && (state?.maps || []).some((m) => m.id === vp.map_id)) {
+      if (this.getActiveMap()?.id !== vp.map_id) {
+        this.localViewMapId = vp.map_id === state.active_map_id ? null : vp.map_id;
+        this._lastFogBaseSig = "";
+        this._lastFogCanvasSig = "";
+        this._lastNoGoSig = "";
+        this._lastNavSig = "";
+        this.renderNavBreadcrumb();
+      }
+    }
+  }
+
+  _maybeBroadcastDMViewport(force = false) {
+    const state = this.ctx.getState();
+    if (!state || !this.isDM() || !state.settings?.master_control_active) return;
+    const map = this.getActiveMap();
+    if (!map) return;
+    const now = performance.now();
+    if (!force && now - this._lastBroadcastVpTs < 65) return;
+
+    const rect = this.viewport.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
+    const cx = Math.round(((rect.width / 2) - this.panX) / this.zoom);
+    const cy = Math.round(((rect.height / 2) - this.panY) / this.zoom);
+    const zoom = Math.round(this.zoom * 1000) / 1000;
+
+    const prev = this._lastBroadcastVp;
+    if (
+      !force &&
+      prev &&
+      prev.map_id === map.id &&
+      Math.abs(prev.cx - cx) < 3 &&
+      Math.abs(prev.cy - cy) < 3 &&
+      Math.abs(prev.zoom - zoom) < 0.005
+    ) {
+      return;
+    }
+
+    this._lastBroadcastVp = { map_id: map.id, cx, cy, zoom };
+    this._lastBroadcastVpTs = now;
+    this.ctx.sendAction("dm_viewport_sync", { map_id: map.id, cx, cy, zoom });
+  }
+
+  setNoGoTool(mode) {
+    this.noGoTool = mode || "off";
+    this.drawingNoGoBox = null;
+    this.noGoPainting = false;
+    this.pendingNoGoStroke = null;
+    if (this.noGoTool !== "off") {
+      this.fogTool = "off";
+      this.fogPolyPoints = [];
+      this.annotationTool = "off";
+      this.zoneDrawMode = false;
+      this.portalDrawMode = "off";
+      this.drawingPortalBox = null;
+    }
+    this._lastFogBarSig = "";
+    this.renderFogSubbar();
+    this._updateCursor();
+  }
+
   setFogTool(mode) {
     this.fogTool = mode;
     this.fogPolyPoints = [];
@@ -373,9 +586,12 @@ export class BattleMapController {
       this.annotationTool = "off";
       this.portalDrawMode = "off";
       this.drawingPortalBox = null;
+      this.noGoTool = "off";
+      this.drawingNoGoBox = null;
     }
     this._lastFogBarSig = "";
     this.renderFogSubbar();
+    this._updateCursor();
   }
 
   setAnnotationTool(mode) {
@@ -387,9 +603,11 @@ export class BattleMapController {
       this.zoneDrawMode = false;
       this.portalDrawMode = "off";
       this.drawingPortalBox = null;
+      this.noGoTool = "off";
     }
     this._lastFogBarSig = "";
     this.renderFogSubbar();
+    this._updateCursor();
   }
 
   setPortalDrawMode(mode) {
@@ -400,10 +618,358 @@ export class BattleMapController {
       this.fogPolyPoints = [];
       this.annotationTool = "off";
       this.zoneDrawMode = false;
+      this.noGoTool = "off";
     }
     this.viewport?.classList.toggle("zone-drawing", this.portalDrawMode !== "off" || this.zoneDrawMode);
     this._lastFogBarSig = "";
     this.renderFogSubbar();
+    this._updateCursor();
+  }
+
+  _distPointToSeg(px, py, x1, y1, x2, y2) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    if (dx === 0 && dy === 0) return Math.hypot(px - x1, py - y1);
+    const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)));
+    return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+  }
+
+  isPointInNoGoZone(map, x, y) {
+    if (!map) return false;
+    const strokes = map.no_go_strokes || [];
+    if (!strokes.length) return false;
+    let blocked = false;
+    for (const st of strokes) {
+      const shape = st.shape || "rect";
+      let hit = false;
+      if (shape === "rect") {
+        if (x >= st.x && x <= st.x + st.w && y >= st.y && y <= st.y + st.h) hit = true;
+      } else if (shape === "circle") {
+        if (Math.hypot(x - st.x, y - st.y) <= (st.r || 32)) hit = true;
+      } else if (shape === "path") {
+        const pts = st.points || [];
+        const cr = Math.max(4, Number(st.r || 36));
+        if (pts.length === 1) {
+          if (Math.hypot(x - pts[0][0], y - pts[0][1]) <= cr) hit = true;
+        } else {
+          for (let i = 0; i < pts.length - 1; i++) {
+            if (this._distPointToSeg(x, y, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]) <= cr) {
+              hit = true;
+              break;
+            }
+          }
+        }
+      }
+      if (hit) blocked = st.mode !== "erase";
+    }
+    return blocked;
+  }
+
+  hitTestBoxResizeHandle(wx, wy, map) {
+    if (!this.isDM() || !map) return null;
+    const hitR = Math.max(12, 13 / Math.max(0.5, this.zoom));
+    const checkBox = (kind, id, x, y, w, h) => {
+      const corners = [
+        { corner: "nw", hx: x, hy: y, cursor: "nwse-resize" },
+        { corner: "ne", hx: x + w, hy: y, cursor: "nesw-resize" },
+        { corner: "sw", hx: x, hy: y + h, cursor: "nesw-resize" },
+        { corner: "se", hx: x + w, hy: y + h, cursor: "nwse-resize" },
+      ];
+      for (const c of corners) {
+        if (Math.hypot(wx - c.hx, wy - c.hy) <= hitR) {
+          return { kind, id, corner: c.corner, cursor: c.cursor, x, y, w, h };
+        }
+      }
+      return null;
+    };
+
+    if (this.selectedPortalId) {
+      const prt = this.getMapPortals().find((p) => p.id === this.selectedPortalId && p.kind === "room_box");
+      if (prt) {
+        const h = checkBox("portal", prt.id, prt.x, prt.y, prt.w, prt.h);
+        if (h) return h;
+      }
+    }
+    if (this.selectedNoGoId) {
+      const ng = (map.no_go_strokes || []).find((s) => s.id === this.selectedNoGoId && s.shape === "rect" && s.mode !== "erase");
+      if (ng) {
+        const h = checkBox("nogo", ng.id, ng.x, ng.y, ng.w, ng.h);
+        if (h) return h;
+      }
+    }
+    return null;
+  }
+
+  _canPanOnLmbEmpty(e = null) {
+    const ctrlHeld = Boolean(e?.ctrlKey || e?.metaKey || this._keys.ctrl);
+    const spaceHeld = Boolean(this._keys.space);
+    const altHeld = Boolean(e?.altKey || this._keys.alt);
+    if (altHeld) return true;
+    const mode = this.controls?.panMode || "lmb";
+    if (mode === "lmb") return true;
+    if (mode === "ctrl_drag") return ctrlHeld;
+    if (mode === "space_drag") return spaceHeld;
+    return false; // "rmb_mid"
+  }
+
+  _updateCursor(e = null) {
+    if (!this.canvas) return;
+    const state = this.ctx.getState();
+    const map = this.getActiveMap();
+    if (!state || !map || state.map_hidden) {
+      this.canvas.style.cursor = "default";
+      return;
+    }
+
+    // 1. Player locked out by DM Master Control
+    if (this.isMasterControlLockedForViewer()) {
+      this.canvas.style.cursor = "not-allowed";
+      return;
+    }
+
+    // 2. Active drag / pan / resize operations
+    if (this.panning || this.rmbDown?.moved) {
+      this.canvas.style.cursor = "grabbing";
+      return;
+    }
+    if (this.resizingToken) {
+      this.canvas.style.cursor = "nwse-resize";
+      return;
+    }
+    if (this.resizingBox) {
+      this.canvas.style.cursor = this.resizingBox.corner === "nw" || this.resizingBox.corner === "se" ? "nwse-resize" : "nesw-resize";
+      return;
+    }
+    if (this.draggingToken) {
+      if (!this.isDM() && this.isPointInNoGoZone(map, this.draggingToken.curX, this.draggingToken.curY)) {
+        this.canvas.style.cursor = "not-allowed";
+      } else {
+        this.canvas.style.cursor = "grabbing";
+      }
+      return;
+    }
+    if (this.draggingChest || this.draggingDecoration || this.draggingPortal || this.draggingMarker || this.draggingAnnotation) {
+      this.canvas.style.cursor = "grabbing";
+      return;
+    }
+
+    // 3. Pan modifier currently held -> show grabby hand!
+    const ctrlHeld = Boolean(e?.ctrlKey || e?.metaKey || this._keys.ctrl);
+    const spaceHeld = Boolean(this._keys.space);
+    const altHeld = Boolean(e?.altKey || this._keys.alt);
+    if (
+      altHeld ||
+      (this.controls.panMode === "ctrl_drag" && ctrlHeld) ||
+      (this.controls.panMode === "space_drag" && spaceHeld)
+    ) {
+      this.canvas.style.cursor = "grab";
+      return;
+    }
+
+    // 4. Active DM drawing / painting tools
+    const dm = this.isDM();
+    if (
+      dm &&
+      (this.portalDrawMode !== "off" ||
+        this.zoneDrawMode ||
+        this.annotationTool !== "off" ||
+        this.noGoTool !== "off" ||
+        (map.fog_enabled && this.fogTool !== "off"))
+    ) {
+      this.canvas.style.cursor = "crosshair";
+      return;
+    }
+
+    // 5. Context-aware hover hit testing
+    const w = this.hoverWorld;
+    if (w) {
+      if (dm && this.hitTestResizeHandle(w.x, w.y, map)) {
+        this.canvas.style.cursor = "nwse-resize";
+        return;
+      }
+      if (dm) {
+        const boxH = this.hitTestBoxResizeHandle(w.x, w.y, map);
+        if (boxH) {
+          this.canvas.style.cursor = boxH.cursor;
+          return;
+        }
+      }
+      const hitTok = this.hitTestToken(w.x, w.y, map);
+      if (hitTok) {
+        this.canvas.style.cursor = dm || hitTok.can_move ? "move" : "pointer";
+        return;
+      }
+      if (this.hitTestMarker(w.x, w.y)) {
+        this.canvas.style.cursor = dm ? "move" : "pointer";
+        return;
+      }
+      const hitDoor = this.hitTestPortal(w.x, w.y, true);
+      if (hitDoor) {
+        this.canvas.style.cursor = hitDoor.kind !== "room_box" && dm ? "move" : "pointer";
+        return;
+      }
+      if (this.hitTestChest(w.x, w.y)) {
+        this.canvas.style.cursor = dm ? "move" : "pointer";
+        return;
+      }
+      if (dm && (this.hitTestDecoration(w.x, w.y) || this.hitTestAnnotation(w.x, w.y))) {
+        this.canvas.style.cursor = "move";
+        return;
+      }
+    }
+
+    // 6. Empty map background: grab hand when pan-ready, normal pointer when selecting
+    this.canvas.style.cursor = this.controls.panMode === "lmb" ? "grab" : "default";
+  }
+
+  openControlsModal() {
+    const c = this.controls;
+    this.ctx.openModal(
+      "Controls & Mouse Navigation",
+      `<form id="controls-prefs-form" class="form-stack">
+        <div>
+          <label class="field-label">Drag Map Background (Pan) Control</label>
+          <select id="ctrl-pan-mode" class="select" style="width:100%;">
+            <option value="lmb" ${c.panMode === "lmb" ? "selected" : ""}>Click &amp; Drag Empty Map (Classic)</option>
+            <option value="ctrl_drag" ${c.panMode === "ctrl_drag" ? "selected" : ""}>Hold Ctrl + Left-Drag (Prevents Accidental Panning)</option>
+            <option value="space_drag" ${c.panMode === "space_drag" ? "selected" : ""}>Hold Space + Left-Drag (Design Studio Style)</option>
+            <option value="rmb_mid" ${c.panMode === "rmb_mid" ? "selected" : ""}>Right-Click / Middle-Click Drag Only</option>
+          </select>
+          <div style="font-size:11.5px; color:var(--text-muted); margin-top:4px;">
+            Right-drag, Middle-drag, and Alt+Drag always work as quick backups. Your cursor changes to a grab hand whenever panning is ready.
+          </div>
+        </div>
+
+        <div>
+          <label class="field-label">Mouse Scroll Wheel Behavior</label>
+          <select id="ctrl-zoom-mode" class="select" style="width:100%;">
+            <option value="scroll" ${c.zoomMode === "scroll" ? "selected" : ""}>Scroll Wheel Zooms Map (Default)</option>
+            <option value="ctrl_scroll" ${c.zoomMode === "ctrl_scroll" ? "selected" : ""}>Ctrl + Scroll Zooms (Plain Scroll Pans Map)</option>
+          </select>
+        </div>
+
+        <div class="form-row">
+          <div>
+            <label class="field-label">Zoom Speed</label>
+            <select id="ctrl-zoom-speed" class="select" style="width:100%;">
+              <option value="slow" ${c.zoomSpeed === "slow" ? "selected" : ""}>Smooth / Slow</option>
+              <option value="normal" ${c.zoomSpeed === "normal" ? "selected" : ""}>Balanced (Default)</option>
+              <option value="fast" ${c.zoomSpeed === "fast" ? "selected" : ""}>Fast</option>
+            </select>
+          </div>
+          <div style="display:flex; align-items:flex-end; padding-bottom:6px;">
+            <label class="switch"><input id="ctrl-invert-zoom" type="checkbox" ${c.invertZoom ? "checked" : ""} /><span>Invert Scroll Zoom</span></label>
+          </div>
+        </div>
+
+        <label class="switch">
+          <input id="ctrl-fog-scroll" type="checkbox" ${c.fogScrollBrushSize !== false ? "checked" : ""} />
+          <span>In Fog of War / No-Go Brush Mode, Scroll Wheel Resizes Brush (Instead of Zoom)</span>
+        </label>
+
+        <div style="padding:10px; border-radius:9px; background:var(--bg-input); border:1px solid var(--border); font-size:11.5px; color:var(--text-secondary);">
+          <div style="margin-bottom:4px; color:var(--text-primary);">Dynamic Cursor Guide</div>
+          <div>· <strong>Grab Hand</strong>: Ready to drag / pan the map background</div>
+          <div>· <strong>Arrow Pointer</strong>: Normal selection mode</div>
+          <div>· <strong>4-Way Move</strong>: Hovering a draggable token, prop, or door</div>
+          <div>· <strong>Diagonal Resize Arrows</strong>: Dragging a token, room box, or no-go zone corner</div>
+          <div>· <strong>Crosshair</strong>: Painting Fog of War, No-Go Zones, Boxes, or Annotations</div>
+        </div>
+
+        <div style="display:flex; justify-content:flex-end; gap:8px;">
+          <button type="button" class="btn" id="modal-cancel">Close</button>
+          <button type="submit" class="btn btn-primary">Save Controls</button>
+        </div>
+      </form>`,
+      (root) => {
+        root.querySelector("#modal-cancel").addEventListener("click", () => this.ctx.closeModal());
+        root.querySelector("#controls-prefs-form").addEventListener("submit", (e) => {
+          e.preventDefault();
+          this.saveControls({
+            panMode: root.querySelector("#ctrl-pan-mode").value,
+            zoomMode: root.querySelector("#ctrl-zoom-mode").value,
+            zoomSpeed: root.querySelector("#ctrl-zoom-speed").value,
+            invertZoom: root.querySelector("#ctrl-invert-zoom").checked,
+            fogScrollBrushSize: root.querySelector("#ctrl-fog-scroll").checked,
+          });
+          this.ctx.closeModal();
+          this.ctx.showToast("Navigation controls updated!", "success");
+        });
+      }
+    );
+  }
+
+  openStatusEffectsModal(tok) {
+    const state = this.ctx.getState();
+    const dm = this.isDM();
+    const isOwnPlayer = !dm && tok.owner_player_id && tok.owner_player_id === state?.viewer?.player_id;
+    if (!dm && !isOwnPlayer) return;
+
+    const activeSet = new Set(tok.conditions || []);
+    const chipsHtml = CONDITIONS.map((c) => {
+      const meta = STATUS_EFFECT_STYLES[c] || { color: "#facc15" };
+      const on = activeSet.has(c);
+      return `
+        <button
+          type="button"
+          class="btn btn-xs btn-pill btn-toggle ${on ? "active" : ""}"
+          data-se-cond="${esc(c)}"
+          style="${on ? `border-color:${meta.color}; box-shadow:0 0 0 1px ${meta.color};` : ""}"
+        >
+          <span style="display:inline-block; width:8px; height:8px; border-radius:50%; background:${meta.color}; margin-right:5px;"></span>${esc(c)}
+        </button>`;
+    }).join("");
+
+    this.ctx.openModal(
+      `Status Effects — ${tok.name}`,
+      `<div class="form-stack">
+        <div style="font-size:12px; color:var(--text-secondary);">
+          Toggle status effects to update ${esc(tok.name)}'s token color glow and status icons on the battle map.
+        </div>
+        <div style="display:flex; flex-wrap:wrap; gap:6px;">${chipsHtml}</div>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:6px;">
+          <button type="button" class="btn btn-ghost btn-xs" id="se-clear-all">Clear All</button>
+          <div style="display:flex; gap:6px;">
+            <button type="button" class="btn" id="modal-cancel">Cancel</button>
+            <button type="button" class="btn btn-primary" id="se-apply">Apply</button>
+          </div>
+        </div>
+      </div>`,
+      (root) => {
+        const refreshChips = () => {
+          root.querySelectorAll("[data-se-cond]").forEach((btn) => {
+            const c = btn.dataset.seCond;
+            const meta = STATUS_EFFECT_STYLES[c] || { color: "#facc15" };
+            const on = activeSet.has(c);
+            btn.classList.toggle("active", on);
+            btn.style.borderColor = on ? meta.color : "";
+            btn.style.boxShadow = on ? `0 0 0 1px ${meta.color}` : "";
+          });
+        };
+        root.querySelectorAll("[data-se-cond]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const c = btn.dataset.seCond;
+            if (activeSet.has(c)) activeSet.delete(c);
+            else activeSet.add(c);
+            refreshChips();
+          });
+        });
+        root.querySelector("#se-clear-all")?.addEventListener("click", () => {
+          activeSet.clear();
+          refreshChips();
+        });
+        root.querySelector("#modal-cancel").addEventListener("click", () => this.ctx.closeModal());
+        root.querySelector("#se-apply").addEventListener("click", async () => {
+          const next = Array.from(activeSet);
+          if (dm) {
+            await this.ctx.sendAction("update_token", { token_id: tok.id, conditions: next });
+          } else if (isOwnPlayer) {
+            await this.ctx.sendAction("update_sheet", { player_id: tok.owner_player_id, updates: { conditions: next } });
+          }
+          this.ctx.closeModal();
+        });
+      }
+    );
   }
 
   syncFogSlidersFromExternal() {
@@ -415,6 +981,10 @@ export class BattleMapController {
     if (sl) sl.textContent = String(this.fogBrushRadius);
     if (fr) fr.value = String(this.fogBrushFeather);
     if (fl) fl.textContent = `${this.fogBrushFeather}%`;
+    const fpSize = document.getElementById("fp-size-range");
+    const fpSizeVal = document.getElementById("fp-size-val");
+    if (fpSize) fpSize.value = String(this.fogBrushRadius);
+    if (fpSizeVal) fpSizeVal.textContent = `${this.fogBrushRadius}px`;
   }
 
   async commitFogPolygon() {
@@ -744,8 +1314,15 @@ export class BattleMapController {
     if (!state || !map || state.map_hidden) return;
     this.hideContextMenu();
 
+    // Lock out player interactions when DM Master Control / Screen Mirror is active
+    if (this.isMasterControlLockedForViewer()) {
+      this._updateCursor(e);
+      return;
+    }
+
     const world = this.screenToWorld(e.clientX, e.clientY);
     this.hoverWorld = world;
+    this._lastPointerClient = { x: e.clientX, y: e.clientY };
 
     // Right Mouse Button (RMB): supports BOTH RMB-drag pan AND quick RMB context menu!
     if (e.button === 2) {
@@ -758,14 +1335,48 @@ export class BattleMapController {
         origPanY: this.panY,
         moved: false,
       };
+      this._updateCursor(e);
       return;
     }
 
-    // Middle click or Alt+LMB -> pan
-    if (e.button === 1 || e.altKey) {
+    // Middle click, Alt+LMB, Ctrl+LMB (in ctrl_drag mode), or Space+LMB (in space_drag mode) -> pan immediately!
+    const forceModifierPan =
+      e.button === 1 ||
+      e.altKey ||
+      (this.controls.panMode === "ctrl_drag" && (e.ctrlKey || e.metaKey || this._keys.ctrl)) ||
+      (this.controls.panMode === "space_drag" && this._keys.space);
+    if (forceModifierPan) {
       this.panning = { startX: e.clientX, startY: e.clientY, origPanX: this.panX, origPanY: this.panY };
       this.viewport.classList.add("panning");
+      this._updateCursor(e);
       return;
+    }
+
+    // DM No-Go Zone Drawing Tools (Box, Brush, Erase)
+    if (this.isDM() && this.noGoTool !== "off") {
+      if (this.noGoTool === "box") {
+        this.drawingNoGoBox = {
+          startX: Math.max(0, Math.min(map.width, world.x)),
+          startY: Math.max(0, Math.min(map.height, world.y)),
+          curX: Math.max(0, Math.min(map.width, world.x)),
+          curY: Math.max(0, Math.min(map.height, world.y)),
+        };
+        this._updateCursor(e);
+        return;
+      }
+      if (this.noGoTool === "brush" || this.noGoTool === "erase") {
+        this.noGoPainting = true;
+        this.pendingNoGoStroke = {
+          map_id: map.id,
+          mode: this.noGoTool === "erase" ? "erase" : "block",
+          shape: "path",
+          r: this.noGoBrushRadius,
+          points: [[Math.round(world.x), Math.round(world.y)]],
+        };
+        this.lastNoGoStamp = { x: world.x, y: world.y };
+        this._updateCursor(e);
+        return;
+      }
     }
 
     // DM Portal / Crop Room Drawing Modes (LMB)
@@ -886,6 +1497,15 @@ export class BattleMapController {
     const resizeTok = this.hitTestResizeHandle(world.x, world.y, map);
     if (resizeTok) {
       this.resizingToken = { tokenId: resizeTok.id, previewSize: resizeTok.size };
+      this._updateCursor(e);
+      return;
+    }
+
+    // DM Room Box / No-Go Rect Corner Resize Handle
+    const resizeBoxH = this.hitTestBoxResizeHandle(world.x, world.y, map);
+    if (resizeBoxH) {
+      this.resizingBox = { ...resizeBoxH };
+      this._updateCursor(e);
       return;
     }
 
@@ -902,10 +1522,11 @@ export class BattleMapController {
         curY: hitMk.y,
         moved: false,
       };
+      this._updateCursor(e);
       return;
     }
 
-    // Hit Door / Hidden Door pin (LMB: DM can drag doors; Player clicking an unopened Hidden Door asks DM to open!)
+    // Hit Door / Hidden Door pin (LMB: DM can drag doors; Player clicking door opens/enters or asks DM!)
     const hitDoor = this.hitTestPortal(world.x, world.y, true);
     if (hitDoor && hitDoor.kind !== "room_box") {
       if (this.isDM()) {
@@ -919,9 +1540,10 @@ export class BattleMapController {
           curY: hitDoor.y,
           moved: false,
         };
+        this._updateCursor(e);
         return;
       } else {
-        this.openPlayerPortalModal(hitDoor, map);
+        this.activatePortal(hitDoor, map);
         return;
       }
     }
@@ -931,6 +1553,8 @@ export class BattleMapController {
     if (hitTok) {
       this.selectedTokenId = hitTok.id;
       this.selectedDecorationId = null;
+      this.selectedPortalId = null;
+      this.selectedNoGoId = null;
       this.renderQuickbar();
       this.draggingToken = {
         tokenId: hitTok.id,
@@ -942,6 +1566,7 @@ export class BattleMapController {
         curY: hitTok.y,
         moved: false,
       };
+      this._updateCursor(e);
       return;
     }
 
@@ -958,14 +1583,17 @@ export class BattleMapController {
         curY: hitChest.y,
         moved: false,
       };
+      this._updateCursor(e);
       return;
     }
 
-    // Hit Decoration (DM drags/selects decorations, press R to rotate)
+    // Hit Decoration / Annotation / Selectable Room Box or No-Go Rect (DM)
     if (this.isDM()) {
       const hitDec = this.hitTestDecoration(world.x, world.y);
       if (hitDec) {
         this.selectedDecorationId = hitDec.id;
+        this.selectedPortalId = null;
+        this.selectedNoGoId = null;
         this.draggingDecoration = {
           decorationId: hitDec.id,
           offsetX: world.x - hitDec.x,
@@ -976,6 +1604,7 @@ export class BattleMapController {
           curY: hitDec.y,
           moved: false,
         };
+        this._updateCursor(e);
         return;
       }
 
@@ -992,18 +1621,43 @@ export class BattleMapController {
           curY: hitAnn.y,
           moved: false,
         };
+        this._updateCursor(e);
         return;
+      }
+
+      // Click a Room Interaction Box or No-Go Rect to select it (enables corner resize handles!)
+      if (hitDoor && hitDoor.kind === "room_box") {
+        this.selectedPortalId = hitDoor.id;
+        this.selectedNoGoId = null;
+        this.selectedTokenId = null;
+        this.renderQuickbar();
+      } else {
+        const hitNg = [...(map.no_go_strokes || [])]
+          .reverse()
+          .find((s) => s.shape === "rect" && s.mode !== "erase" && world.x >= s.x && world.x <= s.x + s.w && world.y >= s.y && world.y <= s.y + s.h);
+        if (hitNg) {
+          this.selectedNoGoId = hitNg.id;
+          this.selectedPortalId = null;
+          this.selectedTokenId = null;
+          this.renderQuickbar();
+        } else {
+          this.selectedPortalId = null;
+          this.selectedNoGoId = null;
+        }
       }
     }
 
-    // Empty map LMB -> deselect & pan
+    // Empty map LMB -> deselect & pan (if allowed by user's pan control option!)
     this.selectedDecorationId = null;
     if (this.selectedTokenId) {
       this.selectedTokenId = null;
       this.renderQuickbar();
     }
-    this.panning = { startX: e.clientX, startY: e.clientY, origPanX: this.panX, origPanY: this.panY };
-    this.viewport.classList.add("panning");
+    if (this._canPanOnLmbEmpty(e)) {
+      this.panning = { startX: e.clientX, startY: e.clientY, origPanX: this.panX, origPanY: this.panY };
+      this.viewport.classList.add("panning");
+    }
+    this._updateCursor(e);
   }
 
   _onPointerMove(e) {
@@ -1011,6 +1665,7 @@ export class BattleMapController {
     if (!map) return;
     const world = this.screenToWorld(e.clientX, e.clientY);
     this.hoverWorld = world;
+    this._lastPointerClient = { x: e.clientX, y: e.clientY };
 
     if (this.rmbDown) {
       const dx = e.clientX - this.rmbDown.clientX;
@@ -1022,13 +1677,67 @@ export class BattleMapController {
       if (this.rmbDown.moved) {
         this.panX = this.rmbDown.origPanX + dx;
         this.panY = this.rmbDown.origPanY + dy;
+        this._maybeBroadcastDMViewport(false);
       }
+      this._updateCursor(e);
       return;
     }
 
     if (this.panning) {
       this.panX = this.panning.origPanX + (e.clientX - this.panning.startX);
       this.panY = this.panning.origPanY + (e.clientY - this.panning.startY);
+      this._maybeBroadcastDMViewport(false);
+      this._updateCursor(e);
+      return;
+    }
+
+    if (this.resizingBox) {
+      const rb = this.resizingBox;
+      const wx = Math.max(0, Math.min(map.width, world.x));
+      const wy = Math.max(0, Math.min(map.height, world.y));
+      const minSz = 24;
+      const right = rb.x + rb.w;
+      const bottom = rb.y + rb.h;
+      if (rb.corner === "nw") {
+        const nx = Math.min(right - minSz, wx);
+        const ny = Math.min(bottom - minSz, wy);
+        rb.w = right - nx;
+        rb.h = bottom - ny;
+        rb.x = nx;
+        rb.y = ny;
+      } else if (rb.corner === "ne") {
+        const ny = Math.min(bottom - minSz, wy);
+        rb.w = Math.max(minSz, wx - rb.x);
+        rb.h = bottom - ny;
+        rb.y = ny;
+      } else if (rb.corner === "sw") {
+        const nx = Math.min(right - minSz, wx);
+        rb.w = right - nx;
+        rb.x = nx;
+        rb.h = Math.max(minSz, wy - rb.y);
+      } else if (rb.corner === "se") {
+        rb.w = Math.max(minSz, wx - rb.x);
+        rb.h = Math.max(minSz, wy - rb.y);
+      }
+      this._updateCursor(e);
+      return;
+    }
+
+    if (this.drawingNoGoBox) {
+      this.drawingNoGoBox.curX = Math.max(0, Math.min(map.width, world.x));
+      this.drawingNoGoBox.curY = Math.max(0, Math.min(map.height, world.y));
+      this._updateCursor(e);
+      return;
+    }
+
+    if (this.noGoPainting && this.pendingNoGoStroke && this.isDM() && (this.noGoTool === "brush" || this.noGoTool === "erase")) {
+      if (!this.lastNoGoStamp || Math.hypot(world.x - this.lastNoGoStamp.x, world.y - this.lastNoGoStamp.y) >= Math.max(8, this.noGoBrushRadius * 0.28)) {
+        this.lastNoGoStamp = { x: world.x, y: world.y };
+        if (this.pendingNoGoStroke.points.length < 550) {
+          this.pendingNoGoStroke.points.push([Math.round(world.x), Math.round(world.y)]);
+        }
+      }
+      this._updateCursor(e);
       return;
     }
 
@@ -1086,6 +1795,7 @@ export class BattleMapController {
       if (tok) {
         this.resizingToken.previewSize = this.sizeFromRadius(Math.hypot(world.x - tok.x, world.y - tok.y), map);
       }
+      this._updateCursor(e);
       return;
     }
 
@@ -1097,6 +1807,7 @@ export class BattleMapController {
       }
       this.draggingPortal.curX = nx;
       this.draggingPortal.curY = ny;
+      this._updateCursor(e);
       return;
     }
 
@@ -1108,6 +1819,7 @@ export class BattleMapController {
       }
       this.draggingDecoration.curX = nx;
       this.draggingDecoration.curY = ny;
+      this._updateCursor(e);
       return;
     }
 
@@ -1119,6 +1831,7 @@ export class BattleMapController {
       }
       this.draggingMarker.curX = nx;
       this.draggingMarker.curY = ny;
+      this._updateCursor(e);
       return;
     }
 
@@ -1130,6 +1843,7 @@ export class BattleMapController {
       }
       this.draggingAnnotation.curX = nx;
       this.draggingAnnotation.curY = ny;
+      this._updateCursor(e);
       return;
     }
 
@@ -1141,6 +1855,7 @@ export class BattleMapController {
       }
       this.draggingToken.curX = nx;
       this.draggingToken.curY = ny;
+      this._updateCursor(e);
       return;
     }
 
@@ -1153,6 +1868,8 @@ export class BattleMapController {
       this.draggingChest.curX = nx;
       this.draggingChest.curY = ny;
     }
+
+    this._updateCursor(e);
   }
 
   async _onPointerUp(e) {
@@ -1164,15 +1881,87 @@ export class BattleMapController {
       const rmb = this.rmbDown;
       this.rmbDown = null;
       this.viewport.classList.remove("panning");
-      if (!rmb.moved && map) {
+      if (rmb.moved) this._maybeBroadcastDMViewport(true);
+      if (!rmb.moved && map && !this.isMasterControlLockedForViewer()) {
         this._openContextMenu(e.clientX, e.clientY, rmb.worldX, rmb.worldY, map);
       }
+      this._updateCursor(e);
       return;
     }
 
     if (this.panning) {
       this.panning = null;
       this.viewport.classList.remove("panning");
+      this._maybeBroadcastDMViewport(true);
+    }
+
+    if (this.resizingBox && map) {
+      const rb = this.resizingBox;
+      this.resizingBox = null;
+      if (rb.kind === "portal") {
+        await this.ctx.sendAction("update_map_portal", {
+          map_id: map.id,
+          portal_id: rb.id,
+          x: Math.round(rb.x),
+          y: Math.round(rb.y),
+          w: Math.round(rb.w),
+          h: Math.round(rb.h),
+        });
+      } else if (rb.kind === "nogo") {
+        await this.ctx.sendAction("no_go_stroke", {
+          map_id: map.id,
+          op: "update_rect",
+          stroke_id: rb.id,
+          x: Math.round(rb.x),
+          y: Math.round(rb.y),
+          w: Math.round(rb.w),
+          h: Math.round(rb.h),
+        });
+      }
+      this._updateCursor(e);
+      return;
+    }
+
+    if (this.drawingNoGoBox && map) {
+      const nb = this.drawingNoGoBox;
+      this.drawingNoGoBox = null;
+      const x = Math.round(Math.min(nb.startX, nb.curX));
+      const y = Math.round(Math.min(nb.startY, nb.curY));
+      const w = Math.round(Math.abs(nb.curX - nb.startX));
+      const h = Math.round(Math.abs(nb.curY - nb.startY));
+      if (w >= 12 && h >= 12) {
+        await this.ctx.sendAction("no_go_stroke", {
+          map_id: map.id,
+          op: "stroke",
+          mode: "block",
+          shape: "rect",
+          x,
+          y,
+          w,
+          h,
+        });
+      }
+      this._updateCursor(e);
+      return;
+    }
+
+    if (this.noGoPainting) {
+      this.noGoPainting = false;
+      this.lastNoGoStamp = null;
+      const stroke = this.pendingNoGoStroke;
+      this.pendingNoGoStroke = null;
+      if (stroke && stroke.points.length > 0) {
+        await this.ctx.sendAction("no_go_stroke", {
+          map_id: stroke.map_id,
+          op: "stroke",
+          mode: stroke.mode,
+          shape: "path",
+          r: stroke.r,
+          points: stroke.points,
+        });
+      }
+      this._updateCursor(e);
+      return;
     }
 
     if (this.drawingPortalBox && map) {
@@ -1310,6 +2099,7 @@ export class BattleMapController {
       const { tokenId, previewSize } = this.resizingToken;
       this.resizingToken = null;
       await this.ctx.sendAction("update_token", { token_id: tokenId, size: previewSize });
+      this._updateCursor(e);
       return;
     }
 
@@ -1324,6 +2114,7 @@ export class BattleMapController {
           y: Math.round(dp.curY),
         });
       }
+      this._updateCursor(e);
       return;
     }
 
@@ -1338,6 +2129,7 @@ export class BattleMapController {
           y: Math.round(dd.curY),
         });
       }
+      this._updateCursor(e);
       return;
     }
 
@@ -1357,6 +2149,7 @@ export class BattleMapController {
           y: Math.round(dm.curY),
         });
       }
+      this._updateCursor(e);
       return;
     }
 
@@ -1371,6 +2164,7 @@ export class BattleMapController {
           y: Math.round(da.curY),
         });
       }
+      this._updateCursor(e);
       return;
     }
 
@@ -1385,6 +2179,7 @@ export class BattleMapController {
       if (dc.moved && this.isDM()) {
         await this.ctx.sendAction("move_chest", { chest_id: dc.chestId, x: Math.round(dc.curX), y: Math.round(dc.curY) });
       }
+      this._updateCursor(e);
       return;
     }
 
@@ -1401,6 +2196,7 @@ export class BattleMapController {
             this.ctx.openPanel("sheet", { playerId: tok.owner_player_id });
           }
         }
+        this._updateCursor(e);
         return;
       }
 
@@ -1422,7 +2218,16 @@ export class BattleMapController {
         }
       }
 
+      // Client-side No-Go Zone check for players (server also enforces!)
+      if (!this.isDM() && this.isPointInNoGoZone(map, fx, fy)) {
+        this._noGoBumpFlashTs = performance.now();
+        this.ctx.showToast("Out of bounds — you cannot place your token in a No-Go Zone.", "warning");
+        this._updateCursor(e);
+        return;
+      }
+
       await this.ctx.sendAction("move_token", { token_id: drag.tokenId, x: Math.round(fx), y: Math.round(fy) });
+      this._updateCursor(e);
     }
   }
 
@@ -1430,13 +2235,56 @@ export class BattleMapController {
     const map = this.getActiveMap();
     if (!map) return;
     e.preventDefault();
+
+    // Lock player scroll zoom when DM Master Control is active
+    if (this.isMasterControlLockedForViewer()) return;
+
+    const dm = this.isDM();
+    const scrollUp = e.deltaY < 0;
+
+    // In Fog of War or No-Go Brush editing mode, scroll wheel adjusts brush size instead of zooming!
+    if (dm && this.controls.fogScrollBrushSize !== false && !e.ctrlKey && !e.shiftKey) {
+      if (map.fog_enabled && this.fogTool !== "off") {
+        const delta = scrollUp ? 10 : -10;
+        this.fogBrushRadius = Math.max(20, Math.min(260, this.fogBrushRadius + delta));
+        this.syncFogSlidersFromExternal();
+        this._brushHudMsg = { text: `Fog Brush Size: ${this.fogBrushRadius}px`, untilTs: performance.now() + 1100 };
+        return;
+      }
+      if (this.noGoTool === "brush" || this.noGoTool === "erase") {
+        const delta = scrollUp ? 8 : -8;
+        this.noGoBrushRadius = Math.max(14, Math.min(200, this.noGoBrushRadius + delta));
+        const nr = this.fogSubbar?.querySelector("#nogo-brush-range");
+        const nl = this.fogSubbar?.querySelector("#nogo-size-val");
+        if (nr) nr.value = String(this.noGoBrushRadius);
+        if (nl) nl.textContent = String(this.noGoBrushRadius);
+        this._brushHudMsg = { text: `No-Go Brush Size: ${this.noGoBrushRadius}px`, untilTs: performance.now() + 1100 };
+        return;
+      }
+    }
+
+    // Ctrl+Scroll Zoom Mode: plain scroll pans the map cleanly!
+    if (this.controls.zoomMode === "ctrl_scroll" && !e.ctrlKey && !e.metaKey) {
+      if (e.shiftKey) {
+        this.panX -= e.deltaY * 0.7;
+      } else {
+        this.panX -= e.deltaX * 0.7;
+        this.panY -= e.deltaY * 0.7;
+      }
+      this._maybeBroadcastDMViewport(false);
+      return;
+    }
+
     const rect = this.canvas.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
     const wx = (mx - this.panX) / this.zoom;
     const wy = (my - this.panY) / this.zoom;
-    const zoomingOut = e.deltaY > 0;
-    const factor = zoomingOut ? 0.89 : 1.12;
+    let zoomingOut = e.deltaY > 0;
+    if (this.controls.invertZoom) zoomingOut = !zoomingOut;
+
+    const speedStep = this.controls.zoomSpeed === "slow" ? 0.07 : this.controls.zoomSpeed === "fast" ? 0.2 : 0.12;
+    const factor = zoomingOut ? 1 / (1 + speedStep) : 1 + speedStep;
     const nextZoom = Math.max(0.2, Math.min(3.5, this.zoom * factor));
 
     // Smoothly zoom out to the Whole Big Map if user scrolls all the way out inside a linked Room!
@@ -1454,17 +2302,18 @@ export class BattleMapController {
     this.zoom = nextZoom;
     this.panX = mx - wx * this.zoom;
     this.panY = my - wy * this.zoom;
+    this._maybeBroadcastDMViewport(false);
   }
 
   _onDblClick(e) {
     const map = this.getActiveMap();
-    if (!map || this.ctx.getState()?.map_hidden) return;
+    if (!map || this.ctx.getState()?.map_hidden || this.isMasterControlLockedForViewer()) return;
     // Double-click finishes an active Fog Polygon!
     if (this.isDM() && map.fog_enabled && (this.fogTool === "reveal_poly" || this.fogTool === "hide_poly")) {
       if (this.fogPolyPoints.length >= 3) this.commitFogPolygon();
       return;
     }
-    if (this.isDM() && ((map.fog_enabled && this.fogTool !== "off") || this.zoneDrawMode || this.annotationTool !== "off" || this.portalDrawMode !== "off")) return;
+    if (this.isDM() && ((map.fog_enabled && this.fogTool !== "off") || this.zoneDrawMode || this.annotationTool !== "off" || this.portalDrawMode !== "off" || this.noGoTool !== "off")) return;
 
     const world = this.screenToWorld(e.clientX, e.clientY);
 
@@ -1481,17 +2330,18 @@ export class BattleMapController {
   activatePortal(portal, sourceMap = null) {
     const map = sourceMap || this.getActiveMap();
     const state = this.ctx.getState();
-    if (!portal || !map || !state) return;
+    if (!portal || !map || !state || this.isMasterControlLockedForViewer()) return;
+
+    const focusRect =
+      portal.kind === "room_box"
+        ? { x: portal.x, y: portal.y, w: portal.w, h: portal.h }
+        : { x: portal.x - 90, y: portal.y - 70, w: 180, h: 140 };
 
     if (this.isDM()) {
       if (!portal.target_map_id) {
         this.openEditPortalModal(portal, map);
         return;
       }
-      const focusRect =
-        portal.kind === "room_box"
-          ? { x: portal.x, y: portal.y, w: portal.w, h: portal.h }
-          : { x: portal.x - 90, y: portal.y - 70, w: 180, h: 140 };
       this.animateZoomToMap(portal.target_map_id, {
         direction: "in",
         focusRect,
@@ -1502,17 +2352,19 @@ export class BattleMapController {
       return;
     }
 
-    // Player double-clicking the room box for the room their party is currently in (returning from Big Map view)
-    if (portal.target_map_id && portal.target_map_id === state.active_map_id && map.id !== state.active_map_id) {
-      const focusRect =
-        portal.kind === "room_box"
-          ? { x: portal.x, y: portal.y, w: portal.w, h: portal.h }
-          : { x: portal.x - 90, y: portal.y - 70, w: 180, h: 140 };
+    // Player: if target room is already unlocked (after first DM approval) OR is the party's current active room, zoom in freely!
+    const targetInState = portal.target_map_id && (state.maps || []).some((m) => m.id === portal.target_map_id);
+    if (
+      portal.target_map_id &&
+      targetInState &&
+      (portal.target_unlocked || (portal.target_map_id === state.active_map_id && map.id !== state.active_map_id))
+    ) {
+      this.ctx.sendAction("enter_portal", { map_id: map.id, portal_id: portal.id });
       this.animateZoomToMap(portal.target_map_id, { direction: "in", focusRect, syncServer: false });
       return;
     }
 
-    // Player clicking/double-clicking Hidden Door, Locked Door, or Room Box -> Ask DM for approval!
+    // First-time room entry, locked door, or unopened hidden door -> Ask DM for approval!
     this.openPlayerPortalModal(portal, map);
   }
 
@@ -1669,6 +2521,7 @@ export class BattleMapController {
         const items = [
           { label: "Damage −5 HP", hint: "HP", onClick: () => this.ctx.sendAction("update_token", { token_id: tok.id, hp_delta: -5 }) },
           { label: "Heal +5 HP", hint: "HP", onClick: () => this.ctx.sendAction("update_token", { token_id: tok.id, hp_delta: 5 }) },
+          { label: "Status Effects…", hint: `${(tok.conditions || []).length || "Fire/Ice/Poison"}`, onClick: () => this.openStatusEffectsModal(tok) },
           "---",
           { label: "Resize → Medium (1×)", onClick: () => this.ctx.sendAction("update_token", { token_id: tok.id, size: "medium" }) },
           { label: "Resize → Large (2×)", onClick: () => this.ctx.sendAction("update_token", { token_id: tok.id, size: "large" }) },
@@ -1692,8 +2545,10 @@ export class BattleMapController {
         ];
         this._showContextMenuAt(clientX, clientY, `${tok.name} (${tok.size})`, items);
       } else {
+        const isMyTok = tok.owner_player_id && tok.owner_player_id === state.viewer?.player_id;
         const items = [
-          ...(tok.owner_player_id ? [{ label: tok.owner_player_id === state.viewer?.player_id ? "Edit My Character Sheet" : "Inspect Sheet", onClick: () => this.ctx.openPanel("sheet", { playerId: tok.owner_player_id }) }] : []),
+          ...(tok.owner_player_id ? [{ label: isMyTok ? "Edit My Character Sheet" : "Inspect Sheet", onClick: () => this.ctx.openPanel("sheet", { playerId: tok.owner_player_id }) }] : []),
+          ...(isMyTok ? [{ label: "Status Effects…", hint: "Fire/Ice/Poison", onClick: () => this.openStatusEffectsModal(tok) }] : []),
           { label: "Ping Location", onClick: () => this.ctx.sendAction("map_ping", { x: tok.x, y: tok.y, map_id: map.id }) },
           ...(!tok.can_move ? [{ label: "Ask DM to Move Token", onClick: () => this.ctx.sendAction("request_approval", { action_type: "update_player_permissions", summary: `Allow moving ${tok.name}`, payload: { player_id: state.viewer?.player_id, permissions: { controlled_token_ids: [...(state.viewer?.permissions?.controlled_token_ids || []), tok.id] } } }) }] : []),
         ];
@@ -1839,17 +2694,29 @@ export class BattleMapController {
     }
     this._lastServerMapId = state.active_map_id || null;
 
+    // Apply or clear DM Master Control screen mirror viewport
+    if (this.isMasterControlLockedForViewer() && state.dm_viewport) {
+      this.applyMirroredViewport(state.dm_viewport);
+    } else if (!state.settings?.master_control_active) {
+      this._mirrorTarget = null;
+    }
+
     const map = this.getActiveMap();
     if (map && this.hasAutoFitMapId !== map.id && !this._camAnim) {
       requestAnimationFrame(() => {
         this.resizeCanvas();
         this.fitToScreen();
+        if (this.isDM() && state.settings?.master_control_active) {
+          this._maybeBroadcastDMViewport(true);
+        }
       });
     }
     this.hiddenOverlay.classList.toggle("hidden", !state.map_hidden);
     this.renderNavBreadcrumb();
     this.renderFogSubbar();
     this.renderQuickbar();
+    this.updateControlHintPill();
+    this._updateCursor();
   }
 
   renderNavBreadcrumb() {
@@ -1948,6 +2815,8 @@ export class BattleMapController {
     const isPopout = document.body.classList.contains("popout-mode");
     const sig = !dm || !map || isPopout
       ? "hidden"
+      : this.noGoTool !== "off"
+      ? `nogo:${map.id}:${this.noGoTool}:${(map.no_go_strokes || []).length}`
       : this.portalDrawMode !== "off"
       ? `portal:${this.portalDrawMode}`
       : this.zoneDrawMode
@@ -1964,6 +2833,37 @@ export class BattleMapController {
     if (!dm || !map || isPopout) {
       this.fogSubbar.classList.add("hidden");
       this.viewport.classList.remove("fog-painting", "zone-drawing");
+      return;
+    }
+
+    if (this.noGoTool !== "off") {
+      this.fogSubbar.classList.remove("hidden");
+      this.viewport.classList.add("fog-painting");
+      this.fogSubbar.innerHTML = `
+        <span style="color:#fca5a5;">No-Go Zones:</span>
+        <button class="btn btn-xs btn-pill btn-toggle ${this.noGoTool === "box" ? "active" : ""}" data-ng-tool="box" data-help="Drag a rectangle to mark an out-of-bounds area where players cannot drop tokens." type="button">Box +</button>
+        <button class="btn btn-xs btn-pill btn-toggle ${this.noGoTool === "brush" ? "active" : ""}" data-ng-tool="brush" data-help="Paint freehand out-of-bounds No-Go areas (scroll wheel resizes brush)." type="button">Brush +</button>
+        <button class="btn btn-xs btn-pill btn-toggle ${this.noGoTool === "erase" ? "active" : ""}" data-ng-tool="erase" data-help="Erase parts of No-Go Zones to carve doorways or paths." type="button">Erase −</button>
+        <label style="display:inline-flex; align-items:center; gap:4px; color:var(--text-secondary);" data-help="Adjust No-Go Zone brush size (or use mouse scroll wheel).">
+          <span>Size</span>
+          <input id="nogo-brush-range" type="range" min="14" max="200" value="${this.noGoBrushRadius}" style="width:58px;" />
+          <span id="nogo-size-val" class="mono" style="min-width:24px; font-size:11px; color:var(--text-muted);">${this.noGoBrushRadius}</span>
+        </label>
+        <button id="btn-ng-undo" class="btn btn-xs btn-pill" type="button">Undo</button>
+        <button id="btn-ng-clear" class="btn btn-danger-ghost btn-xs btn-pill" type="button">Clear</button>
+        <button id="btn-ng-done" class="btn btn-primary btn-xs btn-pill" type="button">Done</button>
+      `;
+      this.fogSubbar.querySelectorAll("[data-ng-tool]").forEach((btn) => {
+        btn.addEventListener("click", () => this.setNoGoTool(btn.dataset.ngTool));
+      });
+      this.fogSubbar.querySelector("#nogo-brush-range")?.addEventListener("input", (e) => {
+        this.noGoBrushRadius = Number(e.target.value);
+        const lbl = this.fogSubbar.querySelector("#nogo-size-val");
+        if (lbl) lbl.textContent = String(this.noGoBrushRadius);
+      });
+      this.fogSubbar.querySelector("#btn-ng-undo")?.addEventListener("click", () => this.ctx.sendAction("no_go_stroke", { map_id: map.id, op: "undo" }));
+      this.fogSubbar.querySelector("#btn-ng-clear")?.addEventListener("click", () => this.ctx.sendAction("no_go_stroke", { map_id: map.id, op: "clear" }));
+      this.fogSubbar.querySelector("#btn-ng-done")?.addEventListener("click", () => this.setNoGoTool("off"));
       return;
     }
 
@@ -2552,8 +3452,24 @@ export class BattleMapController {
         } else {
           this._camAnim = null;
           this._transitionFade = 0;
+          this._maybeBroadcastDMViewport(true);
         }
       }
+    }
+
+    // Smoothly mirror DM viewport when DM Master Control is active (centered for each player's screen!)
+    if (!this._camAnim && this.isMasterControlLockedForViewer() && this._mirrorTarget) {
+      const mt = this._mirrorTarget;
+      const targetZoom = mt.zoom;
+      const targetPanX = rect.width / 2 - mt.cx * targetZoom;
+      const targetPanY = rect.height / 2 - mt.cy * targetZoom;
+      const alpha = 0.24;
+      this.zoom += (targetZoom - this.zoom) * alpha;
+      this.panX += (targetPanX - this.panX) * alpha;
+      this.panY += (targetPanY - this.panY) * alpha;
+      if (Math.abs(targetZoom - this.zoom) < 0.002) this.zoom = targetZoom;
+      if (Math.abs(targetPanX - this.panX) < 0.4) this.panX = targetPanX;
+      if (Math.abs(targetPanY - this.panY) < 0.4) this.panY = targetPanY;
     }
 
     const state = this.ctx.getState();
@@ -2748,6 +3664,64 @@ export class BattleMapController {
     this._drawAnnotationsLayer(g, true, dm);
     this._drawMarkersLayer(g, true, dm);
 
+    // No-Go Zones (Out-of-Bounds) Overlay (always shown to DM; shown to players if enabled or during bump flash)
+    const bumpFlashAlpha = Math.max(0, 1 - (now - this._noGoBumpFlashTs) / 1200);
+    const hasNoGo = (map.no_go_strokes || []).length > 0 || Boolean(this.pendingNoGoStroke);
+    if (hasNoGo && (dm || map.no_go_visible_to_players || bumpFlashAlpha > 0.02)) {
+      this._renderNoGoLayer(g, map, dm ? 0.92 : map.no_go_visible_to_players ? 0.65 : bumpFlashAlpha * 0.72);
+    }
+
+    // Live No-Go Box Drawing Preview
+    if (dm && this.drawingNoGoBox) {
+      const nb = this.drawingNoGoBox;
+      const x = Math.min(nb.startX, nb.curX);
+      const y = Math.min(nb.startY, nb.curY);
+      const w = Math.abs(nb.curX - nb.startX);
+      const h = Math.abs(nb.curY - nb.startY);
+      g.save();
+      g.fillStyle = "rgba(220, 38, 38, 0.24)";
+      g.fillRect(x, y, w, h);
+      g.strokeStyle = "#f87171";
+      g.lineWidth = 2.4 / this.zoom;
+      g.setLineDash([7 / this.zoom, 4 / this.zoom]);
+      g.strokeRect(x, y, w, h);
+      g.setLineDash([]);
+      g.restore();
+    }
+
+    // DM Selected Portal Box or No-Go Rect Corner Resize Handles
+    if (dm) {
+      this._drawBoxResizeHandles(g, map);
+    }
+
+    // Live Out-of-Bounds Feedback while Player drags token over a No-Go Zone
+    if (!dm && this.draggingToken && this.draggingToken.moved) {
+      const dt = this.draggingToken;
+      if (this.isPointInNoGoZone(map, dt.curX, dt.curY)) {
+        g.save();
+        g.beginPath();
+        g.arc(dt.curX, dt.curY, 34, 0, Math.PI * 2);
+        g.strokeStyle = "#ef4444";
+        g.lineWidth = 3 / this.zoom;
+        g.setLineDash([5 / this.zoom, 4 / this.zoom]);
+        g.stroke();
+        g.setLineDash([]);
+        const fs = Math.max(10.5, Math.round(11.5 / Math.max(0.7, this.zoom)));
+        g.font = `400 ${fs}px "Google Sans", sans-serif`;
+        const msg = "OUT OF BOUNDS";
+        const tw = g.measureText(msg).width + 12;
+        g.fillStyle = "rgba(127, 29, 29, 0.94)";
+        g.beginPath();
+        g.roundRect(dt.curX - tw / 2, dt.curY - 54, tw, fs + 7, 6);
+        g.fill();
+        g.fillStyle = "#fecaca";
+        g.textAlign = "center";
+        g.textBaseline = "middle";
+        g.fillText(msg, dt.curX, dt.curY - 54 + (fs + 7) / 2);
+        g.restore();
+      }
+    }
+
     // Live Crop-Room / Interaction Box Drawing Preview
     if (dm && this.drawingPortalBox) {
       const pb = this.drawingPortalBox;
@@ -2841,6 +3815,19 @@ export class BattleMapController {
       }
     }
 
+    // No-Go Brush Cursor Reticle
+    if (dm && (this.noGoTool === "brush" || this.noGoTool === "erase") && this.hoverWorld) {
+      g.save();
+      g.beginPath();
+      g.arc(this.hoverWorld.x, this.hoverWorld.y, this.noGoBrushRadius, 0, Math.PI * 2);
+      g.strokeStyle = this.noGoTool === "erase" ? "rgba(255,255,255,0.88)" : "rgba(248,113,113,0.92)";
+      g.lineWidth = 2 / this.zoom;
+      g.setLineDash([6 / this.zoom, 4 / this.zoom]);
+      g.stroke();
+      g.setLineDash([]);
+      g.restore();
+    }
+
     // Fog Brush Cursor (shows soft feather inner core + outer fade boundary for Brush tools!)
     if (dm && map.fog_enabled && (this.fogTool === "reveal" || this.fogTool === "hide") && this.hoverWorld) {
       const featherFrac = Math.max(0, Math.min(1, (this.fogBrushFeather || 0) / 100));
@@ -2892,6 +3879,28 @@ export class BattleMapController {
     g.stroke();
     g.restore();
 
+    // Floating Brush Size Feedback Pill when using Scroll Wheel in Fog / No-Go Brush mode
+    if (this._brushHudMsg && now < this._brushHudMsg.untilTs) {
+      g.save();
+      const text = this._brushHudMsg.text;
+      g.font = '400 12.5px "Google Sans", "Plus Jakarta Sans", sans-serif';
+      const tw = g.measureText(text).width + 24;
+      const px = (rect.width - tw) / 2;
+      const py = rect.height - 68;
+      g.fillStyle = "rgba(15, 16, 21, 0.92)";
+      g.beginPath();
+      g.roundRect(px, py, tw, 30, 999);
+      g.fill();
+      g.strokeStyle = "rgba(255,255,255,0.18)";
+      g.lineWidth = 1;
+      g.stroke();
+      g.fillStyle = "#f4f5f7";
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText(text, px + tw / 2, py + 15.5);
+      g.restore();
+    }
+
     // Smooth subtle vignette fade during zoom-in / zoom-out room switch
     if (this._transitionFade > 0.005) {
       g.save();
@@ -2899,6 +3908,115 @@ export class BattleMapController {
       g.fillRect(0, 0, rect.width, rect.height);
       g.restore();
     }
+  }
+
+  _renderNoGoLayer(g, map, alpha = 0.85) {
+    const strokes = map.no_go_strokes || [];
+    const pendingPts = this.pendingNoGoStroke ? this.pendingNoGoStroke.points.length : 0;
+    const resizeKey = this.resizingBox && this.resizingBox.kind === "nogo"
+      ? `${this.resizingBox.id}:${Math.round(this.resizingBox.x)},${Math.round(this.resizingBox.y)},${Math.round(this.resizingBox.w)},${Math.round(this.resizingBox.h)}`
+      : "";
+    const sig = `${map.id}|${map.width}x${map.height}|${strokes.length}|${strokes.map((s) => `${s.id}:${s.x},${s.y},${s.w},${s.h}`).join(";")}|${pendingPts}|${resizeKey}`;
+
+    if (this._lastNoGoSig !== sig) {
+      this._lastNoGoSig = sig;
+      if (this.noGoCanvas.width !== map.width || this.noGoCanvas.height !== map.height) {
+        this.noGoCanvas.width = map.width;
+        this.noGoCanvas.height = map.height;
+      }
+      const ng = this.noGoCtx;
+      ng.clearRect(0, 0, map.width, map.height);
+      const pattern = ng.createPattern(this._noGoHatchTile, "repeat") || "rgba(220,38,38,0.28)";
+
+      const drawStroke = (st) => {
+        const isErase = st.mode === "erase";
+        ng.save();
+        ng.globalCompositeOperation = isErase ? "destination-out" : "source-over";
+        ng.fillStyle = isErase ? "#000" : pattern;
+        ng.strokeStyle = isErase ? "#000" : "rgba(248, 113, 113, 0.85)";
+        const shape = st.shape || "rect";
+        if (shape === "rect") {
+          const isResizing = this.resizingBox && this.resizingBox.kind === "nogo" && this.resizingBox.id === st.id;
+          const rx = isResizing ? this.resizingBox.x : st.x;
+          const ry = isResizing ? this.resizingBox.y : st.y;
+          const rw = isResizing ? this.resizingBox.w : st.w;
+          const rh = isResizing ? this.resizingBox.h : st.h;
+          ng.fillRect(rx, ry, rw, rh);
+          if (!isErase) {
+            ng.lineWidth = 2.2;
+            ng.setLineDash([7, 4]);
+            ng.strokeRect(rx, ry, rw, rh);
+          }
+        } else if (shape === "circle") {
+          ng.beginPath();
+          ng.arc(st.x, st.y, st.r || 36, 0, Math.PI * 2);
+          ng.fill();
+        } else if (shape === "path") {
+          const pts = st.points || [];
+          const r = Number(st.r || 36);
+          if (pts.length === 1) {
+            ng.beginPath();
+            ng.arc(pts[0][0], pts[0][1], r, 0, Math.PI * 2);
+            ng.fill();
+          } else if (pts.length > 1) {
+            ng.lineCap = "round";
+            ng.lineJoin = "round";
+            ng.lineWidth = r * 2;
+            ng.strokeStyle = isErase ? "#000" : pattern;
+            ng.beginPath();
+            ng.moveTo(pts[0][0], pts[0][1]);
+            for (let i = 1; i < pts.length; i++) ng.lineTo(pts[i][0], pts[i][1]);
+            ng.stroke();
+          }
+        }
+        ng.restore();
+      };
+
+      for (const st of strokes) drawStroke(st);
+      if (this.pendingNoGoStroke) drawStroke(this.pendingNoGoStroke);
+    }
+
+    g.save();
+    g.globalAlpha = Math.max(0, Math.min(1, alpha));
+    g.drawImage(this.noGoCanvas, 0, 0);
+    g.restore();
+  }
+
+  _drawBoxResizeHandles(g, map) {
+    let target = null;
+    if (this.resizingBox) {
+      target = this.resizingBox;
+    } else if (this.selectedPortalId) {
+      const prt = this.getMapPortals().find((p) => p.id === this.selectedPortalId && p.kind === "room_box");
+      if (prt) target = { kind: "portal", x: prt.x, y: prt.y, w: prt.w, h: prt.h };
+    } else if (this.selectedNoGoId) {
+      const ng = (map.no_go_strokes || []).find((s) => s.id === this.selectedNoGoId && s.shape === "rect" && s.mode !== "erase");
+      if (ng) target = { kind: "nogo", x: ng.x, y: ng.y, w: ng.w, h: ng.h };
+    }
+    if (!target) return;
+
+    const hr = Math.max(6, 7 / Math.max(0.55, this.zoom));
+    g.save();
+    g.strokeStyle = target.kind === "nogo" ? "#f87171" : "#ffffff";
+    g.lineWidth = 2 / this.zoom;
+    g.strokeRect(target.x, target.y, target.w, target.h);
+
+    const pts = [
+      [target.x, target.y],
+      [target.x + target.w, target.y],
+      [target.x, target.y + target.h],
+      [target.x + target.w, target.y + target.h],
+    ];
+    for (const [hx, hy] of pts) {
+      g.beginPath();
+      g.arc(hx, hy, hr, 0, Math.PI * 2);
+      g.fillStyle = "#ffffff";
+      g.fill();
+      g.strokeStyle = "#111216";
+      g.lineWidth = 1.8 / this.zoom;
+      g.stroke();
+    }
+    g.restore();
   }
 
   _drawDecorationsLayer(g, now, isDM) {
