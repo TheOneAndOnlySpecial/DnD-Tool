@@ -676,6 +676,7 @@ class TabletopApp {
       case "enemies":
         return base + JSON.stringify({
           aid: s.active_map_id,
+          ehp: s.settings?.enemy_hp_visibility,
           et: s.enemy_templates,
           t: (s.tokens || []).filter((t) => t.map_id === s.active_map_id && t.faction !== "player"),
         });

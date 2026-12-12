@@ -638,6 +638,141 @@ class TabletopEndToEndTest(unittest.TestCase):
         self.assertEqual(statuses[:8], [401] * 8)
         self.assertEqual(statuses[8], 429)
 
+    def test_q_fog_feather_enemy_hp_bars_and_pdf_upgrades(self):
+        """Test fog brush feather persistence, global & per-enemy HP bar hide/reveal, and DM PDF upgrade loading."""
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        dm_tok = dm_auth["token"]
+        http_json("POST", "/api/demo/populate", {}, headers={"X-DM-Token": dm_tok})
+        _, lobby = http_json("GET", "/api/lobby")
+        p1_id = lobby["players"][0]["id"]
+        _, p1_auth = http_json("POST", "/api/auth/player", {"player_id": p1_id})
+
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_tok}", timeout=5)
+        ws_p1 = websocket.create_connection(
+            f"{WS_URL}?role=player&player_id={p1_id}&token={p1_auth['token']}", timeout=5
+        )
+        try:
+            dm_st = ws_recv_until(ws_dm, "state")["data"]
+            ws_recv_until(ws_p1, "state")
+
+            # 1. Fog stroke with feather value persists cleanly
+            active_mid = dm_st["active_map_id"]
+            ack_f, st_f = ws_call(
+                ws_dm,
+                "f1",
+                "fog_stroke",
+                {
+                    "map_id": active_mid,
+                    "op": "stroke",
+                    "mode": "reveal",
+                    "shape": "path",
+                    "r": 95,
+                    "feather": 65,
+                    "points": [[150, 150], [260, 220]],
+                },
+            )
+            self.assertTrue(ack_f["ok"])
+            m_f = next(m for m in st_f["maps"] if m["id"] == active_mid)
+            self.assertEqual(m_f["fog_strokes"][-1]["feather"], 65.0)
+
+            # 2. Enemy HP bar visibility: global Hide All -> Reveal Bars (percentage only, no exact HP) -> per-enemy Hide override
+            ack_e, _ = ws_call(
+                ws_dm,
+                "e1",
+                "add_token",
+                {"name": "Boss Troll", "faction": "enemy", "size": "large", "hp": 42, "max_hp": 84},
+            )
+            self.assertTrue(ack_e["ok"])
+            boss_id = ack_e["token"]["id"]
+
+            def drain_player_state():
+                latest = None
+                for _ in range(10):
+                    ws_p1.settimeout(0.3)
+                    try:
+                        fr = json.loads(ws_p1.recv())
+                        if fr.get("type") == "state":
+                            latest = fr["data"]
+                    except Exception:
+                        break
+                ws_p1.settimeout(5)
+                return latest
+
+            # Global hidden: player sees neither hp, hp_ratio, nor hp_status
+            ws_call(ws_dm, "e2", "set_all_enemy_hp_bars", {"mode": "hidden", "clear_overrides": True})
+            ps = drain_player_state()
+            bt = next(t for t in ps["tokens"] if t["id"] == boss_id)
+            self.assertIsNone(bt["hp"])
+            self.assertIsNone(bt["hp_ratio"])
+            self.assertIsNone(bt["hp_status"])
+
+            # Per-enemy reveal override on Boss Troll: player sees hp_ratio=0.5 (bar), still no exact numeric hp!
+            ws_call(ws_dm, "e3", "update_token", {"token_id": boss_id, "hp_bar_visible": True})
+            ps = drain_player_state()
+            bt = next(t for t in ps["tokens"] if t["id"] == boss_id)
+            self.assertIsNone(bt["hp"])
+            self.assertEqual(bt["hp_ratio"], 0.5)
+
+            # Global Reveal Bars -> Exact HP -> per-enemy Hide override
+            ws_call(ws_dm, "e4", "set_all_enemy_hp_bars", {"mode": "exact", "clear_overrides": True})
+            ps = drain_player_state()
+            bt = next(t for t in ps["tokens"] if t["id"] == boss_id)
+            self.assertEqual(bt["hp"], 42)
+            self.assertEqual(bt["max_hp"], 84)
+
+            ws_call(ws_dm, "e5", "update_token", {"token_id": boss_id, "hp_bar_visible": False})
+            ps = drain_player_state()
+            bt = next(t for t in ps["tokens"] if t["id"] == boss_id)
+            self.assertIsNone(bt["hp"])
+            self.assertIsNone(bt["hp_ratio"])
+
+            # 3. DM Load PDF -> Presaved Upgrade -> Push to all players without overwriting existing inventory
+            pdf_path = Path("/home/antigravity/upload/Rudeus Lvl 4.pdf")
+            if pdf_path.exists():
+                boundary = "----UpgradePdfBoundary"
+                pdf_bytes = pdf_path.read_bytes()
+                body = (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="auto_save"\r\n\r\ntrue\r\n'
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="file"; filename="Rudeus Lvl 4.pdf"\r\n'
+                    f"Content-Type: application/pdf\r\n\r\n"
+                ).encode("utf-8") + pdf_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+                # Unauthenticated rejected
+                req_no = urllib.request.Request(BASE_URL + "/api/upgrades/parse-pdf", data=body, method="POST")
+                req_no.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+                with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                    urllib.request.urlopen(req_no, timeout=8)
+                self.assertEqual(ctx_err.exception.code, 403)
+
+                # DM authenticated succeeds and auto-saves presaved upgrade
+                req_ok = urllib.request.Request(BASE_URL + "/api/upgrades/parse-pdf", data=body, method="POST")
+                req_ok.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+                req_ok.add_header("X-DM-Token", dm_tok)
+                with urllib.request.urlopen(req_ok, timeout=8) as resp:
+                    self.assertEqual(resp.status, 200)
+                    parsed = json.loads(resp.read().decode("utf-8"))
+                    upg = parsed["upgrade"]
+                    self.assertIn("Rudeus", upg["title"])
+                    self.assertEqual(upg["stat_overrides"]["level"], 4)
+                    self.assertEqual(upg["stat_overrides"]["max_hp"], 36)
+                    self.assertEqual(upg["stat_overrides"]["spell_slots_max"]["1"], 3)
+                    self.assertEqual(len(upg["add_items"]), 18)
+
+                # Push PDF upgrade to Player 1 -> stats update, original inventory preserved!
+                orig_names = [it["name"] for it in dm_st["players"][0]["sheet"]["inventory"]]
+                ack_p, st_p = ws_call(ws_dm, "u_pdf", "push_presaved_update", {"update_id": upg["id"], "player_ids": [p1_id]})
+                self.assertTrue(ack_p["ok"])
+                p1_after = next(p for p in st_p["players"] if p["id"] == p1_id)
+                self.assertEqual(p1_after["sheet"]["max_hp"], 36)
+                self.assertEqual(p1_after["sheet"]["ac"], 21)
+                after_names = [it["name"] for it in p1_after["sheet"]["inventory"]]
+                for nm in orig_names:
+                    self.assertIn(nm, after_names)
+        finally:
+            ws_p1.close()
+            ws_dm.close()
+
 
 if __name__ == "__main__":
     unittest.main()

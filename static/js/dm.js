@@ -161,11 +161,12 @@ export class DMControlsController {
           <label class="switch"><input type="checkbox" data-setting-bool="show_enemy_names" ${settings.show_enemy_names !== false ? "checked" : ""} /></label>
         </div>
         <div class="setting-row">
-          <div><strong>Enemy Health Display</strong><div class="setting-desc">What players see on red markers.</div></div>
-          <select id="dm-enemy-hp-mode" class="select select-sm">
-            <option value="hidden" ${settings.enemy_hp_visibility === "hidden" ? "selected" : ""}>Hidden</option>
-            <option value="status" ${settings.enemy_hp_visibility === "status" ? "selected" : ""}>Status Only</option>
-            <option value="exact" ${settings.enemy_hp_visibility === "exact" ? "selected" : ""}>Exact HP Bar</option>
+          <div><strong>Enemy Health Display</strong><div class="setting-desc">Hide or reveal enemy HP bars for players.</div></div>
+          <select id="dm-enemy-hp-mode" class="select select-sm" data-help="Choose whether players see enemy HP bars hidden, status text only, visual HP bar without exact numbers, or exact HP numbers.">
+            <option value="hidden" ${settings.enemy_hp_visibility === "hidden" ? "selected" : ""}>Hidden (No Bar)</option>
+            <option value="status" ${settings.enemy_hp_visibility === "status" ? "selected" : ""}>Status Text Only</option>
+            <option value="bar" ${settings.enemy_hp_visibility === "bar" ? "selected" : ""}>Reveal HP Bar (No Numbers)</option>
+            <option value="exact" ${settings.enemy_hp_visibility === "exact" ? "selected" : ""}>Reveal Exact HP Bar</option>
           </select>
         </div>
         <div class="setting-row">
@@ -233,7 +234,9 @@ export class DMControlsController {
     container.querySelectorAll("[data-setting-bool]").forEach((el) => {
       el.addEventListener("change", () => this.ctx.sendAction("update_settings", { [el.dataset.settingBool]: el.checked }));
     });
-    container.querySelector("#dm-enemy-hp-mode")?.addEventListener("change", (e) => this.ctx.sendAction("update_settings", { enemy_hp_visibility: e.target.value }));
+    container.querySelector("#dm-enemy-hp-mode")?.addEventListener("change", (e) => {
+      this.ctx.sendAction("set_all_enemy_hp_bars", { mode: e.target.value, clear_overrides: true });
+    });
     container.querySelector("#btn-dm-copy-url")?.addEventListener("click", () => { copyText(joinUrl); this.ctx.showToast("Wi-Fi URL copied!", "success"); });
     container.querySelector("#btn-dm-save-name")?.addEventListener("click", () => { this.ctx.sendAction("update_settings", { campaign_name: container.querySelector("#dm-camp-name").value.trim() || "Tabletop Campaign" }); this.ctx.showToast("Saved title.", "success"); });
     container.querySelector("#btn-dm-save-pin")?.addEventListener("click", () => { this.ctx.sendAction("update_settings", { dm_pin: container.querySelector("#dm-pin-edit").value.trim() || "1234" }); this.ctx.showToast("DM PIN updated.", "success"); });

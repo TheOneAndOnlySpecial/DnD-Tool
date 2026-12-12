@@ -26,6 +26,8 @@ export class BattleMapController {
     this.imgCache = new Map();
     this.fogCanvas = document.createElement("canvas");
     this.fogCtx = this.fogCanvas.getContext("2d");
+    this.fogBaseCanvas = document.createElement("canvas");
+    this.fogBaseCtx = this.fogBaseCanvas.getContext("2d");
     this.zoneMaskCanvas = document.createElement("canvas");
     this.zoneMaskCtx = this.zoneMaskCanvas.getContext("2d");
 
@@ -39,8 +41,10 @@ export class BattleMapController {
     this.fogPainting = false;
     this.fogTool = "off"; // "off" | "reveal" | "hide"
     this.fogBrushRadius = 85;
+    this.fogBrushFeather = 35; // 0 = hard border, 100 = soft cloud fade
     this.lastFogStamp = null;
     this.pendingFogStroke = null; // Deferred local brushstroke synced on pointerup!
+    this._lastFogBaseSig = "";
     this._lastFogCanvasSig = "";
     this._lastFogBarSig = "";
     this._lastQuickbarSig = "";
@@ -322,6 +326,7 @@ export class BattleMapController {
         mode: this.fogTool,
         shape: "path",
         r: this.fogBrushRadius,
+        feather: this.fogBrushFeather,
         points: [[Math.round(world.x), Math.round(world.y)]],
       };
       this.lastFogStamp = { x: world.x, y: world.y };
@@ -482,6 +487,7 @@ export class BattleMapController {
           mode: stroke.mode,
           shape: "path",
           r: stroke.r,
+          feather: stroke.feather ?? this.fogBrushFeather,
           points: stroke.points,
         });
       }
@@ -586,8 +592,15 @@ export class BattleMapController {
   _stampFog(x, y, map) {
     this.lastFogStamp = { x, y };
     this.ctx.sendAction("fog_stroke", {
-      map_id: map.id, op: "stroke", mode: this.fogTool, shape: "circle", x: Math.round(x), y: Math.round(y), r: this.fogBrushRadius,
+      map_id: map.id, op: "stroke", mode: this.fogTool, shape: "circle", x: Math.round(x), y: Math.round(y), r: this.fogBrushRadius, feather: this.fogBrushFeather,
     });
+  }
+
+  _isEnemyBarVisibleToPlayers(tok, state) {
+    if (tok.hp_bar_visible === true) return true;
+    if (tok.hp_bar_visible === false) return false;
+    const gm = state?.settings?.enemy_hp_visibility || "status";
+    return gm === "bar" || gm === "exact";
   }
 
   // --- RMB Context Menu ---
@@ -635,6 +648,7 @@ export class BattleMapController {
       this.selectedTokenId = tok.id;
       this.renderQuickbar();
       if (dm) {
+        const barShown = tok.faction === "enemy" ? this._isEnemyBarVisibleToPlayers(tok, state) : true;
         const items = [
           { label: "Damage −5 HP", hint: "HP", onClick: () => this.ctx.sendAction("update_token", { token_id: tok.id, hp_delta: -5 }) },
           { label: "Heal +5 HP", hint: "HP", onClick: () => this.ctx.sendAction("update_token", { token_id: tok.id, hp_delta: 5 }) },
@@ -644,6 +658,9 @@ export class BattleMapController {
           { label: "Resize → Huge (3×)", onClick: () => this.ctx.sendAction("update_token", { token_id: tok.id, size: "huge" }) },
           "---",
           { label: tok.hidden ? "Reveal to Players" : "Hide from Players", onClick: () => this.ctx.sendAction("update_token", { token_id: tok.id, hidden: !tok.hidden }) },
+          ...(tok.faction === "enemy"
+            ? [{ label: barShown ? "Hide HP Bar from Players" : "Reveal HP Bar to Players", hint: "Players", onClick: () => this.ctx.sendAction("update_token", { token_id: tok.id, hp_bar_visible: !barShown }) }]
+            : []),
           {
             label: "Roll into Initiative",
             onClick: () => {
@@ -764,7 +781,7 @@ export class BattleMapController {
       ? "zone-draw"
       : !map.fog_enabled
       ? "fog-off"
-      : `fog:${map.id}:${this.fogTool}:${this.fogBrushRadius}`;
+      : `fog:${map.id}:${this.fogTool}`;
 
     if (sig === this._lastFogBarSig) return;
     this._lastFogBarSig = sig;
@@ -801,16 +818,34 @@ export class BattleMapController {
       <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "off" ? "active" : ""}" data-fog-tool="off" data-help="Switch back to dragging tokens without painting Fog of War." type="button">Move Tokens</button>
       <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "reveal" ? "active" : ""}" data-fog-tool="reveal" data-help="Drag on the map to reveal Fog of War — updates sync smoothly to players when you release the mouse." type="button">Reveal Brush</button>
       <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "hide" ? "active" : ""}" data-fog-tool="hide" data-help="Drag on the map to re-cover areas in Fog of War — syncs to players when you release the mouse." type="button">Hide Brush</button>
-      <input id="fog-brush-range" type="range" min="30" max="220" value="${this.fogBrushRadius}" data-help="Adjust the Fog of War brush radius." style="width:76px;" />
+      <label style="display:inline-flex; align-items:center; gap:5px; color:var(--text-secondary);" data-help="Adjust the Fog of War brush size (radius in map pixels).">
+        <span>Size</span>
+        <input id="fog-brush-range" type="range" min="30" max="220" value="${this.fogBrushRadius}" style="width:68px;" />
+        <span id="fog-size-val" class="mono" style="min-width:26px; font-size:11px; color:var(--text-muted);">${this.fogBrushRadius}</span>
+      </label>
+      <label style="display:inline-flex; align-items:center; gap:5px; color:var(--text-secondary);" data-help="Soften the edges of the Fog of War brush (0% = hard crisp edge, 100% = wide soft cloud fade).">
+        <span>Feather</span>
+        <input id="fog-feather-range" type="range" min="0" max="100" value="${this.fogBrushFeather}" style="width:68px;" />
+        <span id="fog-feather-val" class="mono" style="min-width:28px; font-size:11px; color:var(--text-muted);">${this.fogBrushFeather}%</span>
+      </label>
       <button id="btn-fog-reveal-all" class="btn btn-xs btn-pill" data-help="Reveal the entire battle map to all players immediately." type="button">Reveal All</button>
-      <button id="btn-fog-cover-all" class="btn btn-xs btn-pill" data-help="Cover the entire battle map in darkness for players." type="button">Cover All</button>
+      <button id="btn-fog-cover-all" class="btn btn-xs btn-pill" data-help="Cover the entire battle map in dark grey fog for players." type="button">Cover All</button>
       <button id="btn-fog-undo" class="btn btn-xs btn-pill" data-help="Undo the most recent Fog of War brushstroke." type="button">Undo</button>
     `;
 
     this.fogSubbar.querySelectorAll("[data-fog-tool]").forEach((btn) => {
       btn.addEventListener("click", () => { this.fogTool = btn.dataset.fogTool; this.renderFogSubbar(); });
     });
-    this.fogSubbar.querySelector("#fog-brush-range")?.addEventListener("input", (e) => { this.fogBrushRadius = Number(e.target.value); });
+    this.fogSubbar.querySelector("#fog-brush-range")?.addEventListener("input", (e) => {
+      this.fogBrushRadius = Number(e.target.value);
+      const lbl = this.fogSubbar.querySelector("#fog-size-val");
+      if (lbl) lbl.textContent = String(this.fogBrushRadius);
+    });
+    this.fogSubbar.querySelector("#fog-feather-range")?.addEventListener("input", (e) => {
+      this.fogBrushFeather = Number(e.target.value);
+      const lbl = this.fogSubbar.querySelector("#fog-feather-val");
+      if (lbl) lbl.textContent = `${this.fogBrushFeather}%`;
+    });
     this.fogSubbar.querySelector("#btn-fog-reveal-all")?.addEventListener("click", () => this.ctx.sendAction("fog_stroke", { map_id: map.id, op: "reveal_all" }));
     this.fogSubbar.querySelector("#btn-fog-cover-all")?.addEventListener("click", () => this.ctx.sendAction("fog_stroke", { map_id: map.id, op: "cover_all" }));
     this.fogSubbar.querySelector("#btn-fog-undo")?.addEventListener("click", () => this.ctx.sendAction("fog_stroke", { map_id: map.id, op: "undo" }));
@@ -841,6 +876,7 @@ export class BattleMapController {
     }
 
     const dm = this.isDM();
+    const barShown = tok.faction === "enemy" ? this._isEnemyBarVisibleToPlayers(tok, state) : true;
     const qSig = JSON.stringify({
       dm,
       id: tok.id,
@@ -851,6 +887,8 @@ export class BattleMapController {
       max_hp: tok.max_hp,
       temp_hp: tok.temp_hp,
       hp_status: tok.hp_status,
+      hp_bar_visible: tok.hp_bar_visible,
+      barShown,
       hidden: tok.hidden,
       owner: tok.owner_player_id,
       me: state.viewer?.player_id,
@@ -887,13 +925,18 @@ export class BattleMapController {
       <div style="display:flex; align-items:center; gap:3px;">
         <button class="btn btn-xs btn-danger-ghost" data-hp-delta="-5" type="button">-5</button>
         <button class="btn btn-xs btn-danger-ghost" data-hp-delta="-1" type="button">-1</button>
-        <span class="mono" style="padding:0 5px; font-weight:700;">${tok.hp ?? 0}/${tok.max_hp ?? 1}${tok.temp_hp ? ` +${tok.temp_hp}` : ""}</span>
+        <span class="mono" style="padding:0 5px;">${tok.hp ?? 0}/${tok.max_hp ?? 1}${tok.temp_hp ? ` +${tok.temp_hp}` : ""}</span>
         <button class="btn btn-xs" data-hp-delta="1" type="button">+1</button>
         <button class="btn btn-xs" data-hp-delta="5" type="button">+5</button>
       </div>
       <div class="size-segmented">${sizeBtns}</div>
       <div style="display:flex; align-items:center; gap:4px;">
-        <button id="btn-tok-hide" class="btn btn-xs btn-toggle ${tok.hidden ? "active" : ""}" type="button">${tok.hidden ? "Hidden" : "Visible"}</button>
+        <button id="btn-tok-hide" class="btn btn-xs btn-toggle ${tok.hidden ? "active" : ""}" data-help="Hide or reveal this token completely on player screens." type="button">${tok.hidden ? "Hidden" : "Visible"}</button>
+        ${
+          tok.faction === "enemy"
+            ? `<button id="btn-tok-hpbar" class="btn btn-xs btn-toggle ${barShown ? "active" : ""}" data-help="${barShown ? "Hide this enemy's health bar from players." : "Reveal this enemy's health bar to players."}" type="button">${barShown ? "HP Bar: On" : "HP Bar: Off"}</button>`
+            : ""
+        }
         <button id="btn-tok-init" class="btn btn-xs" type="button">+ Init</button>
         ${tok.owner_player_id ? `<button id="btn-tok-sheet" class="btn btn-primary btn-xs" type="button">Sheet</button>` : ""}
         <button id="btn-tok-edit" class="btn btn-xs" type="button">Edit</button>
@@ -905,6 +948,7 @@ export class BattleMapController {
     this.quickbar.querySelectorAll("[data-hp-delta]").forEach((btn) => btn.addEventListener("click", () => this.ctx.sendAction("update_token", { token_id: tok.id, hp_delta: Number(btn.dataset.hpDelta) })));
     this.quickbar.querySelectorAll("[data-size]").forEach((btn) => btn.addEventListener("click", () => this.ctx.sendAction("update_token", { token_id: tok.id, size: btn.dataset.size })));
     this.quickbar.querySelector("#btn-tok-hide")?.addEventListener("click", () => this.ctx.sendAction("update_token", { token_id: tok.id, hidden: !tok.hidden }));
+    this.quickbar.querySelector("#btn-tok-hpbar")?.addEventListener("click", () => this.ctx.sendAction("update_token", { token_id: tok.id, hp_bar_visible: !barShown }));
     this.quickbar.querySelector("#btn-tok-init")?.addEventListener("click", () => {
       this.ctx.sendAction("initiative_submit", { token_id: tok.id, name: tok.name, faction: tok.faction, player_id: tok.owner_player_id || null, source: "digital", hidden: !!tok.hidden });
       if (!state.settings.initiative_enabled) this.ctx.sendAction("initiative_toggle", { enabled: true });
@@ -1182,6 +1226,18 @@ export class BattleMapController {
           <div><label class="field-label">Max HP</label><input id="et-maxhp" class="input mono" type="number" min="1" style="width:100%" value="${tok.max_hp ?? 1}" /></div>
           <div><label class="field-label">Bonus HP</label><input id="et-temphp" class="input mono" type="number" min="0" style="width:100%" value="${tok.temp_hp ?? 0}" /></div>
         </div>
+        ${
+          tok.faction === "enemy"
+            ? `<div>
+                 <label class="field-label">Enemy Health Bar (Player View)</label>
+                 <select id="et-hp-vis" class="select" style="width:100%">
+                   <option value="inherit" ${tok.hp_bar_visible === null || tok.hp_bar_visible === undefined ? "selected" : ""}>Follow Campaign Setting</option>
+                   <option value="show" ${tok.hp_bar_visible === true ? "selected" : ""}>Always Reveal HP Bar to Players</option>
+                   <option value="hide" ${tok.hp_bar_visible === false ? "selected" : ""}>Always Hide HP Bar from Players</option>
+                 </select>
+               </div>`
+            : ""
+        }
         <div><label class="field-label">Conditions</label><div class="condition-chips">${condsHtml}</div></div>
         <div><label class="field-label">DM Notes</label><textarea id="et-notes" class="textarea" rows="2">${esc(tok.notes || "")}</textarea></div>
         <div style="display:flex; justify-content:flex-end; gap:8px;">
@@ -1202,6 +1258,8 @@ export class BattleMapController {
         root.querySelector("#modal-edit-tok-form").addEventListener("submit", async (e) => {
           e.preventDefault();
           const faction = root.querySelector("#et-faction").value;
+          const hpVisVal = root.querySelector("#et-hp-vis")?.value;
+          const hp_bar_visible = hpVisVal === "show" ? true : hpVisVal === "hide" ? false : null;
           await this.ctx.sendAction("update_token", {
             token_id: tok.id,
             name: root.querySelector("#et-name").value.trim() || tok.name,
@@ -1212,6 +1270,7 @@ export class BattleMapController {
             hp: Math.max(0, Number(root.querySelector("#et-hp").value) || 0),
             max_hp: Math.max(1, Number(root.querySelector("#et-maxhp").value) || 1),
             temp_hp: Math.max(0, Number(root.querySelector("#et-temphp").value) || 0),
+            ...(tok.faction === "enemy" ? { hp_bar_visible } : {}),
             conditions: Array.from(activeConds),
             notes: root.querySelector("#et-notes").value,
           });
@@ -1491,20 +1550,27 @@ export class BattleMapController {
       g.fillStyle = isMine ? "#93c5fd" : "#f4f5f7";
       g.fillText(labelText, tx, pillY + pillH / 2 + 0.5);
 
-      // HP Bar or Status
-      if (tok.hp !== null && tok.hp !== undefined && tok.max_hp > 0) {
+      // HP Bar or Status (supports exact HP, percentage-only bar, status badge, or hidden)
+      const hasExactHp = tok.hp !== null && tok.hp !== undefined && tok.max_hp > 0;
+      const hasRatioBar = !hasExactHp && tok.hp_ratio !== null && tok.hp_ratio !== undefined;
+      if (hasExactHp || hasRatioBar) {
         const barW = Math.max(34, r * 1.6);
         const barH = 5.5;
         const bx = tx - barW / 2;
         const by = ty - r - 11;
-        const ratio = Math.max(0, Math.min(1, tok.hp / tok.max_hp));
+        const ratio = hasExactHp
+          ? Math.max(0, Math.min(1, tok.hp / tok.max_hp))
+          : Math.max(0, Math.min(1, Number(tok.hp_ratio)));
+        const tempRatio = hasExactHp
+          ? (tok.temp_hp > 0 ? Math.min(1, tok.temp_hp / tok.max_hp) : 0)
+          : Math.max(0, Math.min(1, Number(tok.temp_hp_ratio || 0)));
         g.fillStyle = "rgba(0,0,0,0.75)";
         g.fillRect(bx - 1, by - 1, barW + 2, barH + 2);
         g.fillStyle = ratio > 0.5 ? "#22c55e" : ratio > 0.25 ? "#f59e0b" : "#ef4444";
         g.fillRect(bx, by, barW * ratio, barH);
-        if (tok.temp_hp > 0) {
+        if (tempRatio > 0) {
           g.fillStyle = "#3b82f6";
-          g.fillRect(bx, by, barW * Math.min(1, tok.temp_hp / tok.max_hp), 2.5);
+          g.fillRect(bx, by, barW * tempRatio, 2.5);
         }
       } else if (tok.hp_status && tok.faction === "enemy") {
         const stFont = Math.max(10, Math.round(11 / Math.max(0.75, this.zoom)));
@@ -1548,15 +1614,27 @@ export class BattleMapController {
     // Freehand Fog of War Layer
     if (map.fog_enabled) this._renderFogLayer(g, map, dm);
 
-    // Fog Brush Cursor
+    // Fog Brush Cursor (shows soft feather inner core + outer fade boundary!)
     if (dm && map.fog_enabled && this.fogTool !== "off" && this.hoverWorld) {
+      const featherFrac = Math.max(0, Math.min(1, (this.fogBrushFeather || 0) / 100));
+      g.save();
       g.beginPath();
       g.arc(this.hoverWorld.x, this.hoverWorld.y, this.fogBrushRadius, 0, Math.PI * 2);
-      g.strokeStyle = this.fogTool === "reveal" ? "#ffffff" : "#ef4444";
+      g.strokeStyle = this.fogTool === "reveal" ? "rgba(255,255,255,0.88)" : "rgba(239,68,68,0.88)";
       g.lineWidth = 2 / this.zoom;
       g.setLineDash([6 / this.zoom, 4 / this.zoom]);
       g.stroke();
+      if (featherFrac > 0.02) {
+        const innerR = Math.max(4, this.fogBrushRadius * (1 - featherFrac * 0.58));
+        g.beginPath();
+        g.arc(this.hoverWorld.x, this.hoverWorld.y, innerR, 0, Math.PI * 2);
+        g.strokeStyle = this.fogTool === "reveal" ? "rgba(255,255,255,0.42)" : "rgba(239,68,68,0.42)";
+        g.lineWidth = 1.4 / this.zoom;
+        g.setLineDash([3 / this.zoom, 4 / this.zoom]);
+        g.stroke();
+      }
       g.setLineDash([]);
+      g.restore();
     }
 
     // Pings
@@ -1599,7 +1677,7 @@ export class BattleMapController {
     const mg = this.zoneMaskCtx;
     mg.save();
     mg.clearRect(0, 0, fw, fh);
-    mg.fillStyle = "#0b0c0f";
+    mg.fillStyle = "#343740";
     mg.fillRect(0, 0, fw, fh);
     mg.globalCompositeOperation = "destination-out";
     for (const z of zones) {
@@ -1610,25 +1688,35 @@ export class BattleMapController {
     mg.restore();
 
     g.save();
-    g.globalAlpha = isDM ? 0.52 : 0.99;
+    g.globalAlpha = isDM ? 0.56 : 1.0;
     g.drawImage(this.zoneMaskCanvas, 0, 0, map.width, map.height);
     g.restore();
   }
 
   _drawFogStroke(fg, s, scale) {
+    const fogFill = "#343740";
+    const r = Math.max(4, (s.r || 85) * scale);
+    const featherPct = Math.max(0, Math.min(100, Number(s.feather || 0)));
+    const blurPx = featherPct > 0 ? Math.max(1, r * 0.55 * (featherPct / 100)) : 0;
+    const coreR = blurPx > 0 ? Math.max(2, r - blurPx * 0.65) : r;
+
+    fg.save();
     fg.globalCompositeOperation = s.mode === "reveal" ? "destination-out" : "source-over";
-    fg.fillStyle = "#090a0d";
-    fg.strokeStyle = "#090a0d";
+    fg.fillStyle = fogFill;
+    fg.strokeStyle = fogFill;
+    if (blurPx > 0 && "filter" in fg) {
+      fg.filter = `blur(${blurPx.toFixed(1)}px)`;
+    }
+
     if (s.shape === "path" && Array.isArray(s.points) && s.points.length > 0) {
-      const r = (s.r || 85) * scale;
       if (s.points.length === 1) {
         fg.beginPath();
-        fg.arc(s.points[0][0] * scale, s.points[0][1] * scale, r, 0, Math.PI * 2);
+        fg.arc(s.points[0][0] * scale, s.points[0][1] * scale, coreR, 0, Math.PI * 2);
         fg.fill();
       } else {
         fg.lineCap = "round";
         fg.lineJoin = "round";
-        fg.lineWidth = r * 2;
+        fg.lineWidth = coreR * 2;
         fg.beginPath();
         fg.moveTo(s.points[0][0] * scale, s.points[0][1] * scale);
         for (let i = 1; i < s.points.length; i++) {
@@ -1636,12 +1724,15 @@ export class BattleMapController {
         }
         fg.stroke();
       }
-      return;
+    } else {
+      fg.beginPath();
+      if (s.shape === "rect") fg.rect(s.x * scale, s.y * scale, s.w * scale, s.h * scale);
+      else fg.arc(s.x * scale, s.y * scale, coreR, 0, Math.PI * 2);
+      fg.fill();
     }
-    fg.beginPath();
-    if (s.shape === "rect") fg.rect(s.x * scale, s.y * scale, s.w * scale, s.h * scale);
-    else fg.arc(s.x * scale, s.y * scale, s.r * scale, 0, Math.PI * 2);
-    fg.fill();
+
+    if ("filter" in fg) fg.filter = "none";
+    fg.restore();
   }
 
   _renderFogLayer(g, map, isDM) {
@@ -1651,8 +1742,30 @@ export class BattleMapController {
     const strokes = map.fog_strokes || [];
     const pend = this.pendingFogStroke && this.pendingFogStroke.map_id === map.id ? this.pendingFogStroke : null;
     const lastS = strokes[strokes.length - 1];
-    const fogSig = `${map.id}|${fw}x${fh}|${map.fog_default_hidden !== false}|${strokes.length}|${lastS ? `${lastS.mode}:${lastS.shape}:${lastS.x || 0}:${(lastS.points || []).length}` : ""}|${pend ? pend.points.length : 0}`;
+    const baseSig = `${map.id}|${fw}x${fh}|${map.fog_default_hidden !== false}|${strokes.length}|${lastS ? `${lastS.mode}:${lastS.shape}:${lastS.feather || 0}:${lastS.x || 0}:${(lastS.points || []).length}` : ""}`;
+    const fogSig = `${baseSig}|${pend ? `${pend.feather || 0}:${pend.points.length}` : "0"}`;
 
+    // Rebuild cached base canvas only when committed strokes change
+    if (baseSig !== this._lastFogBaseSig || this.fogBaseCanvas.width !== fw || this.fogBaseCanvas.height !== fh) {
+      this._lastFogBaseSig = baseSig;
+      if (this.fogBaseCanvas.width !== fw || this.fogBaseCanvas.height !== fh) {
+        this.fogBaseCanvas.width = fw;
+        this.fogBaseCanvas.height = fh;
+      }
+      const bg = this.fogBaseCtx;
+      bg.save();
+      bg.clearRect(0, 0, fw, fh);
+      if (map.fog_default_hidden !== false) {
+        bg.fillStyle = "#343740";
+        bg.fillRect(0, 0, fw, fh);
+      }
+      for (const s of strokes) {
+        this._drawFogStroke(bg, s, scale);
+      }
+      bg.restore();
+    }
+
+    // Composite active pending stroke onto fogCanvas (ultra-fast 60fps even with heavy feathering)
     if (fogSig !== this._lastFogCanvasSig || this.fogCanvas.width !== fw || this.fogCanvas.height !== fh) {
       this._lastFogCanvasSig = fogSig;
       if (this.fogCanvas.width !== fw || this.fogCanvas.height !== fh) {
@@ -1662,13 +1775,7 @@ export class BattleMapController {
       const fg = this.fogCtx;
       fg.save();
       fg.clearRect(0, 0, fw, fh);
-      if (map.fog_default_hidden !== false) {
-        fg.fillStyle = "#090a0d";
-        fg.fillRect(0, 0, fw, fh);
-      }
-      for (const s of strokes) {
-        this._drawFogStroke(fg, s, scale);
-      }
+      fg.drawImage(this.fogBaseCanvas, 0, 0);
       if (pend) {
         this._drawFogStroke(fg, pend, scale);
       }
@@ -1676,7 +1783,7 @@ export class BattleMapController {
     }
 
     g.save();
-    g.globalAlpha = isDM ? 0.52 : 0.99;
+    g.globalAlpha = isDM ? 0.56 : 1.0;
     g.drawImage(this.fogCanvas, 0, 0, map.width, map.height);
     g.restore();
   }

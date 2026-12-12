@@ -527,6 +527,174 @@ async def import_character_pdf(
     return {"ok": True, "saved": saved}
 
 
+@app.post("/api/upgrades/parse-pdf")
+async def parse_upgrade_pdf(
+    request: Request,
+    file: UploadFile = File(...),
+    auto_save: bool = Form(default=False),
+    x_dm_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Parse a D&D 5e / 2024 character sheet PDF into a Presaved Player Upgrade draft (or auto-save it)."""
+    from .models import now_ts
+    from .pdf_parser import parse_character_pdf
+
+    _verify_dm_token(x_dm_token)
+
+    allowed, retry_after = import_limiter.check_and_record(_client_ip(request))
+    if not allowed:
+        raise HTTPException(status_code=429, detail=f"Too many PDF imports. Wait {retry_after}s.")
+
+    content = await file.read()
+    if len(content) > MAX_UPLOAD_PDF_BYTES:
+        raise HTTPException(status_code=400, detail="PDF file is larger than 15 MB.")
+    if not content.startswith(b"%PDF-"):
+        raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF document.")
+
+    try:
+        sheet = parse_character_pdf(content)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not parse PDF: {e}")
+
+    char_name = str(sheet.get("character_name") or "Hero").strip() or "Hero"
+    player_name_pdf = str(sheet.get("player_name") or "").strip()
+    cls_name = str(sheet.get("class_name") or "").strip()
+    lvl = int(sheet.get("level") or 1)
+    clean_filename = Path(file.filename or "character.pdf").name[:80]
+
+    # Try auto-matching an existing seated player by character name or player name
+    matched_player = None
+    cn_low = char_name.lower()
+    pn_low = player_name_pdf.lower()
+    for p in manager.state.get("players", []):
+        p_char = str((p.get("sheet") or {}).get("character_name") or "").strip().lower()
+        p_name = str(p.get("name") or "").strip().lower()
+        if (p_char and (p_char == cn_low or cn_low in p_char or p_char in cn_low)) or (
+            pn_low and p_name and p_name == pn_low
+        ):
+            matched_player = p
+            break
+
+    stat_overrides: dict[str, Any] = {
+        "level": lvl,
+        "max_hp": int(sheet.get("max_hp") or 20),
+        "hp": int(sheet.get("hp") or sheet.get("max_hp") or 20),
+        "ac": int(sheet.get("ac") or 10),
+        "proficiency_bonus": int(sheet.get("proficiency_bonus") or 2),
+        "initiative_bonus": int(sheet.get("initiative_bonus") or 0),
+        "speed": str(sheet.get("speed") or "30 ft"),
+    }
+    if int(sheet.get("temp_hp") or 0) > 0:
+        stat_overrides["temp_hp"] = int(sheet["temp_hp"])
+    if sheet.get("hit_dice"):
+        stat_overrides["hit_dice"] = str(sheet["hit_dice"])
+    if cls_name:
+        stat_overrides["class_name"] = cls_name
+    if sheet.get("race"):
+        stat_overrides["race"] = str(sheet["race"])
+
+    ab_out: dict[str, int] = {}
+    for ab_k in ("str", "dex", "con", "int", "wis", "cha"):
+        ab_obj = (sheet.get("abilities") or {}).get(ab_k)
+        if isinstance(ab_obj, dict) and ab_obj.get("score") is not None:
+            ab_out[ab_k] = max(1, min(30, int(ab_obj["score"])))
+    if ab_out:
+        stat_overrides["abilities"] = ab_out
+
+    slots_out: dict[str, int] = {}
+    raw_slots = (sheet.get("spellcasting") or {}).get("slots") or {}
+    for sl_lvl in range(1, 10):
+        sl_obj = raw_slots.get(str(sl_lvl))
+        if isinstance(sl_obj, dict) and int(sl_obj.get("max") or 0) > 0:
+            slots_out[str(sl_lvl)] = int(sl_obj["max"])
+    if slots_out:
+        stat_overrides["spell_slots_max"] = slots_out
+
+    add_items = [
+        {
+            "name": str(it.get("name") or "").strip(),
+            "qty": max(1, int(it.get("qty") or 1)),
+            "weight": max(0.0, float(it.get("weight") or 0.0)),
+            "category": str(it.get("category") or "Gear"),
+            "rarity": str(it.get("rarity") or "Common"),
+            "description": str(it.get("description") or ""),
+            "unidentified": bool(it.get("unidentified", False)),
+        }
+        for it in (sheet.get("inventory") or [])
+        if str(it.get("name") or "").strip()
+    ]
+
+    raw_cur = sheet.get("currency") or {}
+    add_currency = {
+        coin: max(0, int(raw_cur.get(coin) or 0)) for coin in ("cp", "sp", "ep", "gp", "pp")
+    }
+
+    add_spells = [
+        {
+            "name": str(sp.get("name") or "").strip(),
+            "level": max(0, min(9, int(sp.get("level") or 0))),
+            "prepared": bool(sp.get("prepared", True)),
+            "notes": str(sp.get("notes") or ""),
+        }
+        for sp in ((sheet.get("spellcasting") or {}).get("spells") or [])
+        if str(sp.get("name") or "").strip()
+    ]
+
+    title_cls = f" {cls_name}" if cls_name else ""
+    draft: dict[str, Any] = {
+        "title": f"{char_name} — Lvl {lvl}{title_cls} (PDF)",
+        "description": f"Loaded from {clean_filename} · Overwrites filled stats; adds items, coins & spells safely.",
+        "target_player_id": matched_player["id"] if matched_player else None,
+        "stat_overrides": stat_overrides,
+        "heal_to_max": False,
+        "xp_add": 0,
+        "add_items": add_items,
+        "add_currency": add_currency,
+        "add_spells": add_spells,
+        "add_conditions": [],
+        "append_features": str(sheet.get("features") or "").strip()[:1200],
+        "append_notes": "",
+    }
+
+    matched_name = (
+        (matched_player.get("sheet") or {}).get("character_name") or matched_player.get("name")
+        if matched_player
+        else None
+    )
+
+    if auto_save:
+        record = {
+            "id": new_id("upg"),
+            **draft,
+            "pushed_history": [],
+            "created_at": now_ts(),
+        }
+        manager.state.setdefault("presaved_updates", []).insert(0, record)
+        manager.save()
+        await manager.broadcast_state()
+        return {
+            "ok": True,
+            "upgrade": record,
+            "draft": draft,
+            "matched_player_name": matched_name,
+        }
+
+    return {
+        "ok": True,
+        "draft": draft,
+        "matched_player_name": matched_name,
+        "parsed_summary": {
+            "character_name": char_name,
+            "level": lvl,
+            "class_name": cls_name,
+            "items_count": len(add_items),
+            "spells_count": len(add_spells),
+            "slots_count": len(slots_out),
+        },
+    }
+
+
 def _check_ws_origin(ws: WebSocket) -> bool:
     """Prevent Cross-Site WebSocket Hijacking (CSWSH) from unrelated websites."""
     origin = ws.headers.get("origin")
