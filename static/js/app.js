@@ -6,10 +6,12 @@
 
 import { BuildersController } from "./builders.js";
 import { DMControlsController } from "./dm.js";
+import { EnemyTrackerController } from "./enemies.js";
 import { InventoryController } from "./inventory.js";
 import { BattleMapController } from "./map.js";
 import { MessagesController } from "./messages.js";
 import { CharacterSheetController } from "./sheet.js";
+import { initDelayedHelpTooltips } from "./tooltips.js";
 import { UpgradesController } from "./upgrades.js";
 import { copyText, esc, initials } from "./utils.js";
 
@@ -27,7 +29,7 @@ const PANEL_TITLES = {
   players: "Player Management",
   "map-builder": "Map Builder & Rooms",
   "room-builder": "Saved Room Builder",
-  enemies: "Enemy Maker & Bestiary",
+  enemies: "Enemy Tracker & 5e Bestiary",
   items: "Custom Item Library",
   settings: "Campaign Settings",
 };
@@ -37,6 +39,7 @@ class TabletopApp {
     this.auth = null;
     this.state = null;
     this.lobbyInfo = null;
+    this.compendium = { monsters: [], spells: [] };
     this.ws = null;
     this.reconnectTimer = null;
     this.pendingAcks = new Map();
@@ -45,11 +48,14 @@ class TabletopApp {
     this.activePanel = null;
     this.sidePanelWide = false;
     this.railExpanded = false;
+    this._lastRenderSigs = { approval: "", init: "", panel: "" };
+    this._panelAnimTimer = null;
 
     const ctx = {
       getState: () => this.state,
       getAuth: () => this.auth,
       getLobbyInfo: () => this.lobbyInfo,
+      getCompendium: () => this.compendium,
       sendAction: (action, payload) => this.sendAction(action, payload),
       openModal: (title, html, onMount) => this.openModal(title, html, onMount),
       closeModal: () => this.closeModal(),
@@ -66,10 +72,12 @@ class TabletopApp {
     this.invCtrl = new InventoryController(ctx);
     this.dmCtrl = new DMControlsController(ctx);
     this.buildersCtrl = new BuildersController(ctx);
+    this.enemyCtrl = new EnemyTrackerController(ctx);
     this.upgradesCtrl = new UpgradesController(ctx);
     this.messagesCtrl = new MessagesController(ctx);
 
     this._initTheme();
+    initDelayedHelpTooltips();
     this._bindGlobalUI();
     this._boot();
   }
@@ -107,7 +115,19 @@ class TabletopApp {
 
   // --- Boot & Global Listeners ---
 
+  async _loadCompendium() {
+    try {
+      const res = await fetch("/api/srd/compendium");
+      if (res.ok) {
+        this.compendium = await res.json();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   async _boot() {
+    this._loadCompendium();
     await this.refreshLobby();
     const raw = sessionStorage.getItem(SESSION_KEY);
     if (raw) {
@@ -299,16 +319,27 @@ class TabletopApp {
     }
 
     this.activePanel = panelName;
+    this._lastRenderSigs.panel = "";
     document.getElementById("side-panel")?.classList.add("open");
     document.querySelector(".workspace-stage")?.classList.add("panel-open");
     const titleEl = document.getElementById("side-panel-title");
     if (titleEl) titleEl.textContent = PANEL_TITLES[panelName] || "Inspector";
     this._syncNavActive();
-    this.renderSidePanel();
+    this.renderSidePanel(true);
+
+    const body = document.getElementById("side-panel-body");
+    if (body) {
+      body.classList.remove("panel-entering");
+      void body.offsetWidth;
+      body.classList.add("panel-entering");
+      clearTimeout(this._panelAnimTimer);
+      this._panelAnimTimer = setTimeout(() => body.classList.remove("panel-entering"), 280);
+    }
   }
 
   closePanel() {
     this.activePanel = null;
+    this._lastRenderSigs.panel = "";
     document.getElementById("side-panel")?.classList.remove("open");
     document.querySelector(".workspace-stage")?.classList.remove("panel-open");
     this._syncNavActive();
@@ -613,10 +644,73 @@ class TabletopApp {
     badge.textContent = String(unread);
   }
 
-  renderSidePanel() {
+  _panelSliceSignature(panelName) {
+    const s = this.state;
+    if (!s) return "";
+    const base = `${panelName}|${s.viewer?.role}|${s.viewer?.player_id}|`;
+    switch (panelName) {
+      case "sheet":
+      case "spells":
+        return base + JSON.stringify({ p: s.players, sc: s.saved_characters });
+      case "inventory":
+      case "personal-inv":
+        return base + JSON.stringify({ sh: s.shared_inventories, p: s.players, it: s.item_templates });
+      case "messages":
+        return base + JSON.stringify({ thr: s.dm_threads, p: (s.players || []).map((x) => [x.id, x.name, x.sheet?.character_name]) });
+      case "upgrades":
+        return base + JSON.stringify({ upg: s.presaved_updates, it: s.item_templates, p: (s.players || []).map((x) => [x.id, x.name, x.sheet?.character_name]) });
+      case "dice":
+        return base + JSON.stringify(s.rolls);
+      case "players":
+        return base + JSON.stringify({ p: s.players, a: s.approvals, t: (s.tokens || []).map((x) => [x.id, x.name, x.faction, x.owner_player_id]), st: s.settings });
+      case "settings":
+        return base + JSON.stringify(s.settings);
+      case "map-builder":
+        return base + JSON.stringify({
+          aid: s.active_map_id,
+          m: (s.maps || []).map((m) => ({ ...m, fog_strokes: (m.fog_strokes || []).length })),
+          ch: s.chests,
+        });
+      case "room-builder":
+        return base + JSON.stringify({ r: s.saved_rooms, et: s.enemy_templates, it: s.item_templates });
+      case "enemies":
+        return base + JSON.stringify({
+          aid: s.active_map_id,
+          et: s.enemy_templates,
+          t: (s.tokens || []).filter((t) => t.map_id === s.active_map_id && t.faction !== "player"),
+        });
+      case "items":
+        return base + JSON.stringify({ it: s.item_templates, p: (s.players || []).map((x) => [x.id, x.name]), sh: (s.shared_inventories || []).map((x) => [x.id, x.name]) });
+      default:
+        return base + JSON.stringify(s);
+    }
+  }
+
+  renderSidePanel(force = false) {
     if (!this.activePanel || !this.state) return;
     const body = document.getElementById("side-panel-body");
     if (!body) return;
+
+    const sig = this._panelSliceSignature(this.activePanel);
+    if (!force && sig === this._lastRenderSigs.panel) return;
+
+    // Never clobber an active form input while DM is typing in Upgrades or Enemy Maker
+    const activeEl = document.activeElement;
+    const isTypingInPanel =
+      !force &&
+      activeEl &&
+      body.contains(activeEl) &&
+      ["INPUT", "TEXTAREA", "SELECT"].includes(activeEl.tagName);
+
+    if (this.activePanel === "upgrades" && isTypingInPanel && this.upgradesCtrl.showForm) {
+      return;
+    }
+    if (this.activePanel === "enemies" && isTypingInPanel) {
+      return;
+    }
+
+    this._lastRenderSigs.panel = sig;
+    const prevScroll = body.scrollTop;
 
     if (this.activePanel === "sheet" || this.activePanel === "spells") {
       this.sheetCtrl.render(body);
@@ -635,10 +729,6 @@ class TabletopApp {
         }
       }
     } else if (this.activePanel === "upgrades") {
-      const active = document.activeElement;
-      if (active && body.contains(active) && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName) && this.upgradesCtrl.showForm) {
-        return;
-      }
       this.upgradesCtrl.renderInto(body);
     } else if (this.activePanel === "dice") {
       this.renderDicePanel(body);
@@ -651,9 +741,13 @@ class TabletopApp {
     } else if (this.activePanel === "room-builder") {
       this.buildersCtrl.renderRoomBuilder(body);
     } else if (this.activePanel === "enemies") {
-      this.buildersCtrl.renderEnemiesPanel(body);
+      this.enemyCtrl.renderInto(body);
     } else if (this.activePanel === "items") {
       this.buildersCtrl.renderItemsPanel(body);
+    }
+
+    if (!force && prevScroll > 0) {
+      body.scrollTop = prevScroll;
     }
   }
 
@@ -675,12 +769,12 @@ class TabletopApp {
         <form id="digital-roll-form" class="form-stack" style="gap:8px;">
           <div style="display:flex; gap:6px;">
             <input id="dice-expr" class="input input-sm mono" style="flex:1;" value="1d20" placeholder="1d20+5 or 1d20 adv" />
-            <button class="btn btn-primary btn-sm" type="submit">Roll</button>
+            <button class="btn btn-primary btn-sm" type="submit" data-help="Roll the custom dice expression and share it with the table.">Roll</button>
           </div>
           <div style="display:flex; gap:6px; align-items:center;">
             <input id="dice-label" class="input input-sm" style="flex:1;" placeholder="Label (e.g. Smite)" />
-            <button type="button" class="btn btn-xs" id="btn-roll-adv">Adv</button>
-            <button type="button" class="btn btn-xs" id="btn-roll-dis">Dis</button>
+            <button type="button" class="btn btn-xs" id="btn-roll-adv" data-help="Roll 2d20 and take the higher die (Advantage).">Adv</button>
+            <button type="button" class="btn btn-xs" id="btn-roll-dis" data-help="Roll 2d20 and take the lower die (Disadvantage).">Dis</button>
           </div>
           ${isDM ? `<label class="switch" style="font-size:12px;"><input id="dice-secret-dm" type="checkbox" /><span>Secret DM Roll</span></label>` : ""}
         </form>
@@ -693,7 +787,7 @@ class TabletopApp {
             <input id="phys-val" class="input input-sm mono" type="number" style="width:84px;" placeholder="Total" required />
             <input id="phys-label" class="input input-sm" style="flex:1;" placeholder="Check (e.g. Perception)" />
           </div>
-          <button class="btn btn-sm" type="submit" style="width:100%;">Share Physical Roll</button>
+          <button class="btn btn-sm" type="submit" style="width:100%;" data-help="Enter a total rolled on real physical dice at the table and share it in the roll log.">Share Physical Roll</button>
         </form>
       </div>
 
@@ -730,8 +824,8 @@ class TabletopApp {
         (r) => `
         <div class="roll-log-item">
           <div style="min-width:0;">
-            <div style="font-weight:600; font-size:12.5px;">
-              ${esc(r.actor_name)} <span style="color:var(--text-muted); font-weight:400;">· ${esc(r.label)}</span>
+            <div style="font-size:12.5px;">
+              ${esc(r.actor_name)} <span style="color:var(--text-muted);">· ${esc(r.label)}</span>
               ${r.secret_dm ? `<span class="badge">Secret</span>` : ""}
               ${r.source === "physical" ? `<span class="badge">Physical</span>` : ""}
             </div>
@@ -747,6 +841,9 @@ class TabletopApp {
     const bar = document.getElementById("dm-approval-bar");
     const isDM = this.state?.viewer?.role === "dm";
     const approvals = this.state?.approvals || [];
+    const sig = isDM ? JSON.stringify(approvals) : "hidden";
+    if (sig === this._lastRenderSigs.approval) return;
+    this._lastRenderSigs.approval = sig;
 
     if (!isDM || approvals.length === 0) {
       bar.classList.add("hidden");
@@ -759,12 +856,12 @@ class TabletopApp {
     bar.innerHTML = `
       <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
         <span class="badge badge-warning">DM Approval${approvals.length > 1 ? ` (${approvals.length})` : ""}</span>
-        <strong>${esc(req.player_name)}:</strong>
+        <span>${esc(req.player_name)}:</span>
         <span>${esc(req.summary)}</span>
       </div>
       <div style="display:flex; align-items:center; gap:6px;">
-        <button id="bar-apr-yes" class="btn btn-success btn-xs" type="button">Approve</button>
-        <button id="bar-apr-no" class="btn btn-danger-ghost btn-xs" type="button">Deny</button>
+        <button id="bar-apr-yes" class="btn btn-success btn-xs" data-help="Approve this player's exception request and apply it immediately." type="button">Approve</button>
+        <button id="bar-apr-no" class="btn btn-danger-ghost btn-xs" data-help="Deny this player's exception request." type="button">Deny</button>
       </div>
     `;
     bar.querySelector("#bar-apr-yes")?.addEventListener("click", () => this.sendAction("resolve_approval", { request_id: req.id, approved: true }));
@@ -774,15 +871,19 @@ class TabletopApp {
   renderInitiativeBar() {
     const bar = document.getElementById("initiative-bar");
     const settings = this.state?.settings || {};
+    const isDM = this.state?.viewer?.role === "dm";
+    const myPid = this.state?.viewer?.player_id;
+    const init = this.state?.initiative || { round: 1, active_index: 0, entries: [] };
+    const sig = JSON.stringify({ en: !!settings.initiative_enabled, isDM, myPid, init });
+    if (sig === this._lastRenderSigs.init) return;
+    this._lastRenderSigs.init = sig;
+
     if (!settings.initiative_enabled) {
       bar.classList.add("hidden");
       return;
     }
 
     bar.classList.remove("hidden");
-    const isDM = this.state.viewer?.role === "dm";
-    const myPid = this.state.viewer?.player_id;
-    const init = this.state.initiative || { round: 1, active_index: 0, entries: [] };
     const entries = init.entries || [];
 
     let activeEntryId = init.active_entry_id || null;

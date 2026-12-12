@@ -474,7 +474,8 @@ class CampaignManager:
                 if t["faction"] != "player" and not self._is_in_revealed_zone(active_map, t["x"], t["y"]):
                     continue
                 tc = copy.deepcopy(t)
-                tc.pop("notes", None)
+                for secret_key in ("notes", "ac", "cr", "speed", "creature_type", "abilities", "attacks", "traits"):
+                    tc.pop(secret_key, None)
                 if tc["faction"] == "enemy":
                     if not show_enemy_names:
                         tc["name"] = "Unknown Foe"
@@ -999,16 +1000,33 @@ class CampaignManager:
                     if m.get("fog_strokes"):
                         m["fog_strokes"].pop()
                 else:
-                    stroke = {
-                        "mode": payload.get("mode", "reveal"),  # "reveal" | "hide"
-                        "shape": payload.get("shape", "circle"),  # "circle" | "rect"
-                        "x": round(float(payload.get("x", 0)), 1),
-                        "y": round(float(payload.get("y", 0)), 1),
-                        "r": round(float(payload.get("r", 90)), 1),
-                        "w": round(float(payload.get("w", 0)), 1),
-                        "h": round(float(payload.get("h", 0)), 1),
-                    }
-                    m.setdefault("fog_strokes", []).append(stroke)
+                    shape = str(payload.get("shape") or "circle")
+                    if shape == "path":
+                        raw_pts = payload.get("points") or []
+                        pts = [
+                            [round(float(pt[0]), 1), round(float(pt[1]), 1)]
+                            for pt in raw_pts[:600]
+                            if isinstance(pt, (list, tuple)) and len(pt) >= 2
+                        ]
+                        if pts:
+                            stroke = {
+                                "mode": "hide" if payload.get("mode") == "hide" else "reveal",
+                                "shape": "path",
+                                "r": max(10.0, min(400.0, round(float(payload.get("r", 90)), 1))),
+                                "points": pts,
+                            }
+                            m.setdefault("fog_strokes", []).append(stroke)
+                    else:
+                        stroke = {
+                            "mode": "hide" if payload.get("mode") == "hide" else "reveal",
+                            "shape": "rect" if shape == "rect" else "circle",
+                            "x": round(float(payload.get("x", 0)), 1),
+                            "y": round(float(payload.get("y", 0)), 1),
+                            "r": max(10.0, min(400.0, round(float(payload.get("r", 90)), 1))),
+                            "w": round(float(payload.get("w", 0)), 1),
+                            "h": round(float(payload.get("h", 0)), 1),
+                        }
+                        m.setdefault("fog_strokes", []).append(stroke)
                 self.save()
                 await self.broadcast_state()
                 return {"ok": True}
@@ -1041,6 +1059,17 @@ class CampaignManager:
                     "hp": hp,
                     "max_hp": max_hp,
                     "temp_hp": max(0, int(payload.get("temp_hp", 0))),
+                    "ac": max(1, int(payload.get("ac", 12) or 12)),
+                    "cr": str(payload.get("cr") or ""),
+                    "speed": str(payload.get("speed") or "30 ft"),
+                    "creature_type": str(payload.get("creature_type") or ""),
+                    "abilities": copy.deepcopy(payload.get("abilities"))
+                    if isinstance(payload.get("abilities"), dict)
+                    else {"str": 10, "dex": 10, "con": 10, "int": 10, "wis": 10, "cha": 10},
+                    "attacks": copy.deepcopy(payload.get("attacks"))
+                    if isinstance(payload.get("attacks"), list)
+                    else [],
+                    "traits": str(payload.get("traits") or ""),
                     "hidden": bool(payload.get("hidden", False)),
                     "conditions": list(payload.get("conditions") or []),
                     "color": payload.get("color") or default_color,
@@ -1088,11 +1117,36 @@ class CampaignManager:
                 tok = self.find_token(payload.get("token_id"))
                 if not tok:
                     return {"ok": False, "error": "Token not found."}
-                for field in ("name", "faction", "size", "hidden", "conditions", "color", "notes", "owner_player_id"):
+                for field in (
+                    "name",
+                    "faction",
+                    "size",
+                    "hidden",
+                    "conditions",
+                    "color",
+                    "notes",
+                    "owner_player_id",
+                    "cr",
+                    "speed",
+                    "creature_type",
+                    "traits",
+                ):
                     if field in payload:
                         if field == "size" and payload[field] not in TOKEN_SIZE_SCALES:
                             continue
                         tok[field] = payload[field]
+                if "ac" in payload and payload["ac"] is not None:
+                    tok["ac"] = max(1, int(payload["ac"]))
+                if "abilities" in payload and isinstance(payload["abilities"], dict):
+                    ab = tok.setdefault(
+                        "abilities",
+                        {"str": 10, "dex": 10, "con": 10, "int": 10, "wis": 10, "cha": 10},
+                    )
+                    for ab_k in ("str", "dex", "con", "int", "wis", "cha"):
+                        if ab_k in payload["abilities"] and payload["abilities"][ab_k] is not None:
+                            ab[ab_k] = max(1, min(30, int(payload["abilities"][ab_k])))
+                if "attacks" in payload and isinstance(payload["attacks"], list):
+                    tok["attacks"] = copy.deepcopy(payload["attacks"])
                 if "max_hp" in payload and payload["max_hp"] is not None:
                     tok["max_hp"] = max(1, int(payload["max_hp"]))
                 if "hp" in payload and payload["hp"] is not None:
@@ -2179,14 +2233,35 @@ class CampaignManager:
                 if not is_dm:
                     return {"ok": False, "error": "Only the DM can edit the Enemy Library."}
                 tid = payload.get("id") or new_id("et")
+                raw_ab = payload.get("abilities") if isinstance(payload.get("abilities"), dict) else {}
+                abilities = {
+                    k: max(1, min(30, int(raw_ab.get(k, 10) or 10)))
+                    for k in ("str", "dex", "con", "int", "wis", "cha")
+                }
+                raw_attacks = payload.get("attacks") if isinstance(payload.get("attacks"), list) else []
+                attacks = [
+                    {
+                        "name": str(a.get("name") or "Attack").strip(),
+                        "bonus": str(a.get("bonus") or "+0").strip(),
+                        "damage": str(a.get("damage") or "1d6").strip(),
+                        "notes": str(a.get("notes") or "").strip(),
+                    }
+                    for a in raw_attacks
+                    if isinstance(a, dict) and str(a.get("name") or "").strip()
+                ]
                 tpl = {
                     "id": tid,
                     "name": str(payload.get("name") or "Custom Enemy").strip(),
                     "size": payload.get("size") if payload.get("size") in TOKEN_SIZE_SCALES else "medium",
+                    "creature_type": str(payload.get("creature_type") or "Humanoid").strip(),
+                    "cr": str(payload.get("cr") or "1").strip(),
                     "hp": max(1, int(payload.get("hp", 20) or 20)),
                     "ac": max(1, int(payload.get("ac", 12) or 12)),
-                    "speed": str(payload.get("speed") or "30 ft"),
-                    "notes": str(payload.get("notes") or ""),
+                    "speed": str(payload.get("speed") or "30 ft").strip(),
+                    "abilities": abilities,
+                    "attacks": attacks,
+                    "traits": str(payload.get("traits") or "").strip(),
+                    "notes": str(payload.get("notes") or "").strip(),
                     "color": "#dc2626",
                 }
                 lst = self.state.setdefault("enemy_templates", [])
@@ -2229,10 +2304,20 @@ class CampaignManager:
                     "hp": tpl["hp"],
                     "max_hp": tpl["hp"],
                     "temp_hp": 0,
+                    "ac": int(tpl.get("ac", 12) or 12),
+                    "cr": str(tpl.get("cr") or ""),
+                    "speed": str(tpl.get("speed") or "30 ft"),
+                    "creature_type": str(tpl.get("creature_type") or ""),
+                    "abilities": copy.deepcopy(
+                        tpl.get("abilities")
+                        or {"str": 10, "dex": 10, "con": 10, "int": 10, "wis": 10, "cha": 10}
+                    ),
+                    "attacks": copy.deepcopy(tpl.get("attacks") or []),
+                    "traits": str(tpl.get("traits") or ""),
                     "hidden": bool(payload.get("hidden", False)),
                     "conditions": [],
                     "color": "#dc2626",
-                    "notes": f"AC {tpl.get('ac', 12)} · {tpl.get('speed', '30 ft')}. {tpl.get('notes', '')}".strip(),
+                    "notes": str(tpl.get("notes") or "").strip(),
                 }
                 self.state["tokens"].append(token)
                 self.save()

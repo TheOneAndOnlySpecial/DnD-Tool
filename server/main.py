@@ -1,21 +1,41 @@
-"""FastAPI application: REST endpoints, file uploads, and WebSocket hub."""
+"""FastAPI application: hardened REST endpoints, verified uploads, SRD compendium, and WebSocket hub."""
 
 from __future__ import annotations
 
 import copy
+import io
 import json
 import os
+import secrets
 import socket
+import time
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
 from .models import clamp_basic_sheet_rules, new_id
+from .srd_data import get_compendium
 from .state import CampaignManager, ClientConnection
+
+# Prevent image decompression bomb attacks (~40 megapixels max)
+Image.MAX_IMAGE_PIXELS = 40_000_000
+
+ALLOWED_IMAGE_FORMATS: dict[str, str] = {
+    "PNG": ".png",
+    "JPEG": ".jpg",
+    "WEBP": ".webp",
+    "GIF": ".gif",
+}
+
+MAX_WS_MESSAGE_BYTES = 256 * 1024  # 256 KB per WS frame
+MAX_UPLOAD_IMAGE_BYTES = 25 * 1024 * 1024
+MAX_UPLOAD_PDF_BYTES = 15 * 1024 * 1024
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
@@ -25,6 +45,60 @@ DB_PATH = DATA_DIR / "campaign.db"
 
 MAPS_DIR.mkdir(parents=True, exist_ok=True)
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
+
+
+class SlidingWindowLimiter:
+    """Lightweight in-memory per-key sliding-window rate limiter (zero external dependencies)."""
+
+    def __init__(self, max_hits: int, window_sec: float) -> None:
+        self.max_hits = max_hits
+        self.window_sec = window_sec
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def _prune(self, key: str, now: float) -> deque[float]:
+        q = self._hits[key]
+        cutoff = now - self.window_sec
+        while q and q[0] < cutoff:
+            q.popleft()
+        return q
+
+    def check_and_record(self, key: str) -> tuple[bool, int]:
+        now = time.monotonic()
+        q = self._prune(key, now)
+        if len(q) >= self.max_hits:
+            retry_after = max(1, int(self.window_sec - (now - q[0])))
+            return False, retry_after
+        q.append(now)
+        return True, 0
+
+    def is_blocked(self, key: str) -> tuple[bool, int]:
+        now = time.monotonic()
+        q = self._prune(key, now)
+        if len(q) >= self.max_hits:
+            retry_after = max(1, int(self.window_sec - (now - q[0])))
+            return True, retry_after
+        return False, 0
+
+    def record_failure(self, key: str) -> None:
+        now = time.monotonic()
+        q = self._prune(key, now)
+        q.append(now)
+
+    def reset(self, key: str) -> None:
+        self._hits.pop(key, None)
+
+
+dm_pin_fail_limiter = SlidingWindowLimiter(max_hits=8, window_sec=60.0)
+player_auth_limiter = SlidingWindowLimiter(max_hits=30, window_sec=60.0)
+import_limiter = SlidingWindowLimiter(max_hits=20, window_sec=60.0)
+
+
+def _client_ip(request: Request) -> str:
+    return (request.client.host if request.client else "unknown") or "unknown"
+
+
+def _is_loopback_ip(ip: str) -> bool:
+    return ip in ("127.0.0.1", "::1", "localhost")
 
 
 def get_lan_ip() -> str:
@@ -53,17 +127,92 @@ DM_PIN_ENV = os.environ.get("DND_DM_PIN", "1234")
 SERVER_PORT_ENV = int(os.environ.get("DND_PORT", "8000"))
 
 manager = CampaignManager(db_path=DB_PATH, dm_pin=DM_PIN_ENV)
-dm_session_tokens: set[str] = set()
+dm_session_tokens: deque[str] = deque(maxlen=32)
 
-app = FastAPI(title="Hearthstone & Hex — Local LAN D&D Tabletop")
+app = FastAPI(
+    title="DnD-Tool — Local LAN D&D Tabletop",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com data:; "
+        "img-src 'self' data: blob:; "
+        "connect-src 'self' ws: wss:; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "frame-ancestors 'none'"
+    )
+    return response
+
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 app.mount("/maps", StaticFiles(directory=str(MAPS_DIR)), name="maps")
 
 
+def _is_valid_dm_token(token: str | None) -> bool:
+    if not token:
+        return False
+    return any(secrets.compare_digest(token, t) for t in list(dm_session_tokens))
+
+
 def _verify_dm_token(token: str | None) -> None:
-    if not token or token not in dm_session_tokens:
+    if not _is_valid_dm_token(token):
         raise HTTPException(status_code=403, detail="DM authentication required.")
+
+
+def _validate_and_save_raster_image(content: bytes, prefix: str) -> tuple[str, int, int]:
+    """Validate actual image bytes with Pillow (blocking spoofed files & SVG XSS) and save safely."""
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
+    if len(content) > MAX_UPLOAD_IMAGE_BYTES:
+        raise HTTPException(status_code=400, detail="Image is larger than 25 MB.")
+
+    try:
+        with Image.open(io.BytesIO(content)) as probe:
+            fmt = (probe.format or "").upper()
+            probe.verify()
+    except Exception:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or corrupted image file. Upload a valid PNG, JPG, WebP, or GIF image.",
+        )
+
+    if fmt not in ALLOWED_IMAGE_FORMATS:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported image format. For security, upload PNG, JPG, WebP, or GIF raster images.",
+        )
+
+    try:
+        with Image.open(io.BytesIO(content)) as img:
+            width, height = img.size
+    except Exception:
+        raise HTTPException(status_code=400, detail="Could not read image dimensions.")
+
+    if width < 16 or height < 16 or width > 12000 or height > 12000:
+        raise HTTPException(status_code=400, detail="Image dimensions must be between 16x16 and 12000x12000 pixels.")
+
+    ext = ALLOWED_IMAGE_FORMATS[fmt]
+    file_id = new_id(prefix)
+    dest_name = f"{file_id}{ext}"
+    dest_path = (MAPS_DIR / dest_name).resolve()
+    if dest_path.parent != MAPS_DIR.resolve():
+        raise HTTPException(status_code=400, detail="Invalid upload destination path.")
+    dest_path.write_bytes(content)
+    return dest_name, int(width), int(height)
 
 
 @app.get("/")
@@ -74,6 +223,12 @@ async def index() -> FileResponse:
 @app.get("/favicon.ico")
 async def favicon() -> JSONResponse:
     return JSONResponse(status_code=204, content=None)
+
+
+@app.get("/api/srd/compendium")
+async def api_srd_compendium() -> dict[str, Any]:
+    """Return offline D&D 5e SRD monsters and spells database for DM/player autofill."""
+    return get_compendium()
 
 
 @app.get("/api/lobby")
@@ -116,21 +271,44 @@ async def get_lobby() -> dict[str, Any]:
 
 
 @app.post("/api/auth/dm")
-async def auth_dm(body: dict[str, Any]) -> dict[str, Any]:
+async def auth_dm(body: dict[str, Any], request: Request) -> dict[str, Any]:
+    ip = _client_ip(request)
+    blocked, retry_after = dm_pin_fail_limiter.is_blocked(ip)
+    if blocked:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed DM PIN attempts. Try again in {retry_after}s.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     pin = str(body.get("pin") or "").strip()
     expected = str(manager.state["settings"].get("dm_pin") or "1234").strip()
-    if pin != expected:
-        raise HTTPException(status_code=401, detail="Incorrect DM PIN. Check the terminal where you started the server.")
-    tok = new_id("dmtok")
-    dm_session_tokens.add(tok)
+    if not secrets.compare_digest(pin.encode("utf-8"), expected.encode("utf-8")):
+        dm_pin_fail_limiter.record_failure(ip)
+        raise HTTPException(
+            status_code=401,
+            detail="Incorrect DM PIN. Check the terminal where you started the server.",
+        )
+
+    dm_pin_fail_limiter.reset(ip)
+    tok = f"dmtok_{secrets.token_urlsafe(24)}"
+    dm_session_tokens.append(tok)
     return {"ok": True, "role": "dm", "token": tok}
 
 
 @app.post("/api/auth/player")
-async def auth_player(body: dict[str, Any]) -> dict[str, Any]:
+async def auth_player(body: dict[str, Any], request: Request) -> dict[str, Any]:
+    ip = _client_ip(request)
+    allowed, retry_after = player_auth_limiter.check_and_record(ip)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many join requests. Wait {retry_after}s and try again.",
+        )
+
     existing_id = body.get("player_id")
-    name = str(body.get("name") or "").strip()
-    character_name = body.get("character_name")
+    name = str(body.get("name") or "").strip()[:64]
+    character_name = str(body.get("character_name") or "").strip()[:64] or None
     saved_character_id = body.get("saved_character_id")
 
     try:
@@ -154,8 +332,23 @@ async def auth_player(body: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.post("/api/demo/populate")
-async def api_populate_demo() -> dict[str, Any]:
-    """Populate the table with 4 ready-to-play demo characters, varied enemies, and Bag of Holding loot."""
+async def api_populate_demo(
+    request: Request,
+    x_dm_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Populate the table with 4 ready-to-play demo characters, varied enemies, and Bag of Holding loot.
+
+    Once a live campaign already has seated players, only the DM (via X-DM-Token) or the host
+    laptop itself (loopback) can reset/re-populate demo data, preventing LAN players from wiping an active session.
+    """
+    ip = _client_ip(request)
+    has_active_players = len(manager.state.get("players", [])) > 0
+    if has_active_players and not (_is_valid_dm_token(x_dm_token) or _is_loopback_ip(ip)):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the Dungeon Master can reset an active table with demo data.",
+        )
+
     manager.populate_test_data()
     await manager.broadcast_state()
     return {
@@ -175,33 +368,17 @@ async def upload_map(
 ) -> dict[str, Any]:
     _verify_dm_token(x_dm_token)
 
-    filename = file.filename or "map.png"
-    ext = Path(filename).suffix.lower()
-    if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"):
-        raise HTTPException(status_code=400, detail="Unsupported image format. Use PNG, JPG, WebP, GIF, or SVG.")
-
-    map_id = new_id("map")
-    dest_name = f"{map_id}{ext}"
-    dest_path = MAPS_DIR / dest_name
+    filename = Path(file.filename or "map.png").name
     content = await file.read()
-    if len(content) > 25 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="Map image is larger than 25 MB.")
-    dest_path.write_bytes(content)
-
-    width, height = 1600, 1000
-    if ext != ".svg":
-        try:
-            with Image.open(dest_path) as img:
-                width, height = img.size
-        except Exception:
-            pass
+    dest_name, width, height = _validate_and_save_raster_image(content, prefix="map")
+    map_id = Path(dest_name).stem
 
     new_map = {
         "id": map_id,
-        "name": name.strip() or Path(filename).stem,
+        "name": (name.strip() or Path(filename).stem)[:80],
         "image_url": f"/maps/{dest_name}",
-        "width": int(width),
-        "height": int(height),
+        "width": width,
+        "height": height,
         "grid_enabled": True,
         "grid_size": max(20, min(300, int(grid_size or 64))),
         "grid_offset_x": 0,
@@ -228,28 +405,11 @@ async def upload_room_image(
     file: UploadFile = File(...),
     x_dm_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    """Upload a PNG/JPG/WebP image for a Saved Room without interrupting the live player map."""
+    """Upload a verified PNG/JPG/WebP/GIF image for a Saved Room without interrupting the live player map."""
     _verify_dm_token(x_dm_token)
-    filename = file.filename or "room.png"
-    ext = Path(filename).suffix.lower()
-    if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"):
-        raise HTTPException(status_code=400, detail="Unsupported image format. Use PNG, JPG, WebP, GIF, or SVG.")
-    img_id = new_id("rmimg")
-    dest_name = f"{img_id}{ext}"
-    dest_path = MAPS_DIR / dest_name
     content = await file.read()
-    if len(content) > 25 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="Image is larger than 25 MB.")
-    dest_path.write_bytes(content)
-
-    width, height = 1344, 756
-    if ext != ".svg":
-        try:
-            with Image.open(dest_path) as img:
-                width, height = img.size
-        except Exception:
-            pass
-    return {"ok": True, "image_url": f"/maps/{dest_name}", "width": int(width), "height": int(height)}
+    dest_name, width, height = _validate_and_save_raster_image(content, prefix="rmimg")
+    return {"ok": True, "image_url": f"/maps/{dest_name}", "width": width, "height": height}
 
 
 @app.get("/api/campaign/export")
@@ -306,11 +466,15 @@ async def export_character(saved_id: str) -> JSONResponse:
 
 
 @app.post("/api/characters/import-json")
-async def import_character_json(body: dict[str, Any]) -> dict[str, Any]:
+async def import_character_json(body: dict[str, Any], request: Request) -> dict[str, Any]:
+    allowed, retry_after = import_limiter.check_and_record(_client_ip(request))
+    if not allowed:
+        raise HTTPException(status_code=429, detail=f"Too many imports. Wait {retry_after}s.")
+
     sheet = body.get("character") or body.get("sheet") or body
     if not isinstance(sheet, dict) or not any(k in sheet for k in ("character_name", "hp", "abilities")):
         raise HTTPException(status_code=400, detail="File does not look like a character JSON export.")
-    owner_name = str(body.get("owner_name") or sheet.get("player_name") or "")
+    owner_name = str(body.get("owner_name") or sheet.get("player_name") or "")[:64]
     saved = manager.db.upsert_saved_character(
         sheet=clamp_basic_sheet_rules(sheet),
         owner_name=owner_name,
@@ -321,15 +485,23 @@ async def import_character_json(body: dict[str, Any]) -> dict[str, Any]:
 
 @app.post("/api/characters/import-pdf")
 async def import_character_pdf(
+    request: Request,
     file: UploadFile = File(...),
     player_id: str | None = Form(default=None),
 ) -> dict[str, Any]:
     """Extract a D&D 5e / 2024 PDF character sheet, save to Character Library, and optionally load into a seat."""
     from .pdf_parser import parse_character_pdf
 
+    allowed, retry_after = import_limiter.check_and_record(_client_ip(request))
+    if not allowed:
+        raise HTTPException(status_code=429, detail=f"Too many PDF imports. Wait {retry_after}s.")
+
     content = await file.read()
-    if len(content) > 20 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="PDF file is larger than 20 MB.")
+    if len(content) > MAX_UPLOAD_PDF_BYTES:
+        raise HTTPException(status_code=400, detail="PDF file is larger than 15 MB.")
+    if not content.startswith(b"%PDF-"):
+        raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF document.")
+
     try:
         sheet = parse_character_pdf(content)
     except ValueError as e:
@@ -355,6 +527,23 @@ async def import_character_pdf(
     return {"ok": True, "saved": saved}
 
 
+def _check_ws_origin(ws: WebSocket) -> bool:
+    """Prevent Cross-Site WebSocket Hijacking (CSWSH) from unrelated websites."""
+    origin = ws.headers.get("origin")
+    if not origin:
+        return True  # Non-browser clients / native tools
+    host_header = ws.headers.get("host") or ""
+    origin_host = (urlparse(origin).hostname or "").lower()
+    req_host = host_header.split(":")[0].lower()
+    if not origin_host:
+        return False
+    if origin_host == req_host:
+        return True
+    if origin_host in ("localhost", "127.0.0.1") and req_host in ("localhost", "127.0.0.1"):
+        return True
+    return False
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(
     ws: WebSocket,
@@ -362,15 +551,21 @@ async def websocket_endpoint(
     token: str = Query(""),
     player_id: str = Query(""),
 ) -> None:
+    if not _check_ws_origin(ws):
+        await ws.accept()
+        await ws.close(code=4403, reason="Cross-origin WebSocket rejected")
+        return
+
     if role == "dm":
-        if token not in dm_session_tokens:
+        if not _is_valid_dm_token(token):
             await ws.accept()
             await ws.close(code=4401, reason="Invalid DM session")
             return
         conn = ClientConnection(ws=ws, role="dm", player_id=None)
     else:
         player = manager.find_player(player_id)
-        if not player or player.get("session_token") != token:
+        expected_tok = str(player.get("session_token") or "") if player else ""
+        if not player or not expected_tok or not secrets.compare_digest(token, expected_tok):
             await ws.accept()
             await ws.close(code=4401, reason="Invalid player session")
             return
@@ -379,13 +574,29 @@ async def websocket_endpoint(
     await ws.accept()
     await manager.register_connection(conn)
 
+    # Per-connection anti-flood limiter (75 actions per 5 seconds)
+    ws_limiter = SlidingWindowLimiter(max_hits=75, window_sec=5.0)
+
     try:
         while True:
             raw = await ws.receive_text()
+            if len(raw.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
+                await ws.send_json({"type": "ack", "ok": False, "error": "Message exceeds maximum allowed size."})
+                continue
+
+            allowed, _ = ws_limiter.check_and_record("ws")
+            if not allowed:
+                await ws.send_json({"type": "ack", "ok": False, "error": "Too many rapid actions — slow down slightly."})
+                continue
+
             try:
                 msg = json.loads(raw)
             except json.JSONDecodeError:
                 await ws.send_json({"type": "ack", "ok": False, "error": "Invalid JSON message"})
+                continue
+
+            if not isinstance(msg, dict):
+                await ws.send_json({"type": "ack", "ok": False, "error": "Malformed message"})
                 continue
 
             msg_id = msg.get("id")
