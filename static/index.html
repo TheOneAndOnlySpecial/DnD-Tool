@@ -161,11 +161,25 @@
           <svg class="ico" viewBox="0 0 24 24"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/><line x1="12" y1="22" x2="12" y2="12"/><line x1="22" y1="8.5" x2="12" y2="12"/><line x1="2" y1="8.5" x2="12" y2="12"/></svg>
           <span class="rail-label">Dice &amp; Rolls</span>
         </button>
+        <button class="rail-btn" data-panel="journal" data-tooltip="Handouts &amp; Party Codex" data-help="View revealed handouts, NPCs, quests, clues, and shared party notes (DM can push full-screen Scene Spotlights to players &amp; Pop-Out TV)." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="14" y2="17"/></svg>
+          <span class="rail-label">Codex &amp; Lore</span>
+        </button>
+        <button class="rail-btn" data-panel="merchant" data-tooltip="Merchant / Shop" data-help="Browse open town shops to buy or sell gear (DM can manage multiple shops, create typed custom items, and split party gold)." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M3 9l1-5h16l1 5"/><path d="M3 9a3 3 0 0 0 6 0 3 3 0 0 0 6 0 3 3 0 0 0 6 0"/><path d="M5 12v8a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-8"/></svg>
+          <span class="rail-label">Merchant</span>
+          <span id="rail-shop-badge" class="rail-badge rail-badge-grad hidden">OPEN</span>
+        </button>
 
         <!-- DM-Only Creation & Control Suite -->
         <div class="rail-divider" id="rail-dm-divider"></div>
 
         <div id="rail-dm-section" class="toolbar-group">
+          <button class="rail-btn" data-panel="roll-calls" data-tooltip="Group Roll Calls &amp; Blind Rolls" data-help="Prompt all or selected players for saving throws, skill checks, or secret blind rolls with live Pass/Fail tracking and 1-click damage/condition apply." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+            <span class="rail-label">Roll Calls</span>
+            <span id="rail-rollcall-badge" class="rail-badge rail-badge-grad hidden">0</span>
+          </button>
           <button class="rail-btn" data-panel="upgrades" data-tooltip="Presaved Upgrades &amp; Push" data-help="Presave player stat upgrades and reward drops, then push them to players (overwrites chosen stats while safely adding items)." type="button">
             <svg class="ico" viewBox="0 0 24 24"><path d="M12 19V5"/><polyline points="5 12 12 5 19 12"/><line x1="5" y1="21" x2="19" y2="21"/></svg>
             <span class="rail-label">Upgrades</span>
@@ -275,6 +289,9 @@
         </div>
       </header>
 
+      <!-- Always-On DM Passive Stats Cheat-Sheet Bar -->
+      <div id="dm-passive-bar" class="dm-passive-bar hidden"></div>
+
       <!-- DM Master Control Lockout Banner (shown to Players when DM mirrors screen) -->
       <div id="master-control-banner" class="master-control-banner hidden">
         <span>DM Master Control Active — Your screen is mirroring the Dungeon Master's view (controls locked)</span>
@@ -308,6 +325,12 @@
             </div>
           </div>
         </div>
+
+        <!-- Player Floating Group Roll Call Banner -->
+        <div id="player-roll-prompt-banner" class="player-roll-banner hidden"></div>
+
+        <!-- Scene & Handout Spotlight Overlay (Players & Pop-Out TV) -->
+        <div id="spotlight-overlay" class="spotlight-overlay hidden"></div>
 
         <!-- Edge-Docked Initiative Bar -->
         <div id="initiative-bar" class="floating-init-bar hidden"></div>

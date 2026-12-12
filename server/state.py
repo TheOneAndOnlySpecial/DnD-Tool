@@ -15,12 +15,25 @@ from fastapi import WebSocket
 from .db import CampaignDB
 from .models import (
     PLAYER_COLORS,
+    SKILL_LIST,
     TOKEN_SIZE_SCALES,
+    add_cp_to_currency,
     build_demo_players_and_tokens,
+    build_weapon_attack_from_item,
+    calculate_encounter_difficulty,
     clamp_basic_sheet_rules,
+    compute_ability_mod,
+    compute_equipped_ac,
+    compute_save_mod,
+    compute_sheet_passives,
+    compute_skill_mod,
+    currency_to_cp,
+    deduct_cp_from_currency,
     default_character_sheet,
     default_demo_threads,
+    default_encounter_packs,
     default_enemy_templates,
+    default_handouts,
     default_initiative,
     default_item_templates,
     default_permissions,
@@ -28,12 +41,15 @@ from .models import (
     default_saved_rooms,
     default_settings,
     default_shared_inventories,
+    default_shops,
     default_starter_chests,
     hp_status_label,
     make_dungeon_map,
     make_starter_map,
     new_id,
+    normalize_item,
     now_ts,
+    parse_cost_to_gp,
 )
 
 
@@ -199,6 +215,11 @@ class CampaignManager:
             "saved_rooms": default_saved_rooms(),
             "enemy_templates": default_enemy_templates(),
             "item_templates": default_item_templates(),
+            "encounter_packs": default_encounter_packs(),
+            "handouts": default_handouts(),
+            "active_spotlight": None,
+            "shops": default_shops(),
+            "roll_prompts": [],
             "presaved_updates": default_presaved_updates(),
             "dm_threads": [],
             "initiative": default_initiative(),
@@ -222,6 +243,11 @@ class CampaignManager:
         self.state["saved_rooms"] = self.state.get("saved_rooms") or default_saved_rooms()
         self.state["enemy_templates"] = self.state.get("enemy_templates") or default_enemy_templates()
         self.state["item_templates"] = self.state.get("item_templates") or default_item_templates()
+        self.state["encounter_packs"] = self.state.get("encounter_packs") or default_encounter_packs()
+        self.state["handouts"] = self.state.get("handouts") or default_handouts()
+        self.state["active_spotlight"] = None
+        self.state["shops"] = self.state.get("shops") or default_shops()
+        self.state["roll_prompts"] = []
         self.state["presaved_updates"] = self.state.get("presaved_updates") or default_presaved_updates()
         self.state["dm_threads"] = default_demo_threads(demo["players"])
         self.state["initiative"] = demo["initiative"]
@@ -482,6 +508,7 @@ class CampaignManager:
             for p in self.state["players"]:
                 pc = copy.deepcopy(p)
                 pc["connected"] = p["id"] in online_ids
+                pc["passives"] = compute_sheet_passives(p.get("sheet") or {})
                 pc.pop("session_token", None)
                 players_out.append(pc)
 
@@ -504,6 +531,11 @@ class CampaignManager:
                 "saved_rooms": copy.deepcopy(self.state.get("saved_rooms", [])),
                 "enemy_templates": copy.deepcopy(self.state.get("enemy_templates", [])),
                 "item_templates": copy.deepcopy(self.state.get("item_templates", [])),
+                "encounter_packs": copy.deepcopy(self.state.get("encounter_packs", [])),
+                "handouts": copy.deepcopy(self.state.get("handouts", [])),
+                "active_spotlight": copy.deepcopy(self.state.get("active_spotlight")),
+                "shops": copy.deepcopy(self.state.get("shops", [])),
+                "roll_prompts": copy.deepcopy(self.state.get("roll_prompts", [])[-25:]),
                 "presaved_updates": copy.deepcopy(self.state.get("presaved_updates", [])),
                 "dm_threads": copy.deepcopy(self.state.get("dm_threads", [])),
                 "initiative": copy.deepcopy(self.state["initiative"]),
@@ -785,6 +817,88 @@ class CampaignManager:
                 tc["can_reply"] = can_reply
                 my_threads.append(tc)
 
+        # Filter Group Roll Prompts for player (NEVER leak hidden DC or blind roll results!)
+        prompts_out = []
+        for pr in self.state.get("roll_prompts", [])[-15:]:
+            targets = pr.get("target_player_ids") or []
+            if targets and effective_player_id not in targets:
+                continue
+            pc_pr = {
+                "id": pr["id"],
+                "kind": pr.get("kind", "skill"),
+                "key": pr.get("key", "perception"),
+                "label": pr.get("label", "Check"),
+                "blind": bool(pr.get("blind", False)),
+                "note": pr.get("note", ""),
+                "target_player_ids": list(targets),
+                "active": bool(pr.get("active", True)),
+                "created_at": pr.get("created_at"),
+                "responses": {},
+            }
+            for pid_k, resp in (pr.get("responses") or {}).items():
+                if pr.get("blind"):
+                    pc_pr["responses"][pid_k] = {
+                        "player_id": pid_k,
+                        "player_name": resp.get("player_name", ""),
+                        "responded": True,
+                        "blind": True,
+                        "timestamp": resp.get("timestamp"),
+                    }
+                else:
+                    pc_pr["responses"][pid_k] = {
+                        "player_id": pid_k,
+                        "player_name": resp.get("player_name", ""),
+                        "responded": True,
+                        "blind": False,
+                        "source": resp.get("source", "digital"),
+                        "total": resp.get("total"),
+                        "details": resp.get("details", ""),
+                        "timestamp": resp.get("timestamp"),
+                    }
+            prompts_out.append(pc_pr)
+
+        # Filter Handouts & Party Codex strictly by visibility and strip dm_notes
+        handouts_out = []
+        for h in self.state.get("handouts", []):
+            vis = h.get("visibility", "hidden")
+            vis_ids = h.get("visible_player_ids") or []
+            is_visible = vis == "all" or (vis == "selected" and effective_player_id in vis_ids)
+            if not is_visible:
+                continue
+            hc = copy.deepcopy(h)
+            hc.pop("dm_notes", None)
+            handouts_out.append(hc)
+
+        # Filter Active Scene Spotlight (supports Pop-Out TV __table_display__ as well as players)
+        spotlight_out = None
+        raw_spot = self.state.get("active_spotlight")
+        if isinstance(raw_spot, dict):
+            s_target = raw_spot.get("target", "all")
+            s_pids = raw_spot.get("target_player_ids") or []
+            if effective_player_id == "__table_display__":
+                if s_target in ("all", "tv_only"):
+                    spotlight_out = copy.deepcopy(raw_spot)
+            elif s_target == "all" or (s_target == "selected" and effective_player_id in s_pids):
+                spotlight_out = copy.deepcopy(raw_spot)
+
+        # Filter Merchant Shops (players only see currently open shops)
+        shops_out = []
+        for sh in self.state.get("shops", []):
+            if not sh.get("is_open", False):
+                continue
+            shc = copy.deepcopy(sh)
+            filtered_stock = []
+            for st in shc.get("stock", []):
+                if st.get("hidden"):
+                    continue
+                stc = copy.deepcopy(st)
+                if stc.get("unidentified"):
+                    stc["description"] = "Mysterious item — inspect with the merchant or DM."
+                    stc["rarity"] = "Unknown"
+                filtered_stock.append(stc)
+            shc["stock"] = filtered_stock
+            shops_out.append(shc)
+
         return {
             "viewer": {
                 "role": "player",
@@ -804,6 +918,10 @@ class CampaignManager:
             "players": players_out,
             "shared_inventories": shared_out,
             "dm_threads": my_threads,
+            "roll_prompts": prompts_out,
+            "handouts": handouts_out,
+            "active_spotlight": spotlight_out,
+            "shops": shops_out,
             "initiative": {
                 "round": init_raw.get("round", 1),
                 "active_entry_id": visible_active_id,
@@ -2196,17 +2314,7 @@ class CampaignManager:
                 target_type = payload.get("target_type", "shared")  # "shared" | "player"
                 target_id = payload.get("target_id")
                 item_data = payload.get("item") or {}
-                item = {
-                    "id": new_id("itm"),
-                    "name": str(item_data.get("name") or "New Item").strip(),
-                    "qty": max(1, int(item_data.get("qty", 1) or 1)),
-                    "weight": max(0.0, float(item_data.get("weight", 0.0) or 0.0)),
-                    "category": str(item_data.get("category") or "Gear"),
-                    "rarity": str(item_data.get("rarity") or "Common"),
-                    "description": str(item_data.get("description") or ""),
-                    "unidentified": bool(item_data.get("unidentified", False)),
-                    "hidden": bool(item_data.get("hidden", False)) if is_dm else False,
-                }
+                item = normalize_item(item_data, keep_id=False, is_dm=is_dm)
                 if target_type == "shared":
                     inv = self.find_shared_inv(target_id)
                     if not inv:
@@ -2261,17 +2369,17 @@ class CampaignManager:
                         return {"ok": False, "error": "Only the DM can edit shared container items directly."}
                     if target_id != player_id:
                         return {"ok": False, "error": "You can only edit your own items."}
-                for it in items_list:
+                for idx_i, it in enumerate(items_list):
                     if it["id"] == item_id:
-                        for f in ("name", "qty", "weight", "category", "rarity", "description"):
+                        merged = copy.deepcopy(it)
+                        for f in ("name", "item_type", "qty", "weight", "value_gp", "category", "rarity", "description", "props", "equipped", "attuned"):
                             if f in updates:
-                                it[f] = updates[f]
+                                merged[f] = updates[f]
                         if is_dm:
                             for f in ("unidentified", "hidden"):
                                 if f in updates:
-                                    it[f] = bool(updates[f])
-                        it["qty"] = max(1, int(it.get("qty", 1) or 1))
-                        it["weight"] = max(0.0, float(it.get("weight", 0.0) or 0.0))
+                                    merged[f] = bool(updates[f])
+                        items_list[idx_i] = normalize_item(merged, keep_id=True, is_dm=is_dm)
                         break
                 self.save()
                 await self.broadcast_state()
@@ -3110,15 +3218,9 @@ class CampaignManager:
                 if not is_dm:
                     return {"ok": False, "error": "Only the DM can edit the Item Library."}
                 tid = payload.get("id") or new_id("it")
-                tpl = {
-                    "id": tid,
-                    "name": str(payload.get("name") or "Custom Item").strip(),
-                    "weight": max(0.0, float(payload.get("weight", 1.0) or 0.0)),
-                    "category": str(payload.get("category") or "Gear"),
-                    "rarity": str(payload.get("rarity") or "Common"),
-                    "description": str(payload.get("description") or ""),
-                    "unidentified": bool(payload.get("unidentified", False)),
-                }
+                tpl = normalize_item(payload, keep_id=False, is_dm=True)
+                tpl["id"] = tid
+                tpl["qty"] = 1
                 lst = self.state.setdefault("item_templates", [])
                 idx = next((i for i, it in enumerate(lst) if it["id"] == tid), None)
                 if idx is not None:
@@ -3145,17 +3247,9 @@ class CampaignManager:
                 if not tpl:
                     return {"ok": False, "error": "Item template not found."}
                 qty = max(1, int(payload.get("qty", 1) or 1))
-                item = {
-                    "id": new_id("itm"),
-                    "name": tpl["name"],
-                    "qty": qty,
-                    "weight": tpl["weight"],
-                    "category": tpl["category"],
-                    "rarity": tpl["rarity"],
-                    "description": tpl["description"],
-                    "unidentified": bool(tpl.get("unidentified", False)),
-                    "hidden": False,
-                }
+                item = normalize_item(tpl, keep_id=False, is_dm=True)
+                item["qty"] = qty
+                item["hidden"] = False
                 t_type = payload.get("target_type", "shared")
                 t_id = payload.get("target_id") or "bag_of_holding"
                 if t_type == "chest":
@@ -3698,6 +3792,1198 @@ class CampaignManager:
                         target_role="dm",
                     )
                     return {"ok": True, "message": msg}
+
+            # =========================================================
+            # TYPED ITEM INTEGRATION: EQUIP / USE / CHARGES
+            # =========================================================
+            if action == "toggle_equip_item":
+                target_pid = payload.get("player_id") or player_id
+                target_player = self.find_player(target_pid)
+                if not target_player:
+                    return {"ok": False, "error": "Player not found."}
+                if not is_dm and target_player["id"] != player_id:
+                    return {"ok": False, "error": "You can only equip your own items."}
+                if not is_dm and not target_player["permissions"].get("can_edit_sheet", True):
+                    return {"ok": False, "error": "Your character sheet is locked by the DM."}
+
+                item_id = str(payload.get("item_id") or "")
+                inv = target_player["sheet"].setdefault("inventory", [])
+                target_item = next((it for it in inv if it.get("id") == item_id), None)
+                if not target_item:
+                    return {"ok": False, "error": "Item not found in inventory."}
+
+                new_eq = bool(payload.get("equipped")) if "equipped" in payload else (not bool(target_item.get("equipped", False)))
+                itype = target_item.get("item_type") or ""
+
+                # Only one suit of armor or shield equipped at once
+                if new_eq and itype in ("armor", "shield"):
+                    for other in inv:
+                        if other.get("id") != item_id and other.get("item_type") == itype and other.get("equipped"):
+                            other["equipped"] = False
+
+                target_item["equipped"] = new_eq
+                if "attuned" in payload:
+                    target_item["attuned"] = bool(payload.get("attuned"))
+                elif not new_eq:
+                    target_item["attuned"] = False
+
+                sync_sheet = bool(payload.get("sync_sheet", True))
+                if sync_sheet:
+                    sheet = target_player["sheet"]
+                    # Sync weapon attack entry automatically
+                    if itype in ("sword", "melee_weapon", "ranged_weapon"):
+                        attacks = sheet.setdefault("attacks", [])
+                        atk_id = f"atk_itm_{target_item['id']}"
+                        attacks[:] = [a for a in attacks if a.get("id") != atk_id and a.get("source_item_id") != target_item["id"]]
+                        if new_eq:
+                            attacks.append(build_weapon_attack_from_item(sheet, target_item))
+                    # Sync AC automatically when armor/shield/AC wondrous item changes
+                    if itype in ("armor", "shield") or (itype == "wondrous" and int((target_item.get("props") or {}).get("ac_bonus", 0) or 0) != 0):
+                        calc_ac = compute_equipped_ac(sheet)
+                        if calc_ac is not None:
+                            sheet["ac"] = calc_ac
+
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "equipped": new_eq, "ac": target_player["sheet"].get("ac")}
+
+            if action == "use_item":
+                target_pid = payload.get("player_id") or player_id
+                target_player = self.find_player(target_pid)
+                if not target_player:
+                    return {"ok": False, "error": "Player not found."}
+                if not is_dm and target_player["id"] != player_id:
+                    return {"ok": False, "error": "You can only use your own items."}
+                if not is_dm and not target_player["permissions"].get("can_edit_sheet", True):
+                    return {"ok": False, "error": "Your inventory is locked by the DM."}
+
+                item_id = str(payload.get("item_id") or "")
+                mode = str(payload.get("mode") or "use")  # "use" | "spend_charge" | "recharge"
+                inv = target_player["sheet"].setdefault("inventory", [])
+                idx_item = next((i for i, it in enumerate(inv) if it.get("id") == item_id), None)
+                if idx_item is None:
+                    return {"ok": False, "error": "Item not found."}
+                it = inv[idx_item]
+                props = it.setdefault("props", {})
+                actor_name = target_player["sheet"].get("character_name") or target_player["name"]
+                sheet = target_player["sheet"]
+
+                if mode == "recharge":
+                    mc = int(props.get("max_charges", 0) or 0)
+                    if mc <= 0:
+                        return {"ok": False, "error": "This item does not have charges."}
+                    amt = int(payload.get("amount", 0) or 0)
+                    cur_c = int(props.get("charges", 0) or 0)
+                    props["charges"] = mc if amt <= 0 else min(mc, cur_c + amt)
+                    self.save()
+                    await self.broadcast_state()
+                    return {"ok": True, "charges": props["charges"]}
+
+                if mode == "spend_charge" or (int(props.get("max_charges", 0) or 0) > 0 and it.get("item_type") in ("wand_staff", "wondrous")):
+                    mc = int(props.get("max_charges", 0) or 0)
+                    cur_c = int(props.get("charges", mc) or 0)
+                    spend = max(1, int(payload.get("amount", 1) or 1))
+                    if cur_c < spend:
+                        return {"ok": False, "error": f"Not enough charges ({cur_c}/{mc} remaining)."}
+                    props["charges"] = cur_c - spend
+                    self._append_roll(
+                        actor_name=actor_name,
+                        actor_role="player" if not is_dm else "dm",
+                        label=f"Used {it['name']}",
+                        expression=f"-{spend} charge ({props['charges']}/{mc} left)",
+                        result=props["charges"],
+                        details=it.get("description") or "Expended magical charge.",
+                        source="digital",
+                    )
+                    self.save()
+                    await self.broadcast_state()
+                    return {"ok": True, "charges": props["charges"]}
+
+                # Consumable / Potion / Scroll / Tool with uses
+                roll_info = None
+                healed = 0
+                effect_dice = str(props.get("effect_dice") or "").strip()
+                if effect_dice:
+                    try:
+                        roll_info = parse_and_roll_dice(effect_dice)
+                    except ValueError:
+                        roll_info = None
+
+                if it.get("item_type") == "potion" and str(props.get("effect_kind") or "").lower() == "healing" and roll_info:
+                    healed = max(0, int(roll_info["total"]))
+                    max_hp = max(1, int(sheet.get("max_hp", 1) or 1))
+                    sheet["hp"] = min(max_hp, int(sheet.get("hp", 0) or 0) + healed)
+                    for tok in self.state["tokens"]:
+                        if tok.get("owner_player_id") == target_player["id"]:
+                            tok["hp"] = sheet["hp"]
+
+                # Decrement uses or qty
+                max_uses = int(props.get("max_uses", 0) or 0)
+                if max_uses > 1:
+                    cur_u = int(props.get("uses", max_uses) or 0)
+                    if cur_u <= 1:
+                        if int(it.get("qty", 1) or 1) > 1:
+                            it["qty"] = int(it["qty"]) - 1
+                            props["uses"] = max_uses
+                        else:
+                            inv.pop(idx_item)
+                    else:
+                        props["uses"] = cur_u - 1
+                else:
+                    if int(it.get("qty", 1) or 1) > 1:
+                        it["qty"] = int(it["qty"]) - 1
+                    else:
+                        inv.pop(idx_item)
+
+                if roll_info:
+                    detail_txt = f"{roll_info['details']}" + (f" (Healed +{healed} HP -> {sheet['hp']}/{sheet['max_hp']})" if healed > 0 else "")
+                    self._append_roll(
+                        actor_name=actor_name,
+                        actor_role="player" if not is_dm else "dm",
+                        label=f"Used {it['name']}",
+                        expression=roll_info["expression"],
+                        result=roll_info["total"],
+                        details=detail_txt,
+                        source="digital",
+                    )
+                else:
+                    self._append_roll(
+                        actor_name=actor_name,
+                        actor_role="player" if not is_dm else "dm",
+                        label=f"Used {it['name']}",
+                        expression="Consumable",
+                        result=1,
+                        details=it.get("description") or "Item used.",
+                        source="digital",
+                    )
+
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "healed": healed, "roll": roll_info}
+
+            # =========================================================
+            # FEATURE 1: GROUP ROLL PROMPTS & BLIND ROLLS
+            # =========================================================
+            if action == "create_roll_prompt":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can call a group roll."}
+                kind = str(payload.get("kind") or "skill")  # "save" | "skill" | "ability" | "custom"
+                key = str(payload.get("key") or "perception").strip().lower()
+                label = str(payload.get("label") or "").strip()
+                if not label:
+                    if kind == "save":
+                        label = f"{key.upper()} Saving Throw"
+                    elif kind == "ability":
+                        label = f"{key.upper()} Ability Check"
+                    elif kind == "skill":
+                        sk_lbl = next((lbl for k, lbl, _ab in SKILL_LIST if k == key), key.title())
+                        label = f"{sk_lbl} Check"
+                    else:
+                        label = "Group Roll"
+
+                raw_dc = payload.get("dc")
+                dc = None
+                if raw_dc not in (None, ""):
+                    try:
+                        dc = max(1, min(40, int(raw_dc)))
+                    except (ValueError, TypeError):
+                        dc = None
+
+                raw_targets = payload.get("target_player_ids")
+                if isinstance(raw_targets, list) and len(raw_targets) > 0:
+                    valid_ids = {p["id"] for p in self.state["players"]}
+                    target_pids = [str(pid) for pid in raw_targets if str(pid) in valid_ids]
+                else:
+                    target_pids = [p["id"] for p in self.state["players"]]
+
+                prompt = {
+                    "id": new_id("prp"),
+                    "kind": kind,
+                    "key": key,
+                    "label": label[:80],
+                    "dc": dc,
+                    "blind": bool(payload.get("blind", False)),
+                    "target_player_ids": target_pids,
+                    "damage_expr": str(payload.get("damage_expr") or "").strip()[:40],
+                    "half_on_save": bool(payload.get("half_on_save", True)),
+                    "condition_on_fail": str(payload.get("condition_on_fail") or "").strip()[:40],
+                    "note": str(payload.get("note") or "").strip()[:200],
+                    "active": True,
+                    "responses": {},
+                    "outcomes_applied": False,
+                    "applied_summary": "",
+                    "created_at": now_ts(),
+                }
+                prompts = self.state.setdefault("roll_prompts", [])
+                prompts.append(prompt)
+                if len(prompts) > 25:
+                    self.state["roll_prompts"] = prompts[-25:]
+
+                self.save()
+                await self.broadcast_state()
+                for pid_t in target_pids:
+                    await self.send_toast(
+                        f"DM Roll Call: {prompt['label']}" + (" (Secret Blind Roll)" if prompt["blind"] else ""),
+                        level="info",
+                        target_player_id=pid_t,
+                    )
+                return {"ok": True, "prompt": prompt}
+
+            if action == "respond_roll_prompt":
+                prompt_id = str(payload.get("prompt_id") or "")
+                prompt = next((p for p in self.state.get("roll_prompts", []) if p["id"] == prompt_id), None)
+                if not prompt:
+                    return {"ok": False, "error": "Roll prompt not found."}
+                if not prompt.get("active", True) and not is_dm:
+                    return {"ok": False, "error": "This roll call is already closed."}
+
+                target_pid = str(payload.get("player_id") or "") if is_dm else player_id
+                target_player = self.find_player(target_pid)
+                if not target_player:
+                    return {"ok": False, "error": "Player not found."}
+                targets = prompt.get("target_player_ids") or []
+                if targets and target_player["id"] not in targets and not is_dm:
+                    return {"ok": False, "error": "You were not targeted by this roll call."}
+
+                sheet = target_player.get("sheet") or {}
+                char_name = sheet.get("character_name") or target_player["name"]
+                kind = prompt.get("kind", "skill")
+                key = prompt.get("key", "perception")
+                if kind == "save":
+                    mod = compute_save_mod(sheet, key)
+                elif kind == "ability":
+                    mod = compute_ability_mod(sheet, key)
+                elif kind == "skill":
+                    mod = compute_skill_mod(sheet, key)
+                else:
+                    mod = int(payload.get("custom_mod", 0) or 0)
+
+                source = str(payload.get("source") or "digital")
+                mode = str(payload.get("mode") or "normal").lower()  # "normal" | "adv" | "dis"
+
+                if source == "physical":
+                    try:
+                        raw_val = int(payload.get("raw_value"))
+                    except (ValueError, TypeError):
+                        return {"ok": False, "error": "Enter a valid number for your physical roll."}
+                    phys_mode = str(payload.get("physical_mode") or "total")
+                    if phys_mode == "raw_d20":
+                        d20 = raw_val
+                        total = d20 + mod
+                        mod_disp = f"{mod:+d}" if mod else ""
+                        details = f"Physical d20 ({d20}){mod_disp} = {total}"
+                        rolls_arr = [d20]
+                    else:
+                        d20 = None
+                        total = raw_val
+                        details = f"Physical total: {total}"
+                        rolls_arr = []
+                    expr_str = "Physical Dice"
+                else:
+                    mod_disp = f"{mod:+d}" if mod else ""
+                    if mode in ("adv", "dis"):
+                        r1, r2 = random.randint(1, 20), random.randint(1, 20)
+                        d20 = max(r1, r2) if mode == "adv" else min(r1, r2)
+                        rolls_arr = [r1, r2]
+                        tag = "Adv" if mode == "adv" else "Dis"
+                        total = d20 + mod
+                        expr_str = f"1d20{mod_disp} ({tag})"
+                        details = f"[{r1}, {r2}] -> {d20}{mod_disp}"
+                    else:
+                        d20 = random.randint(1, 20)
+                        rolls_arr = [d20]
+                        total = d20 + mod
+                        expr_str = f"1d20{mod_disp}"
+                        details = f"[{d20}]{mod_disp}"
+
+                dc = prompt.get("dc")
+                passed = (total >= dc) if dc is not None else None
+                resp = {
+                    "player_id": target_player["id"],
+                    "player_name": char_name,
+                    "source": source,
+                    "mode": mode,
+                    "d20": d20,
+                    "rolls": rolls_arr,
+                    "modifier": mod,
+                    "total": total,
+                    "passed": passed,
+                    "details": details,
+                    "blind": bool(prompt.get("blind", False)),
+                    "timestamp": now_ts(),
+                }
+                prompt.setdefault("responses", {})[target_player["id"]] = resp
+
+                self._append_roll(
+                    actor_name=char_name,
+                    actor_role="player",
+                    label=f"{prompt['label']}" + (" (Blind)" if prompt.get("blind") else ""),
+                    expression=expr_str,
+                    result=total,
+                    details=details + (f" vs DC {dc} ({'PASS' if passed else 'FAIL'})" if (dc is not None and prompt.get("blind")) else ""),
+                    source=source,
+                    secret_dm=bool(prompt.get("blind", False)),
+                )
+
+                self.save()
+                await self.broadcast_state()
+                if prompt.get("blind"):
+                    await self.send_toast(
+                        f"Blind Roll · {char_name}: {total} ({details})" + (f" — {'PASS' if passed else 'FAIL'} vs DC {dc}" if dc is not None else ""),
+                        level="info",
+                        target_role="dm",
+                    )
+                    return {"ok": True, "blind": True}
+                return {"ok": True, "blind": False, "response": resp}
+
+            if action == "apply_roll_prompt_outcomes":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can apply roll outcomes."}
+                prompt_id = str(payload.get("prompt_id") or "")
+                prompt = next((p for p in self.state.get("roll_prompts", []) if p["id"] == prompt_id), None)
+                if not prompt:
+                    return {"ok": False, "error": "Roll prompt not found."}
+
+                apply_damage = bool(payload.get("apply_damage", True))
+                apply_condition = bool(payload.get("apply_condition", True))
+                scope = str(payload.get("scope") or "failed_and_half")  # "failed_and_half" | "failed_only" | "all" | "single"
+                single_pid = payload.get("target_player_id")
+                dmg_override = payload.get("damage_override")
+                dmg_expr = str(payload.get("damage_expr") or prompt.get("damage_expr") or "").strip()
+                half_on_save = bool(payload.get("half_on_save", prompt.get("half_on_save", True)))
+                cond_name = str(payload.get("condition_on_fail") or prompt.get("condition_on_fail") or "").strip()
+
+                base_dmg = 0
+                dmg_detail = ""
+                if apply_damage:
+                    if dmg_override not in (None, ""):
+                        try:
+                            base_dmg = max(0, int(dmg_override))
+                            dmg_detail = f"{base_dmg} dmg"
+                        except (ValueError, TypeError):
+                            base_dmg = 0
+                    elif dmg_expr:
+                        # Extract leading dice expression e.g. '8d6 fire' -> '8d6'
+                        m_d = re.match(r"^\s*(\d*d\d+(?:\s*[+-]\s*\d+)?)", dmg_expr, re.IGNORECASE)
+                        if m_d:
+                            try:
+                                r_d = parse_and_roll_dice(m_d.group(1))
+                                base_dmg = max(0, int(r_d["total"]))
+                                dmg_detail = f"{base_dmg} ({dmg_expr}: {r_d['details']})"
+                            except ValueError:
+                                base_dmg = 0
+                        else:
+                            try:
+                                base_dmg = max(0, int(dmg_expr))
+                                dmg_detail = f"{base_dmg} dmg"
+                            except ValueError:
+                                base_dmg = 0
+
+                affected_notes: list[str] = []
+                responses = prompt.get("responses") or {}
+                for pid_t in (prompt.get("target_player_ids") or []):
+                    if scope == "single" and pid_t != single_pid:
+                        continue
+                    pl = self.find_player(pid_t)
+                    if not pl:
+                        continue
+                    resp = responses.get(pid_t)
+                    passed = resp.get("passed") if resp else False
+                    char_name = pl["sheet"].get("character_name") or pl["name"]
+
+                    dmg_to_take = 0
+                    give_cond = False
+                    if scope == "all":
+                        dmg_to_take = base_dmg
+                        give_cond = bool(cond_name)
+                    elif scope == "single":
+                        dmg_to_take = (base_dmg // 2) if (passed and half_on_save) else base_dmg
+                        give_cond = bool(cond_name) and not passed
+                    elif scope == "failed_only":
+                        if not passed:
+                            dmg_to_take = base_dmg
+                            give_cond = bool(cond_name)
+                    else:  # "failed_and_half"
+                        if not passed:
+                            dmg_to_take = base_dmg
+                            give_cond = bool(cond_name)
+                        elif half_on_save and base_dmg > 0:
+                            dmg_to_take = base_dmg // 2
+
+                    applied_bits: list[str] = []
+                    if apply_damage and dmg_to_take > 0:
+                        sh = pl["sheet"]
+                        temp = max(0, int(sh.get("temp_hp", 0) or 0))
+                        rem_dmg = dmg_to_take
+                        if temp > 0:
+                            absorbed = min(temp, rem_dmg)
+                            sh["temp_hp"] = temp - absorbed
+                            rem_dmg -= absorbed
+                        sh["hp"] = max(0, int(sh.get("hp", 0) or 0) - rem_dmg)
+                        for tok in self.state["tokens"]:
+                            if tok.get("owner_player_id") == pl["id"]:
+                                tok["hp"] = sh["hp"]
+                                tok["temp_hp"] = sh["temp_hp"]
+                        applied_bits.append(f"-{dmg_to_take} HP")
+
+                    if apply_condition and give_cond and cond_name:
+                        conds = pl["sheet"].setdefault("conditions", [])
+                        if cond_name not in conds:
+                            conds.append(cond_name)
+                        for tok in self.state["tokens"]:
+                            if tok.get("owner_player_id") == pl["id"]:
+                                t_conds = tok.setdefault("conditions", [])
+                                if cond_name not in t_conds:
+                                    t_conds.append(cond_name)
+                        applied_bits.append(f"+{cond_name}")
+
+                    if applied_bits:
+                        affected_notes.append(f"{char_name} ({', '.join(applied_bits)})")
+
+                summary = (f"Rolled {dmg_detail} · " if dmg_detail else "") + (", ".join(affected_notes) if affected_notes else "No targets affected")
+                prompt["outcomes_applied"] = True
+                prompt["applied_summary"] = summary
+                if apply_damage and base_dmg > 0:
+                    self._append_roll(
+                        actor_name="Dungeon Master",
+                        actor_role="dm",
+                        label=f"{prompt['label']} Outcomes",
+                        expression=dmg_expr or str(base_dmg),
+                        result=base_dmg,
+                        details=summary,
+                        source="digital",
+                    )
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "summary": summary, "base_damage": base_dmg}
+
+            if action == "close_roll_prompt":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can close roll calls."}
+                pid_pr = str(payload.get("prompt_id") or "")
+                for pr in self.state.get("roll_prompts", []):
+                    if pr["id"] == pid_pr:
+                        pr["active"] = bool(payload.get("active", False))
+                        break
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "delete_roll_prompt":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can delete roll calls."}
+                pid_pr = str(payload.get("prompt_id") or "")
+                self.state["roll_prompts"] = [p for p in self.state.get("roll_prompts", []) if p["id"] != pid_pr]
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            # =========================================================
+            # FEATURE 2: SAVED ENCOUNTER PACKS + 1-CLICK DEPLOY
+            # =========================================================
+            if action == "save_encounter_pack":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can manage Encounter Packs."}
+                pack_id = str(payload.get("id") or "") or new_id("enc")
+                raw_entries = payload.get("entries") or []
+                clean_entries = []
+                for e in raw_entries:
+                    if not isinstance(e, dict):
+                        continue
+                    clean_entries.append(
+                        {
+                            "id": str(e.get("id") or new_id("ee")),
+                            "name": str(e.get("name") or "Monster").strip()[:80],
+                            "cr": str(e.get("cr") or "1/4").strip()[:10],
+                            "size": str(e.get("size") or "medium"),
+                            "hp": max(1, int(e.get("hp", 15) or 15)),
+                            "ac": max(1, int(e.get("ac", 12) or 12)),
+                            "speed": str(e.get("speed") or "30 ft"),
+                            "creature_type": str(e.get("creature_type") or ""),
+                            "abilities": copy.deepcopy(e.get("abilities") or {"str": 10, "dex": 10, "con": 10, "int": 10, "wis": 10, "cha": 10}),
+                            "attacks": copy.deepcopy(e.get("attacks") or []),
+                            "traits": str(e.get("traits") or ""),
+                            "notes": str(e.get("notes") or ""),
+                            "qty": max(1, min(20, int(e.get("qty", 1) or 1))),
+                            "hidden": bool(e.get("hidden", payload.get("default_hidden", False))),
+                            "x": e.get("x"),
+                            "y": e.get("y"),
+                            "faction": "ally" if e.get("faction") == "ally" else "enemy",
+                        }
+                    )
+                pack = {
+                    "id": pack_id,
+                    "name": str(payload.get("name") or "Untitled Encounter").strip()[:80],
+                    "description": str(payload.get("description") or "").strip()[:300],
+                    "map_id": payload.get("map_id") or None,
+                    "default_hidden": bool(payload.get("default_hidden", False)),
+                    "entries": clean_entries,
+                    "created_at": payload.get("created_at") or now_ts(),
+                }
+                packs = self.state.setdefault("encounter_packs", [])
+                idx = next((i for i, p in enumerate(packs) if p["id"] == pack_id), None)
+                if idx is not None:
+                    packs[idx] = pack
+                else:
+                    packs.append(pack)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "pack": pack}
+
+            if action == "capture_map_encounter_pack":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can capture map encounters."}
+                map_id = payload.get("map_id") or self.state["active_map_id"]
+                m = self.find_map(map_id)
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                enemies = [t for t in self.state["tokens"] if t["map_id"] == map_id and t.get("faction") == "enemy"]
+                if not enemies:
+                    return {"ok": False, "error": "No enemies currently on this map to capture."}
+                entries = []
+                for t in enemies:
+                    entries.append(
+                        {
+                            "id": new_id("ee"),
+                            "name": t["name"],
+                            "cr": str(t.get("cr") or "1/4"),
+                            "size": t.get("size") or "medium",
+                            "hp": max(1, int(t.get("max_hp") or t.get("hp") or 15)),
+                            "ac": max(1, int(t.get("ac") or 12)),
+                            "speed": str(t.get("speed") or "30 ft"),
+                            "creature_type": str(t.get("creature_type") or ""),
+                            "abilities": copy.deepcopy(t.get("abilities") or {"str": 10, "dex": 10, "con": 10, "int": 10, "wis": 10, "cha": 10}),
+                            "attacks": copy.deepcopy(t.get("attacks") or []),
+                            "traits": str(t.get("traits") or ""),
+                            "notes": str(t.get("notes") or ""),
+                            "qty": 1,
+                            "hidden": bool(t.get("hidden", False)),
+                            "x": round(float(t.get("x", 400)), 1),
+                            "y": round(float(t.get("y", 300)), 1),
+                            "faction": "enemy",
+                        }
+                    )
+                pack = {
+                    "id": new_id("enc"),
+                    "name": str(payload.get("name") or f"{m['name']} Encounter").strip()[:80],
+                    "description": str(payload.get("description") or f"Captured {len(entries)} enemies from {m['name']}.").strip()[:300],
+                    "map_id": map_id,
+                    "default_hidden": all(e["hidden"] for e in entries),
+                    "entries": entries,
+                    "created_at": now_ts(),
+                }
+                self.state.setdefault("encounter_packs", []).append(pack)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "pack": pack}
+
+            if action == "delete_encounter_pack":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can delete Encounter Packs."}
+                pid_e = str(payload.get("pack_id") or "")
+                self.state["encounter_packs"] = [p for p in self.state.get("encounter_packs", []) if p["id"] != pid_e]
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "deploy_encounter_pack":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can deploy Encounter Packs."}
+                pack_id = str(payload.get("pack_id") or "")
+                pack = next((p for p in self.state.get("encounter_packs", []) if p["id"] == pack_id), None)
+                if not pack:
+                    return {"ok": False, "error": "Encounter pack not found."}
+
+                target_map_id = payload.get("map_id") or (pack.get("map_id") if payload.get("switch_to_linked_map") else None) or self.state["active_map_id"]
+                t_map = self.find_map(target_map_id) or self.find_map(self.state["active_map_id"])
+                if not t_map:
+                    return {"ok": False, "error": "Target map not found."}
+                if payload.get("switch_to_linked_map") and t_map["id"] != self.state["active_map_id"]:
+                    self.state["active_map_id"] = t_map["id"]
+                    self.ensure_player_tokens_on_map(t_map["id"])
+
+                grid = int(t_map.get("grid_size") or 64)
+                w, h = int(t_map.get("width") or 1344), int(t_map.get("height") or 756)
+                override_hidden = payload.get("override_hidden", None)
+                auto_roll_init = bool(payload.get("auto_roll_initiative", False))
+
+                spawned_tokens: list[dict[str, Any]] = []
+                spawn_idx = 0
+                for entry in pack.get("entries", []):
+                    qty = max(1, min(20, int(entry.get("qty", 1) or 1)))
+                    base_x = entry.get("x")
+                    base_y = entry.get("y")
+                    for copy_i in range(qty):
+                        tok_name = f"{entry['name']} {copy_i + 1}" if qty > 1 else entry["name"]
+                        if base_x is not None and base_y is not None:
+                            tx = max(grid, min(w - grid, float(base_x) + (copy_i % 3) * (grid * 0.85)))
+                            ty = max(grid, min(h - grid, float(base_y) + (copy_i // 3) * (grid * 0.85)))
+                        else:
+                            col = spawn_idx % 4
+                            row = spawn_idx // 4
+                            tx = max(grid, min(w - grid, w * 0.52 + (col - 1.5) * grid * 1.15))
+                            ty = max(grid, min(h - grid, h * 0.36 + row * grid * 1.15))
+                        is_hid = bool(override_hidden) if override_hidden is not None else bool(entry.get("hidden", pack.get("default_hidden", False)))
+                        faction = "ally" if entry.get("faction") == "ally" else "enemy"
+                        tok = {
+                            "id": new_id("tok"),
+                            "map_id": t_map["id"],
+                            "name": tok_name,
+                            "faction": faction,
+                            "owner_player_id": None,
+                            "size": entry.get("size") or "medium",
+                            "x": round(tx, 1),
+                            "y": round(ty, 1),
+                            "hp": max(1, int(entry.get("hp", 15) or 15)),
+                            "max_hp": max(1, int(entry.get("hp", 15) or 15)),
+                            "temp_hp": 0,
+                            "ac": max(1, int(entry.get("ac", 12) or 12)),
+                            "cr": str(entry.get("cr") or ""),
+                            "speed": str(entry.get("speed") or "30 ft"),
+                            "creature_type": str(entry.get("creature_type") or ""),
+                            "abilities": copy.deepcopy(entry.get("abilities") or {"str": 10, "dex": 10, "con": 10, "int": 10, "wis": 10, "cha": 10}),
+                            "attacks": copy.deepcopy(entry.get("attacks") or []),
+                            "traits": str(entry.get("traits") or ""),
+                            "hidden": is_hid,
+                            "conditions": [],
+                            "color": "#2563eb" if faction == "ally" else "#dc2626",
+                            "notes": str(entry.get("notes") or ""),
+                        }
+                        self.state["tokens"].append(tok)
+                        spawned_tokens.append(tok)
+                        spawn_idx += 1
+
+                if auto_roll_init and spawned_tokens:
+                    self.state["settings"]["initiative_enabled"] = True
+                    init = self.state["initiative"]
+                    entries_list = init.setdefault("entries", [])
+                    for tok in spawned_tokens:
+                        dex_score = int((tok.get("abilities") or {}).get("dex", 10) or 10)
+                        dex_mod = (dex_score - 10) // 2
+                        roll_val = random.randint(1, 20) + dex_mod
+                        entries_list.append(
+                            {
+                                "id": new_id("ini"),
+                                "name": tok["name"],
+                                "faction": tok["faction"],
+                                "token_id": tok["id"],
+                                "player_id": None,
+                                "value": roll_val,
+                                "source": "digital",
+                                "hidden": bool(tok.get("hidden", False)),
+                                "note": f"1d20{dex_mod:+d}",
+                            }
+                        )
+                    entries_list.sort(key=lambda e: (-int(e.get("value", 0)), str(e.get("name", ""))))
+
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "spawned_count": len(spawned_tokens), "tokens": spawned_tokens}
+
+            # =========================================================
+            # FEATURE 3A & 3B: HANDOUTS, SCENE SPOTLIGHT & PARTY CODEX
+            # =========================================================
+            if action == "save_handout":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can create or edit handouts."}
+                hid = str(payload.get("id") or "") or new_id("hnd")
+                existing = next((h for h in self.state.get("handouts", []) if h["id"] == hid), None)
+                vis = str(payload.get("visibility") or (existing.get("visibility") if existing else "hidden"))
+                if vis not in ("hidden", "all", "selected"):
+                    vis = "hidden"
+                vis_pids = [str(x) for x in (payload.get("visible_player_ids") or [])] if vis == "selected" else []
+                handout = {
+                    "id": hid,
+                    "title": str(payload.get("title") or "Untitled Handout").strip()[:100],
+                    "category": str(payload.get("category") or "Lore")[:30],
+                    "image_url": str(payload.get("image_url") or "").strip()[:300],
+                    "summary": str(payload.get("summary") or "").strip()[:240],
+                    "body": str(payload.get("body") or "").strip(),
+                    "dm_notes": str(payload.get("dm_notes") or "").strip(),
+                    "shared_notes": str(payload.get("shared_notes") if "shared_notes" in payload else (existing.get("shared_notes", "") if existing else "")).strip(),
+                    "visibility": vis,
+                    "visible_player_ids": vis_pids,
+                    "revealed_at": (existing.get("revealed_at") if existing else None) or (now_ts() if vis != "hidden" else None),
+                    "created_at": existing.get("created_at") if existing else now_ts(),
+                }
+                lst = self.state.setdefault("handouts", [])
+                idx = next((i for i, h in enumerate(lst) if h["id"] == hid), None)
+                if idx is not None:
+                    lst[idx] = handout
+                else:
+                    lst.insert(0, handout)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "handout": handout}
+
+            if action == "delete_handout":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can delete handouts."}
+                hid = str(payload.get("handout_id") or "")
+                self.state["handouts"] = [h for h in self.state.get("handouts", []) if h["id"] != hid]
+                if (self.state.get("active_spotlight") or {}).get("handout_id") == hid:
+                    self.state["active_spotlight"] = None
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "set_handout_visibility":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can change handout visibility."}
+                hid = str(payload.get("handout_id") or "")
+                h = next((x for x in self.state.get("handouts", []) if x["id"] == hid), None)
+                if not h:
+                    return {"ok": False, "error": "Handout not found."}
+                vis = str(payload.get("visibility") or "hidden")
+                if vis not in ("hidden", "all", "selected"):
+                    vis = "hidden"
+                h["visibility"] = vis
+                h["visible_player_ids"] = [str(x) for x in (payload.get("visible_player_ids") or [])] if vis == "selected" else []
+                if vis != "hidden" and not h.get("revealed_at"):
+                    h["revealed_at"] = now_ts()
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "handout": h}
+
+            if action == "push_spotlight":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can spotlight scenes or handouts."}
+                hid = payload.get("handout_id")
+                target = str(payload.get("target") or "all")  # "all" | "selected" | "tv_only"
+                if target not in ("all", "selected", "tv_only"):
+                    target = "all"
+                target_pids = [str(x) for x in (payload.get("target_player_ids") or [])] if target == "selected" else []
+
+                h = next((x for x in self.state.get("handouts", []) if x["id"] == hid), None) if hid else None
+                if h:
+                    # Auto-reveal handout to targeted players so it archives in their Party Codex!
+                    if target == "all":
+                        h["visibility"] = "all"
+                        h["revealed_at"] = h.get("revealed_at") or now_ts()
+                    elif target == "selected" and target_pids:
+                        if h.get("visibility") != "all":
+                            h["visibility"] = "selected"
+                            existing_ids = set(h.get("visible_player_ids") or [])
+                            h["visible_player_ids"] = list(existing_ids | set(target_pids))
+                            h["revealed_at"] = h.get("revealed_at") or now_ts()
+                    spotlight = {
+                        "id": new_id("spt"),
+                        "handout_id": h["id"],
+                        "title": h["title"],
+                        "category": h.get("category", "Lore"),
+                        "image_url": h.get("image_url", ""),
+                        "summary": h.get("summary", ""),
+                        "body": h.get("body", ""),
+                        "target": target,
+                        "target_player_ids": target_pids,
+                        "pushed_at": now_ts(),
+                    }
+                else:
+                    spotlight = {
+                        "id": new_id("spt"),
+                        "handout_id": None,
+                        "title": str(payload.get("title") or "Scene Spotlight").strip()[:100],
+                        "category": str(payload.get("category") or "Scene")[:30],
+                        "image_url": str(payload.get("image_url") or "").strip()[:300],
+                        "summary": str(payload.get("summary") or "").strip()[:240],
+                        "body": str(payload.get("body") or "").strip(),
+                        "target": target,
+                        "target_player_ids": target_pids,
+                        "pushed_at": now_ts(),
+                    }
+
+                self.state["active_spotlight"] = spotlight
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "spotlight": spotlight}
+
+            if action == "clear_spotlight":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can clear the active spotlight."}
+                self.state["active_spotlight"] = None
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "update_codex_notes":
+                hid = payload.get("handout_id")
+                if hid:
+                    h = next((x for x in self.state.get("handouts", []) if x["id"] == hid), None)
+                    if not h:
+                        return {"ok": False, "error": "Codex entry not found."}
+                    if not is_dm:
+                        vis = h.get("visibility", "hidden")
+                        if not (vis == "all" or (vis == "selected" and player_id in (h.get("visible_player_ids") or []))):
+                            return {"ok": False, "error": "You cannot edit a hidden codex entry."}
+                    h["shared_notes"] = str(payload.get("shared_notes") or "").strip()[:3000]
+                    self.save()
+                    await self.broadcast_state()
+                    return {"ok": True, "handout": h}
+                else:
+                    # Allow players or DM to add a new shared Party Journal Note
+                    author = "Dungeon Master"
+                    if not is_dm:
+                        me = self.find_player(player_id)
+                        author = (me["sheet"].get("character_name") or me["name"]) if me else "Player"
+                    note_entry = {
+                        "id": new_id("hnd"),
+                        "title": str(payload.get("title") or "Party Note").strip()[:100],
+                        "category": str(payload.get("category") or "Lore")[:30],
+                        "image_url": "",
+                        "summary": f"Party journal note by {author}",
+                        "body": str(payload.get("body") or "").strip()[:3000],
+                        "dm_notes": "",
+                        "shared_notes": "",
+                        "visibility": "all",
+                        "visible_player_ids": [],
+                        "revealed_at": now_ts(),
+                        "created_at": now_ts(),
+                    }
+                    self.state.setdefault("handouts", []).insert(0, note_entry)
+                    self.save()
+                    await self.broadcast_state()
+                    return {"ok": True, "handout": note_entry}
+
+            # =========================================================
+            # FEATURE 3C: MERCHANT / SHOPFRONT MODE & PARTY GOLD SPLITTER
+            # =========================================================
+            if action == "save_shop":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can manage merchant shops."}
+                sid = str(payload.get("id") or "") or new_id("shop")
+                existing = next((s for s in self.state.get("shops", []) if s["id"] == sid), None)
+                shop = {
+                    "id": sid,
+                    "name": str(payload.get("name") or (existing["name"] if existing else "Town Merchant")).strip()[:80],
+                    "keeper_name": str(payload.get("keeper_name") if "keeper_name" in payload else (existing.get("keeper_name", "") if existing else "")).strip()[:80],
+                    "description": str(payload.get("description") if "description" in payload else (existing.get("description", "") if existing else "")).strip()[:300],
+                    "is_open": bool(payload.get("is_open")) if "is_open" in payload else bool(existing.get("is_open", False) if existing else False),
+                    "price_multiplier": max(0.1, min(5.0, round(float(payload.get("price_multiplier", existing.get("price_multiplier", 1.0) if existing else 1.0) or 1.0), 2))),
+                    "buyback_rate": max(0.0, min(1.0, round(float(payload.get("buyback_rate", existing.get("buyback_rate", 0.5) if existing else 0.5) or 0.5), 2))),
+                    "require_approval": bool(payload.get("require_approval")) if "require_approval" in payload else bool(existing.get("require_approval", False) if existing else False),
+                    "allow_player_selling": bool(payload.get("allow_player_selling")) if "allow_player_selling" in payload else bool(existing.get("allow_player_selling", True) if existing else True),
+                    "stock": copy.deepcopy(existing.get("stock", [])) if existing else [],
+                }
+                shops = self.state.setdefault("shops", [])
+                idx = next((i for i, s in enumerate(shops) if s["id"] == sid), None)
+                if idx is not None:
+                    shops[idx] = shop
+                else:
+                    shops.append(shop)
+                self.save()
+                await self.broadcast_state()
+                if "is_open" in payload and shop["is_open"] and (not existing or not existing.get("is_open")):
+                    await self.send_toast(f"Merchant Open: {shop['name']} is now open for trading!", level="success", target_role="player")
+                return {"ok": True, "shop": shop}
+
+            if action == "delete_shop":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can delete shops."}
+                sid = str(payload.get("shop_id") or "")
+                self.state["shops"] = [s for s in self.state.get("shops", []) if s["id"] != sid]
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "shop_add_stock":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can stock merchant shops."}
+                sid = str(payload.get("shop_id") or "")
+                shop = next((s for s in self.state.get("shops", []) if s["id"] == sid), None)
+                if not shop:
+                    return {"ok": False, "error": "Shop not found."}
+                item_payload = payload.get("item") or payload
+                norm = normalize_item(item_payload, keep_id=False, is_dm=True)
+                norm["id"] = new_id("stk")
+                price_gp = parse_cost_to_gp(payload.get("price_gp", item_payload.get("price_gp", norm.get("value_gp", 10.0))))
+                norm["value_gp"] = price_gp
+                norm["price_gp"] = price_gp
+                raw_sq = payload.get("stock_qty", item_payload.get("stock_qty", 1))
+                try:
+                    sq = int(raw_sq)
+                except (ValueError, TypeError):
+                    sq = 1
+                norm["stock_qty"] = -1 if sq < 0 else max(0, sq)
+                shop.setdefault("stock", []).append(norm)
+
+                # Optionally also save to DM Custom Item Library
+                if payload.get("save_to_library"):
+                    tpl = normalize_item(norm, keep_id=False, is_dm=True)
+                    tpl["id"] = new_id("it")
+                    tpl["qty"] = 1
+                    self.state.setdefault("item_templates", []).append(tpl)
+
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "stock_item": norm}
+
+            if action == "shop_update_stock":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can update shop stock."}
+                sid = str(payload.get("shop_id") or "")
+                stock_id = str(payload.get("stock_id") or "")
+                shop = next((s for s in self.state.get("shops", []) if s["id"] == sid), None)
+                if not shop:
+                    return {"ok": False, "error": "Shop not found."}
+                updates = payload.get("updates") or payload
+                for idx_s, st in enumerate(shop.get("stock", [])):
+                    if st["id"] == stock_id:
+                        merged = copy.deepcopy(st)
+                        for k in ("name", "item_type", "weight", "value_gp", "category", "rarity", "description", "props", "unidentified", "hidden"):
+                            if k in updates:
+                                merged[k] = updates[k]
+                        norm = normalize_item(merged, keep_id=True, is_dm=True)
+                        norm["price_gp"] = parse_cost_to_gp(updates.get("price_gp", st.get("price_gp", norm["value_gp"])))
+                        norm["value_gp"] = norm["price_gp"]
+                        if "stock_qty" in updates:
+                            try:
+                                sq = int(updates["stock_qty"])
+                                norm["stock_qty"] = -1 if sq < 0 else max(0, sq)
+                            except (ValueError, TypeError):
+                                norm["stock_qty"] = st.get("stock_qty", 1)
+                        else:
+                            norm["stock_qty"] = st.get("stock_qty", 1)
+                        shop["stock"][idx_s] = norm
+                        break
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "shop_remove_stock":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can remove shop stock."}
+                sid = str(payload.get("shop_id") or "")
+                stock_id = str(payload.get("stock_id") or "")
+                shop = next((s for s in self.state.get("shops", []) if s["id"] == sid), None)
+                if not shop:
+                    return {"ok": False, "error": "Shop not found."}
+                shop["stock"] = [st for st in shop.get("stock", []) if st["id"] != stock_id]
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "shop_stock_preset":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can stock presets."}
+                sid = str(payload.get("shop_id") or "")
+                preset = str(payload.get("preset") or "general").lower()
+                shop = next((s for s in self.state.get("shops", []) if s["id"] == sid), None)
+                if not shop:
+                    return {"ok": False, "error": "Shop not found."}
+
+                from .srd_data import SRD_EQUIPMENT, SRD_MAGIC_ITEMS
+
+                existing_names = {st["name"].lower() for st in shop.get("stock", [])}
+                added = 0
+                if preset == "blacksmith":
+                    pool = [e for e in SRD_EQUIPMENT if e.get("category") == "Weapon"]
+                elif preset == "armorer":
+                    pool = [e for e in SRD_EQUIPMENT if e.get("category") == "Armor"]
+                elif preset == "apothecary":
+                    pool = [e for e in SRD_EQUIPMENT if e.get("category") == "Consumable"] + [
+                        m for m in SRD_MAGIC_ITEMS if m.get("category") == "Consumable"
+                    ]
+                elif preset == "arcane":
+                    pool = [e for e in SRD_EQUIPMENT if e.get("subtype") == "Focus"] + list(SRD_MAGIC_ITEMS)
+                else:
+                    pool = [e for e in SRD_EQUIPMENT if e.get("category") in ("Gear", "Consumable")][:18]
+
+                rarity_default_gp = {"Common": 50.0, "Uncommon": 350.0, "Rare": 1500.0, "Very Rare": 6000.0, "Legendary": 25000.0}
+                for entry in pool:
+                    if entry["name"].lower() in existing_names:
+                        continue
+                    is_mag = "rarity" in entry
+                    price_gp = rarity_default_gp.get(entry.get("rarity", "Common"), 200.0) if is_mag else parse_cost_to_gp(entry.get("cost", "5 gp"))
+                    if price_gp <= 0:
+                        price_gp = 1.0
+                    raw_item = {
+                        "name": entry["name"],
+                        "category": "Magic Item" if is_mag and entry.get("category") not in ("Weapon", "Armor", "Consumable") else entry.get("category", "Gear"),
+                        "subtype": entry.get("subtype", ""),
+                        "rarity": entry.get("rarity", "Common"),
+                        "weight": float(entry.get("weight", 0.0) or 0.0),
+                        "value_gp": price_gp,
+                        "description": entry.get("description") or entry.get("stats") or "",
+                    }
+                    norm = normalize_item(raw_item, keep_id=False, is_dm=True)
+                    norm["id"] = new_id("stk")
+                    norm["price_gp"] = price_gp
+                    norm["stock_qty"] = 1 if is_mag else (5 if norm["item_type"] in ("potion", "consumable", "ammunition", "gear") else 2)
+                    shop.setdefault("stock", []).append(norm)
+                    existing_names.add(entry["name"].lower())
+                    added += 1
+
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "added": added}
+
+            if action == "shop_buy_item":
+                sid = str(payload.get("shop_id") or "")
+                stock_id = str(payload.get("stock_id") or "")
+                qty = max(1, min(99, int(payload.get("qty", 1) or 1)))
+                destination = str(payload.get("destination") or "personal")  # "personal" | "bag_of_holding"
+                buyer_pid = str(payload.get("player_id") or "") if is_dm else player_id
+
+                shop = next((s for s in self.state.get("shops", []) if s["id"] == sid), None)
+                if not shop:
+                    return {"ok": False, "error": "Merchant shop not found."}
+                if not is_dm and not shop.get("is_open", False):
+                    return {"ok": False, "error": "This shop is currently closed."}
+                buyer = self.find_player(buyer_pid)
+                if not buyer:
+                    return {"ok": False, "error": "Buyer character not found."}
+                stock_item = next((st for st in shop.get("stock", []) if st["id"] == stock_id), None)
+                if not stock_item or (not is_dm and stock_item.get("hidden")):
+                    return {"ok": False, "error": "Item is no longer in stock."}
+                sq = int(stock_item.get("stock_qty", 0))
+                if sq != -1 and sq < qty:
+                    return {"ok": False, "error": f"Only {sq} left in stock."}
+
+                mult = float(shop.get("price_multiplier", 1.0) or 1.0)
+                unit_gp = float(stock_item.get("price_gp", stock_item.get("value_gp", 0.0)) or 0.0)
+                total_cp = int(round(unit_gp * mult * qty * 100))
+
+                if not is_dm and shop.get("require_approval", False) and not bypass_permissions:
+                    return {
+                        "ok": False,
+                        "error": f"Buying {qty}x {stock_item['name']} requires DM approval.",
+                        "can_request_approval": True,
+                        "approval_hint": {
+                            "action_type": "shop_buy_item",
+                            "summary": f"Buy {qty}x {stock_item['name']} from {shop['name']} ({round(total_cp / 100, 2)} gp)",
+                            "payload": {**payload, "player_id": buyer["id"]},
+                        },
+                    }
+
+                cur = buyer["sheet"].get("currency") or {}
+                ok_pay, new_cur = deduct_cp_from_currency(cur, total_cp)
+                if not ok_pay:
+                    have_gp = round(currency_to_cp(cur) / 100, 2)
+                    need_gp = round(total_cp / 100, 2)
+                    return {"ok": False, "error": f"Not enough coin! Need {need_gp} gp (you have {have_gp} gp total)."}
+
+                buyer["sheet"]["currency"] = new_cur
+                if sq != -1:
+                    stock_item["stock_qty"] = max(0, sq - qty)
+
+                bought = normalize_item(stock_item, keep_id=False, is_dm=True)
+                bought["qty"] = qty
+                bought["hidden"] = False
+                bought["equipped"] = False
+                bought["attuned"] = False
+                if destination == "bag_of_holding":
+                    bag = self.find_shared_inv("bag_of_holding")
+                    if bag:
+                        bag.setdefault("items", []).append(bought)
+                    else:
+                        buyer["sheet"].setdefault("inventory", []).append(bought)
+                else:
+                    buyer["sheet"].setdefault("inventory", []).append(bought)
+
+                self.save()
+                await self.broadcast_state()
+                buyer_name = buyer["sheet"].get("character_name") or buyer["name"]
+                await self.send_toast(
+                    f"{buyer_name} bought {qty}x {bought['name']} ({round(total_cp / 100, 2)} gp) from {shop['name']}.",
+                    level="info",
+                    target_role="dm",
+                )
+                return {"ok": True, "item": bought, "cost_gp": round(total_cp / 100, 2)}
+
+            if action == "shop_sell_item":
+                sid = str(payload.get("shop_id") or "")
+                item_id = str(payload.get("item_id") or "")
+                qty = max(1, int(payload.get("qty", 1) or 1))
+                seller_pid = str(payload.get("player_id") or "") if is_dm else player_id
+
+                shop = next((s for s in self.state.get("shops", []) if s["id"] == sid), None)
+                if not shop:
+                    return {"ok": False, "error": "Merchant shop not found."}
+                if not is_dm and not shop.get("is_open", False):
+                    return {"ok": False, "error": "This shop is currently closed."}
+                if not is_dm and not shop.get("allow_player_selling", True):
+                    return {"ok": False, "error": "This merchant is not buying items right now."}
+                seller = self.find_player(seller_pid)
+                if not seller:
+                    return {"ok": False, "error": "Player not found."}
+
+                inv = seller["sheet"].setdefault("inventory", [])
+                idx_s = next((i for i, it in enumerate(inv) if it.get("id") == item_id), None)
+                if idx_s is None:
+                    return {"ok": False, "error": "Item not found in inventory."}
+                item = inv[idx_s]
+                if item.get("item_type") == "quest" and (item.get("props") or {}).get("non_sellable", True) and not is_dm:
+                    return {"ok": False, "error": "Quest items cannot be sold to merchants."}
+
+                sell_qty = min(qty, max(1, int(item.get("qty", 1) or 1)))
+                val_gp = float(item.get("value_gp", 0.0) or 0.0)
+                rate = float(shop.get("buyback_rate", 0.5) or 0.5)
+                payout_cp = max(0, int(round(val_gp * rate * sell_qty * 100)))
+
+                # Unequip cleanly if selling whole stack
+                if sell_qty >= int(item.get("qty", 1) or 1):
+                    sold_copy = copy.deepcopy(item)
+                    inv.pop(idx_s)
+                    if sold_copy.get("equipped"):
+                        atk_id = f"atk_itm_{sold_copy['id']}"
+                        seller["sheet"]["attacks"] = [
+                            a for a in (seller["sheet"].get("attacks") or [])
+                            if a.get("id") != atk_id and a.get("source_item_id") != sold_copy["id"]
+                        ]
+                else:
+                    sold_copy = copy.deepcopy(item)
+                    item["qty"] = int(item["qty"]) - sell_qty
+
+                seller["sheet"]["currency"] = add_cp_to_currency(seller["sheet"].get("currency") or {}, payout_cp)
+
+                # Add sold item back into merchant stock so players can buy it back if needed
+                existing_stock = next((st for st in shop.get("stock", []) if st["name"].lower() == sold_copy["name"].lower() and st.get("stock_qty", 0) != -1), None)
+                if existing_stock:
+                    existing_stock["stock_qty"] = int(existing_stock.get("stock_qty", 0)) + sell_qty
+                else:
+                    restock = normalize_item(sold_copy, keep_id=False, is_dm=True)
+                    restock["id"] = new_id("stk")
+                    restock["price_gp"] = max(0.01, val_gp)
+                    restock["stock_qty"] = sell_qty
+                    restock["equipped"] = False
+                    shop.setdefault("stock", []).append(restock)
+
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "payout_gp": round(payout_cp / 100, 2)}
+
+            if action == "split_party_gold":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can split party loot coins."}
+                raw_pids = payload.get("player_ids") or [p["id"] for p in self.state["players"]]
+                targets = [self.find_player(pid_t) for pid_t in raw_pids]
+                targets = [p for p in targets if p is not None]
+                if not targets:
+                    return {"ok": False, "error": "Select at least one player to receive coins."}
+
+                haul = {
+                    "pp": max(0, int(payload.get("pp", 0) or 0)),
+                    "gp": max(0, int(payload.get("gp", 0) or 0)),
+                    "ep": max(0, int(payload.get("ep", 0) or 0)),
+                    "sp": max(0, int(payload.get("sp", 0) or 0)),
+                    "cp": max(0, int(payload.get("cp", 0) or 0)),
+                }
+                total_cp = currency_to_cp(haul)
+                if total_cp <= 0:
+                    return {"ok": False, "error": "Enter a positive coin amount to split."}
+
+                n = len(targets)
+                each_cp = total_cp // n
+                rem_cp = total_cp % n
+                for idx_p, pl in enumerate(targets):
+                    share = each_cp + (1 if idx_p < rem_cp else 0)
+                    pl["sheet"]["currency"] = add_cp_to_currency(pl["sheet"].get("currency") or {}, share)
+
+                self.save()
+                await self.broadcast_state()
+                each_gp_str = f"{each_cp // 100} gp" + (f" {(each_cp % 100) // 10} sp" if (each_cp % 100) // 10 else "") + (f" {each_cp % 10} cp" if each_cp % 10 else "")
+                await self.send_toast(f"Party Loot Split! Each hero received {each_gp_str.strip()} ({n} players).", level="success")
+                return {"ok": True, "each_cp": each_cp, "remainder_cp": rem_cp, "recipients": n}
 
             return {"ok": False, "error": f"Unknown action: {action}"}
 

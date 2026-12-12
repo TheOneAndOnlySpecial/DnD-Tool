@@ -5,6 +5,7 @@
  *  - Items Library: Create custom items & send to Bag of Holding, Players, or Chests
  */
 
+import { compendiumItemToTyped, openTypedItemModal, renderItemStatBadges } from "./item_schema.js";
 import { TOKEN_SIZES, esc } from "./utils.js";
 
 export class BuildersController {
@@ -768,9 +769,9 @@ export class BuildersController {
                 (it) => `
             <div class="item-card">
               <div class="item-top">
-                <div>
+                <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
                   <strong>${esc(it.name)}</strong>
-                  <span class="badge">${esc(it.category)}</span>
+                  ${renderItemStatBadges(it)}
                   <span class="badge mono">${it.weight} lb</span>
                   ${it.unidentified ? `<span class="badge badge-warning">Unidentified</span>` : ""}
                 </div>
@@ -848,7 +849,7 @@ export class BuildersController {
           <button id="btn-new-item-tpl" class="btn btn-primary btn-xs" type="button">+ Create Item</button>
         </div>
         <p style="margin:0 0 8px; font-size:12px; color:var(--text-secondary);">
-          Assign built-in 5e weapons, armor, potions, gear &amp; magic items in one click, or craft custom loot.
+          Assign built-in 5e weapons, armor, potions, gear &amp; magic items in one click, or craft structured custom items by type.
         </p>
         <div style="display:flex; gap:6px; margin-bottom:8px;">
           <button type="button" class="btn btn-xs btn-toggle ${this.itemSourceTab === "compendium" ? "active" : ""}" data-item-tab="compendium">5e Compendium (${compItems.length})</button>
@@ -899,22 +900,16 @@ export class BuildersController {
         btn.addEventListener("click", () => this.ctx.sendAction("delete_item_template", { template_id: btn.dataset.delItem }));
       });
 
-      // Compendium item buttons
+      // Compendium item buttons (auto-parsed into structured typed items!)
       host.querySelectorAll("[data-comp-bag]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           const it = compItems.find((x) => x.key === btn.dataset.compBag);
           if (!it) return;
+          const typed = compendiumItemToTyped(it);
           const res = await this.ctx.sendAction("add_item", {
             target_type: "shared",
             target_id: "bag_of_holding",
-            item: {
-              name: it.name,
-              qty: 1,
-              weight: it.weight,
-              category: it.isMagic ? "Magic Item" : it.category,
-              rarity: it.rarity,
-              description: it.description,
-            },
+            item: { ...typed, qty: 1 },
           });
           if (res?.ok) this.ctx.showToast(`Added ${it.name} to Bag of Holding!`, "success");
         });
@@ -926,17 +921,11 @@ export class BuildersController {
           const pid = sel.value;
           sel.value = "";
           if (!it) return;
+          const typed = compendiumItemToTyped(it);
           const res = await this.ctx.sendAction("add_item", {
             target_type: "player",
             target_id: pid,
-            item: {
-              name: it.name,
-              qty: 1,
-              weight: it.weight,
-              category: it.isMagic ? "Magic Item" : it.category,
-              rarity: it.rarity,
-              description: it.description,
-            },
+            item: { ...typed, qty: 1 },
           });
           const p = players.find((x) => x.id === pid);
           if (res?.ok) this.ctx.showToast(`Gave ${it.name} to ${p?.sheet?.character_name || p?.name || "player"}!`, "success");
@@ -946,12 +935,9 @@ export class BuildersController {
         btn.addEventListener("click", async () => {
           const it = compItems.find((x) => x.key === btn.dataset.compSave);
           if (!it) return;
+          const typed = compendiumItemToTyped(it);
           const res = await this.ctx.sendAction("save_item_template", {
-            name: it.name,
-            weight: it.weight,
-            category: it.isMagic ? "Magic Item" : it.category,
-            rarity: it.rarity,
-            description: it.description,
+            ...typed,
             unidentified: false,
           });
           if (res?.ok) this.ctx.showToast(`Saved ${it.name} to Custom Library!`, "success");
@@ -993,38 +979,16 @@ export class BuildersController {
   }
 
   openItemTemplateModal(existing = null) {
-    this.ctx.openModal(
-      existing ? `Edit Item: ${existing.name}` : "Create Custom Item",
-      `<form id="item-tpl-form" class="form-stack">
-        <div><label class="field-label">Item Name</label><input id="it-n" class="input" style="width:100%" value="${esc(existing?.name || "")}" placeholder="e.g. Frostbrand Greatsword" required autofocus /></div>
-        <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px;">
-          <div><label class="field-label">Weight (lb)</label><input id="it-w" class="input mono" type="number" step="0.5" min="0" value="${existing?.weight ?? 1}" style="width:100%" /></div>
-          <div><label class="field-label">Category</label><select id="it-c" class="select" style="width:100%">${["Gear", "Weapon", "Armor", "Consumable", "Magic Item", "Treasure", "Quest"].map((c) => `<option ${existing?.category === c ? "selected" : ""}>${c}</option>`).join("")}</select></div>
-          <div><label class="field-label">Rarity</label><select id="it-r" class="select" style="width:100%">${["Common", "Uncommon", "Rare", "Very Rare", "Legendary"].map((r) => `<option ${existing?.rarity === r ? "selected" : ""}>${r}</option>`).join("")}</select></div>
-        </div>
-        <div><label class="field-label">Description &amp; Effects</label><textarea id="it-d" class="textarea" rows="3">${esc(existing?.description || "")}</textarea></div>
-        <label class="switch"><input id="it-u" type="checkbox" ${existing?.unidentified ? "checked" : ""} /><span>Unidentified by default</span></label>
-        <div style="display:flex; justify-content:flex-end; gap:8px;">
-          <button type="button" class="btn" id="modal-cancel">Cancel</button>
-          <button type="submit" class="btn btn-primary">Save Item</button>
-        </div>
-      </form>`,
-      (root) => {
-        root.querySelector("#modal-cancel").addEventListener("click", () => this.ctx.closeModal());
-        root.querySelector("#item-tpl-form").addEventListener("submit", async (e) => {
-          e.preventDefault();
-          await this.ctx.sendAction("save_item_template", {
-            id: existing?.id || null,
-            name: root.querySelector("#it-n").value.trim(),
-            weight: Number(root.querySelector("#it-w").value) || 0,
-            category: root.querySelector("#it-c").value,
-            rarity: root.querySelector("#it-r").value,
-            description: root.querySelector("#it-d").value.trim(),
-            unidentified: root.querySelector("#it-u").checked,
-          });
-          this.ctx.closeModal();
-        });
-      }
-    );
+    openTypedItemModal(this.ctx, {
+      title: existing ? `Edit Item: ${existing.name}` : "Create Typed Custom Item",
+      submitLabel: "Save to Library",
+      existing,
+      showQty: false,
+      showDmFlags: true,
+      onSubmit: async (payload) => {
+        await this.ctx.sendAction("save_item_template", payload);
+        this.ctx.showToast(`Saved "${payload.name}" to Custom Item Library!`, "success");
+      },
+    });
   }
 }

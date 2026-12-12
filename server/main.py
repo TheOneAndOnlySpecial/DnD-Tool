@@ -581,6 +581,18 @@ async def upload_room_image(
     return {"ok": True, "image_url": f"/maps/{dest_name}", "width": width, "height": height}
 
 
+@app.post("/api/handouts/upload-image")
+async def upload_handout_image(
+    file: UploadFile = File(...),
+    x_dm_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Upload a verified PNG/JPG/WebP/GIF image for a Handout / Scene Spotlight / Codex entry."""
+    _verify_dm_token(x_dm_token)
+    content = await file.read()
+    dest_name, width, height = _validate_and_save_raster_image(content, prefix="handout")
+    return {"ok": True, "image_url": f"/maps/{dest_name}", "width": width, "height": height}
+
+
 @app.get("/api/campaign/export")
 async def export_campaign(x_dm_token: str | None = Header(default=None)) -> JSONResponse:
     _verify_dm_token(x_dm_token)

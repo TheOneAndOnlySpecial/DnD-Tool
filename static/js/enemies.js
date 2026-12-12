@@ -33,14 +33,62 @@ const ENEMY_CONDITIONS = [
   "Slowed",
 ];
 
+const CR_XP_TABLE = {
+  "0": 10, "1/8": 25, "1/4": 50, "1/2": 100, "1": 200, "2": 450, "3": 700, "4": 1100,
+  "5": 1800, "6": 2300, "7": 2900, "8": 3900, "9": 5000, "10": 5900, "11": 7200,
+  "12": 8400, "13": 10000, "14": 11500, "15": 13000, "16": 15000, "17": 18000,
+  "18": 20000, "19": 22000, "20": 25000, "21": 33000, "22": 41000, "23": 50000, "24": 62000, "25": 75000, "30": 155000,
+};
+
+const LEVEL_XP_THRESHOLDS = {
+  1: [25, 50, 75, 100], 2: [50, 100, 150, 200], 3: [75, 150, 225, 400], 4: [125, 250, 375, 500],
+  5: [250, 500, 750, 1100], 6: [300, 600, 900, 1400], 7: [350, 750, 1100, 1700], 8: [450, 900, 1400, 2100],
+  9: [550, 1100, 1600, 2400], 10: [600, 1200, 1900, 2800], 11: [800, 1600, 2400, 3600], 12: [1000, 2000, 3000, 4500],
+  13: [1100, 2200, 3400, 5100], 14: [1250, 2500, 3800, 5700], 15: [1400, 2800, 4300, 6400], 16: [1600, 3200, 4800, 7200],
+  17: [2000, 3900, 5900, 8800], 18: [2100, 4200, 6300, 9500], 19: [2400, 4900, 7300, 10900], 20: [2800, 5700, 8500, 12700],
+};
+
+export function calcEncounterDifficulty(entries, players) {
+  const levels = (players && players.length > 0 ? players.map((p) => Math.max(1, Math.min(20, Number(p.sheet?.level || 1)))) : [1, 1, 1, 1]);
+  const partySize = levels.length;
+  let easy = 0, medium = 0, hard = 0, deadly = 0;
+  for (const l of levels) {
+    const t = LEVEL_XP_THRESHOLDS[l] || LEVEL_XP_THRESHOLDS[1];
+    easy += t[0]; medium += t[1]; hard += t[2]; deadly += t[3];
+  }
+  let rawXp = 0, totalMonsters = 0;
+  for (const e of entries || []) {
+    const qty = Math.max(1, Number(e.qty || 1));
+    const cr = String(e.cr || "1/4").trim();
+    rawXp += (CR_XP_TABLE[cr] ?? 50) * qty;
+    totalMonsters += qty;
+  }
+  const multSteps = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0];
+  let idx = totalMonsters <= 1 ? 1 : totalMonsters === 2 ? 2 : totalMonsters <= 6 ? 3 : totalMonsters <= 10 ? 4 : totalMonsters <= 14 ? 5 : 6;
+  if (partySize < 3) idx = Math.min(multSteps.length - 1, idx + 1);
+  else if (partySize >= 6) idx = Math.max(0, idx - 1);
+  const multiplier = totalMonsters > 0 ? multSteps[idx] : 1.0;
+  const adjustedXp = Math.round(rawXp * multiplier);
+
+  let rating = "Trivial";
+  if (totalMonsters > 0 && adjustedXp >= deadly) rating = "Deadly";
+  else if (totalMonsters > 0 && adjustedXp >= hard) rating = "Hard";
+  else if (totalMonsters > 0 && adjustedXp >= medium) rating = "Medium";
+  else if (totalMonsters > 0 && adjustedXp >= easy) rating = "Easy";
+
+  const pct = deadly > 0 ? Math.min(100, Math.round((adjustedXp / (deadly * 1.15)) * 100)) : 0;
+  return { totalMonsters, rawXp, multiplier, adjustedXp, rating, thresholds: { easy, medium, hard, deadly }, partySize, pct };
+}
+
 export class EnemyTrackerController {
   constructor(ctx) {
     this.ctx = ctx;
-    this.subtab = "live"; // "live" | "maker"
+    this.subtab = "live"; // "live" | "packs" | "maker"
     this.expandedIds = new Set();
     this.srdQuery = "";
     this.draftAttacks = [];
     this.editingTemplateId = null;
+    this.editingPackDraft = null;
   }
 
   _getSrdMonsters() {
@@ -60,30 +108,43 @@ export class EnemyTrackerController {
     );
     const enemiesOnly = mapTokens.filter((t) => t.faction === "enemy");
     const templates = state.enemy_templates || [];
+    const packs = state.encounter_packs || [];
     const srdMonsters = this._getSrdMonsters();
 
     container.innerHTML = `
       <div class="subtabs">
         <button type="button" class="subtab ${this.subtab === "live" ? "active" : ""}" data-et-tab="live" data-help="Track and edit HP, AC, stats, attacks, and conditions for all enemies currently on the battle map.">
-          Live Tracker (${enemiesOnly.length})
+          Live (${enemiesOnly.length})
+        </button>
+        <button type="button" class="subtab ${this.subtab === "packs" ? "active" : ""}" data-et-tab="packs" data-help="Pre-stage reusable Encounter Packs with live 5e CR difficulty scaling and 1-click ambush deployment + auto-initiative.">
+          Encounters (${packs.length})
         </button>
         <button type="button" class="subtab ${this.subtab === "maker" ? "active" : ""}" data-et-tab="maker" data-help="Autofill monsters from the 5e SRD Bestiary, customize stats, and drag enemies onto the battle map.">
-          Bestiary &amp; Maker (${templates.length})
+          Bestiary (${templates.length})
         </button>
       </div>
 
-      ${this.subtab === "live" ? this._renderLiveTab(mapTokens, srdMonsters) : this._renderMakerTab(templates, srdMonsters)}
+      ${
+        this.subtab === "live"
+          ? this._renderLiveTab(mapTokens, srdMonsters)
+          : this.subtab === "packs"
+            ? this._renderPacksTab(state, packs, templates, srdMonsters)
+            : this._renderMakerTab(templates, srdMonsters)
+      }
     `;
 
     container.querySelectorAll("[data-et-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         this.subtab = btn.dataset.etTab;
+        if (this.subtab !== "packs") this.editingPackDraft = null;
         this.renderInto(container);
       });
     });
 
     if (this.subtab === "live") {
       this._bindLiveEvents(container, mapTokens, srdMonsters);
+    } else if (this.subtab === "packs") {
+      this._bindPacksEvents(container, state, packs, templates, srdMonsters);
     } else {
       this._bindMakerEvents(container, templates, srdMonsters);
     }
@@ -738,6 +799,409 @@ export class EnemyTrackerController {
         e.dataTransfer.effectAllowed = "copy";
       });
       card.addEventListener("dragend", () => card.classList.remove("dragging"));
+    });
+  }
+
+  // =========================================================
+  // SAVED ENCOUNTER PACKS + LIVE 5e CR DIFFICULTY GAUGE
+  // =========================================================
+  _renderDifficultyGauge(entries, players) {
+    const diff = calcEncounterDifficulty(entries, players);
+    const badgeCls =
+      diff.rating === "Deadly"
+        ? "badge-enemy"
+        : diff.rating === "Hard"
+          ? "badge-warning"
+          : diff.rating === "Medium"
+            ? "badge-accent"
+            : "badge-success";
+    const barColor =
+      diff.rating === "Deadly"
+        ? "linear-gradient(90deg,#ef4444,#b91c1c)"
+        : diff.rating === "Hard"
+          ? "linear-gradient(90deg,#f59e0b,#d97706)"
+          : diff.rating === "Medium"
+            ? "linear-gradient(90deg,#60a5fa,#2563eb)"
+            : "linear-gradient(90deg,#22c55e,#16a34a)";
+    const partyLabel =
+      players && players.length > 0
+        ? `${players.length} heroes (Lvls ${players.map((p) => p.sheet?.level || 1).join(", ")})`
+        : "4 heroes (default Lvl 1)";
+
+    return `
+      <div class="cr-gauge-box">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap;">
+          <div style="display:flex; align-items:center; gap:6px;">
+            <span class="badge ${badgeCls}">${diff.rating}</span>
+            <span class="mono" style="font-size:11.5px;">${diff.adjustedXp.toLocaleString()} adj XP</span>
+            <span style="font-size:11px; color:var(--text-muted);">(${diff.rawXp.toLocaleString()} raw ×${diff.multiplier})</span>
+          </div>
+          <span style="font-size:10.5px; color:var(--text-muted);">${esc(partyLabel)}</span>
+        </div>
+        <div class="cr-bar-track"><div class="cr-bar-fill" style="width:${diff.pct}%; background:${barColor};"></div></div>
+        <div class="mono" style="display:flex; justify-content:space-between; font-size:10px; color:var(--text-muted);">
+          <span>Easy ${diff.thresholds.easy}</span>
+          <span>Med ${diff.thresholds.medium}</span>
+          <span>Hard ${diff.thresholds.hard}</span>
+          <span>Deadly ${diff.thresholds.deadly}</span>
+        </div>
+      </div>`;
+  }
+
+  _renderPacksTab(state, packs, templates, srdMonsters) {
+    const players = state.players || [];
+    const maps = state.maps || [];
+
+    if (this.editingPackDraft) {
+      return this._renderPackEditor(this.editingPackDraft, state, templates, srdMonsters);
+    }
+
+    const cardsHtml = packs.length
+      ? packs
+          .map((pk) => {
+            const linkedMap = maps.find((m) => m.id === pk.map_id);
+            const totalQty = (pk.entries || []).reduce((acc, e) => acc + Math.max(1, Number(e.qty || 1)), 0);
+            const rosterSummary = (pk.entries || [])
+              .map((e) => `${e.qty > 1 ? `${e.qty}× ` : ""}${e.name} (CR ${e.cr || "?"})`)
+              .join(" · ");
+            return `
+              <div class="panel-card" style="display:flex; flex-direction:column; gap:8px;">
+                <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:8px;">
+                  <div style="min-width:0;">
+                    <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                      <strong style="font-size:14px;">${esc(pk.name)}</strong>
+                      <span class="badge mono">${totalQty} foes</span>
+                      ${pk.default_hidden ? `<span class="badge badge-warning">Ambush (Hidden)</span>` : ""}
+                      ${linkedMap ? `<span class="badge">${esc(linkedMap.name)}</span>` : ""}
+                    </div>
+                    ${pk.description ? `<div style="font-size:11.5px; color:var(--text-secondary); margin-top:2px;">${esc(pk.description)}</div>` : ""}
+                    <div style="font-size:11.5px; color:var(--text-muted); margin-top:3px;">${esc(rosterSummary || "No creatures added")}</div>
+                  </div>
+                  <div style="display:flex; gap:4px; flex-shrink:0;">
+                    <button type="button" class="btn btn-xs" data-ep-edit="${esc(pk.id)}">Edit</button>
+                    <button type="button" class="btn btn-ghost btn-xs" data-ep-del="${esc(pk.id)}">✕</button>
+                  </div>
+                </div>
+
+                ${this._renderDifficultyGauge(pk.entries || [], players)}
+
+                <div style="display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end;">
+                  <button type="button" class="btn btn-xs" data-ep-deploy="${esc(pk.id)}" data-ep-init="0" data-help="Spawn all monsters from this pack onto the active battle map.">
+                    Deploy to Map
+                  </button>
+                  <button type="button" class="btn btn-enemy btn-xs" data-ep-deploy="${esc(pk.id)}" data-ep-init="1" data-help="Spawn all monsters from this pack AND automatically roll initiative for every enemy!">
+                    Deploy + Roll Init
+                  </button>
+                </div>
+              </div>`;
+          })
+          .join("")
+      : `<div class="panel-card" style="color:var(--text-muted); text-align:center; padding:22px;">
+           No saved encounter packs yet. Build one ahead of time or capture enemies from the current map!
+         </div>`;
+
+    return `
+      <div class="panel-card" style="background:var(--grad-upgrade);">
+        <div class="panel-card-header">
+          <h3>Saved Encounter Packs</h3>
+          <span class="badge">${packs.length} Saved</span>
+        </div>
+        <p style="margin:0 0 9px; font-size:12px; color:var(--text-secondary);">
+          Pre-stage ambushes and boss fights with live 5e CR difficulty scaling based on your active party's levels. Drop the whole pack + roll initiative in 1 click.
+        </p>
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button id="btn-ep-new" class="btn btn-primary btn-xs" type="button">+ New Encounter Pack</button>
+          <button id="btn-ep-capture" class="btn btn-xs" type="button" data-help="Snapshot all enemies currently on the active battle map (including their exact coordinates and hidden state) into a reusable Encounter Pack.">
+            Capture Active Map Enemies
+          </button>
+        </div>
+      </div>
+
+      ${cardsHtml}
+    `;
+  }
+
+  _renderPackEditor(draft, state, templates, srdMonsters) {
+    const players = state.players || [];
+    const maps = state.maps || [];
+    const mapOpts = [`<option value="">Any Active Map</option>`]
+      .concat(maps.map((m) => `<option value="${esc(m.id)}" ${draft.map_id === m.id ? "selected" : ""}>${esc(m.name)}</option>`))
+      .join("");
+
+    const entriesHtml = (draft.entries || []).length
+      ? draft.entries
+          .map(
+            (e, idx) => `
+          <div class="item-card" style="padding:7px 9px;">
+            <div class="item-top">
+              <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
+                <strong>${esc(e.name)}</strong>
+                <span class="badge">CR ${esc(e.cr || "1/4")}</span>
+                <span class="badge mono">${e.hp} HP · AC ${e.ac}</span>
+              </div>
+              <div class="item-actions">
+                <label style="font-size:11px; display:inline-flex; align-items:center; gap:3px;">
+                  Qty
+                  <input type="number" min="1" max="20" class="input input-sm mono" data-ep-qty="${idx}" value="${e.qty || 1}" style="width:48px; padding:2px 4px; text-align:center;" />
+                </label>
+                <label style="font-size:11px; display:inline-flex; align-items:center; gap:3px;">
+                  <input type="checkbox" data-ep-hid="${idx}" ${e.hidden ? "checked" : ""} />Hidden
+                </label>
+                <button type="button" class="btn btn-ghost btn-xs" data-ep-rm-entry="${idx}">✕</button>
+              </div>
+            </div>
+          </div>`
+          )
+          .join("")
+      : `<div style="color:var(--text-muted); font-size:12px;">Add creatures from the 5e SRD Bestiary or your Custom Templates below.</div>`;
+
+    return `
+      <div class="panel-card">
+        <div class="panel-card-header">
+          <h3>${draft.id ? "Edit Encounter Pack" : "New Encounter Pack"}</h3>
+          <button id="btn-ep-back" class="btn btn-ghost btn-xs" type="button">← Back</button>
+        </div>
+
+        <div class="form-stack" style="gap:8px;">
+          <div>
+            <label class="field-label">Encounter Name</label>
+            <input id="ep-name" class="input input-sm" style="width:100%;" value="${esc(draft.name || "")}" placeholder="e.g. Crypt Ambush" />
+          </div>
+          <div>
+            <label class="field-label">Tactical Description / Trigger</label>
+            <input id="ep-desc" class="input input-sm" style="width:100%;" value="${esc(draft.description || "")}" placeholder="e.g. Springs when party crosses the stone bridge" />
+          </div>
+          <div style="display:grid; grid-template-columns:1.2fr 1fr; gap:8px; align-items:center;">
+            <div>
+              <label class="field-label">Linked Map / Room (Optional)</label>
+              <select id="ep-map-id" class="select select-sm" style="width:100%;">${mapOpts}</select>
+            </div>
+            <label class="switch" style="margin-top:14px;">
+              <input id="ep-def-hid" type="checkbox" ${draft.default_hidden ? "checked" : ""} />
+              <span>Spawn Hidden (Ambush)</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live 5e Difficulty Preview -->
+      <div class="panel-card">
+        <div class="panel-card-header"><h3>Live 5e Encounter Balance</h3></div>
+        ${this._renderDifficultyGauge(draft.entries || [], players)}
+      </div>
+
+      <!-- Add Monsters to Pack -->
+      <div class="panel-card">
+        <div class="panel-card-header"><h3>Encounter Roster</h3><span class="count-pill">${(draft.entries || []).reduce((s, e) => s + Number(e.qty || 1), 0)}</span></div>
+        <div style="display:flex; gap:5px; margin-bottom:7px; flex-wrap:wrap;">
+          <select id="ep-srd-sel" class="select select-sm" style="flex:1.5; min-width:140px;">
+            ${srdMonsters.map((m, i) => `<option value="${i}">${esc(m.name)} (CR ${esc(m.cr)} · ${m.hp} HP)</option>`).join("")}
+          </select>
+          <input id="ep-add-qty" class="input input-sm mono" type="number" min="1" max="20" value="1" style="width:52px; text-align:center;" title="Quantity" />
+          <button id="btn-ep-add-srd" class="btn btn-enemy btn-xs" type="button">+ SRD</button>
+        </div>
+        ${
+          templates.length
+            ? `<div style="display:flex; gap:5px; margin-bottom:9px; flex-wrap:wrap;">
+                <select id="ep-tpl-sel" class="select select-sm" style="flex:1.5; min-width:140px;">
+                  ${templates.map((t) => `<option value="${esc(t.id)}">${esc(t.name)} (CR ${esc(t.cr || "?")} · ${t.hp} HP)</option>`).join("")}
+                </select>
+                <button id="btn-ep-add-tpl" class="btn btn-xs" type="button">+ Custom</button>
+              </div>`
+            : ""
+        }
+        ${entriesHtml}
+      </div>
+
+      <div style="display:flex; gap:8px;">
+        <button id="btn-ep-save" class="btn btn-primary btn-sm" type="button" style="flex:1;">Save Encounter Pack</button>
+        <button id="btn-ep-save-deploy" class="btn btn-enemy btn-sm" type="button">Save &amp; Deploy + Init</button>
+      </div>
+    `;
+  }
+
+  _bindPacksEvents(container, state, packs, templates, srdMonsters) {
+    if (this.editingPackDraft) {
+      const draft = this.editingPackDraft;
+      const syncDraft = () => {
+        draft.name = container.querySelector("#ep-name")?.value.trim() || "Untitled Encounter";
+        draft.description = container.querySelector("#ep-desc")?.value.trim() || "";
+        draft.map_id = container.querySelector("#ep-map-id")?.value || null;
+        draft.default_hidden = Boolean(container.querySelector("#ep-def-hid")?.checked);
+      };
+
+      container.querySelector("#btn-ep-back")?.addEventListener("click", () => {
+        this.editingPackDraft = null;
+        this.renderInto(container);
+      });
+
+      container.querySelector("#btn-ep-add-srd")?.addEventListener("click", () => {
+        syncDraft();
+        const idx = Number(container.querySelector("#ep-srd-sel")?.value);
+        const m = srdMonsters[idx];
+        if (!m) return;
+        const qty = Math.max(1, Math.min(20, Number(container.querySelector("#ep-add-qty")?.value || 1)));
+        draft.entries.push({
+          id: "ee_" + Math.random().toString(36).slice(2, 8),
+          name: m.name,
+          cr: m.cr,
+          size: m.size,
+          hp: m.hp,
+          ac: m.ac,
+          speed: m.speed,
+          creature_type: m.creature_type,
+          abilities: { ...m.abilities },
+          attacks: (m.attacks || []).map((a) => ({ ...a })),
+          traits: m.traits || "",
+          notes: "",
+          qty,
+          hidden: draft.default_hidden,
+        });
+        this.renderInto(container);
+      });
+
+      container.querySelector("#btn-ep-add-tpl")?.addEventListener("click", () => {
+        syncDraft();
+        const tid = container.querySelector("#ep-tpl-sel")?.value;
+        const t = templates.find((x) => x.id === tid);
+        if (!t) return;
+        const qty = Math.max(1, Math.min(20, Number(container.querySelector("#ep-add-qty")?.value || 1)));
+        draft.entries.push({
+          id: "ee_" + Math.random().toString(36).slice(2, 8),
+          name: t.name,
+          cr: t.cr || "1/4",
+          size: t.size || "medium",
+          hp: t.hp || 20,
+          ac: t.ac || 12,
+          speed: t.speed || "30 ft",
+          creature_type: t.creature_type || "",
+          abilities: { ...(t.abilities || { str: 10, dex: 10, con: 10, int: 10, wis: 10, cha: 10 }) },
+          attacks: (t.attacks || []).map((a) => ({ ...a })),
+          traits: t.traits || "",
+          notes: t.notes || "",
+          qty,
+          hidden: draft.default_hidden,
+        });
+        this.renderInto(container);
+      });
+
+      container.querySelectorAll("[data-ep-qty]").forEach((inp) => {
+        inp.addEventListener("change", () => {
+          syncDraft();
+          draft.entries[Number(inp.dataset.epQty)].qty = Math.max(1, Math.min(20, Number(inp.value) || 1));
+          this.renderInto(container);
+        });
+      });
+      container.querySelectorAll("[data-ep-hid]").forEach((cb) => {
+        cb.addEventListener("change", () => {
+          draft.entries[Number(cb.dataset.epHid)].hidden = cb.checked;
+        });
+      });
+      container.querySelectorAll("[data-ep-rm-entry]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          syncDraft();
+          draft.entries.splice(Number(btn.dataset.epRmEntry), 1);
+          this.renderInto(container);
+        });
+      });
+
+      const doSave = async (deployAfter = false) => {
+        syncDraft();
+        const res = await this.ctx.sendAction("save_encounter_pack", draft);
+        if (res?.ok) {
+          this.editingPackDraft = null;
+          if (deployAfter && res.pack?.id) {
+            const dep = await this.ctx.sendAction("deploy_encounter_pack", {
+              pack_id: res.pack.id,
+              auto_roll_initiative: true,
+            });
+            if (dep?.ok) {
+              this.ctx.showToast(`Deployed ${dep.spawned_count} enemies & rolled initiative!`, "success");
+              this.subtab = "live";
+            }
+          } else {
+            this.ctx.showToast(`Saved Encounter Pack "${res.pack.name}"!`, "success");
+          }
+          this.renderInto(container);
+        }
+      };
+
+      container.querySelector("#btn-ep-save")?.addEventListener("click", () => doSave(false));
+      container.querySelector("#btn-ep-save-deploy")?.addEventListener("click", () => doSave(true));
+      return;
+    }
+
+    container.querySelector("#btn-ep-new")?.addEventListener("click", () => {
+      this.editingPackDraft = {
+        id: null,
+        name: "New Encounter Pack",
+        description: "",
+        map_id: state.active_map_id || null,
+        default_hidden: false,
+        entries: [],
+      };
+      this.renderInto(container);
+    });
+
+    container.querySelector("#btn-ep-capture")?.addEventListener("click", () => {
+      this.ctx.openModal(
+        "Capture Active Map Enemies as Pack",
+        `<form id="cap-ep-form" class="form-stack">
+          <div><label class="field-label">Encounter Pack Name</label><input id="cap-ep-name" class="input" style="width:100%;" placeholder="e.g. Tavern Courtyard Ambush" required autofocus /></div>
+          <div><label class="field-label">Notes</label><input id="cap-ep-desc" class="input" style="width:100%;" placeholder="Optional description..." /></div>
+          <div style="display:flex; justify-content:flex-end; gap:8px;">
+            <button type="button" class="btn btn-sm" id="modal-cancel">Cancel</button>
+            <button type="submit" class="btn btn-primary btn-sm">Capture Pack</button>
+          </div>
+        </form>`,
+        (root) => {
+          root.querySelector("#modal-cancel")?.addEventListener("click", () => this.ctx.closeModal());
+          root.querySelector("#cap-ep-form")?.addEventListener("submit", async (e) => {
+            e.preventDefault();
+            const res = await this.ctx.sendAction("capture_map_encounter_pack", {
+              name: root.querySelector("#cap-ep-name").value.trim(),
+              description: root.querySelector("#cap-ep-desc").value.trim(),
+            });
+            if (res?.ok) {
+              this.ctx.showToast(`Captured "${res.pack.name}" (${res.pack.entries.length} enemies)!`, "success");
+              this.ctx.closeModal();
+            }
+          });
+        }
+      );
+    });
+
+    container.querySelectorAll("[data-ep-edit]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const found = packs.find((p) => p.id === btn.dataset.epEdit);
+        if (!found) return;
+        this.editingPackDraft = structuredClone(found);
+        this.renderInto(container);
+      });
+    });
+
+    container.querySelectorAll("[data-ep-del]").forEach((btn) => {
+      btn.addEventListener("click", () => this.ctx.sendAction("delete_encounter_pack", { pack_id: btn.dataset.epDel }));
+    });
+
+    container.querySelectorAll("[data-ep-deploy]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const autoInit = btn.dataset.epInit === "1";
+        const res = await this.ctx.sendAction("deploy_encounter_pack", {
+          pack_id: btn.dataset.epDeploy,
+          auto_roll_initiative: autoInit,
+        });
+        if (res?.ok) {
+          this.ctx.showToast(
+            autoInit
+              ? `Deployed ${res.spawned_count} foes & rolled initiative!`
+              : `Deployed ${res.spawned_count} foes onto the active map!`,
+            "success"
+          );
+          this.subtab = "live";
+          this.renderInto(container);
+        }
+      });
     });
   }
 }

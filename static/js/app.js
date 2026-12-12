@@ -10,9 +10,12 @@ import { DMControlsController } from "./dm.js";
 import { EnemyTrackerController } from "./enemies.js";
 import { FogStudioController } from "./fog.js";
 import { InventoryController } from "./inventory.js";
+import { JournalController } from "./journal.js";
 import { BattleMapController } from "./map.js";
 import { MapStudioController } from "./map_studio.js";
+import { MerchantController } from "./merchant.js";
 import { MessagesController } from "./messages.js";
+import { RollPromptsController } from "./roll_prompts.js";
 import { CharacterSheetController } from "./sheet.js";
 import { initDelayedHelpTooltips } from "./tooltips.js";
 import { UpgradesController } from "./upgrades.js";
@@ -29,11 +32,14 @@ const PANEL_TITLES = {
   "personal-inv": "Personal Inventory",
   messages: "Secret Messages",
   dice: "Dice & Physical Rolls",
+  journal: "Handouts & Party Codex",
+  merchant: "Merchant & Town Economy",
+  "roll-calls": "Group Roll Calls & Blind Rolls",
   upgrades: "Presaved Player Upgrades",
   players: "Player Management",
   "map-builder": "Map Studio",
   "room-builder": "Saved Room Presets",
-  enemies: "Enemy Tracker & 5e Bestiary",
+  enemies: "Enemy Tracker & Encounters",
   items: "Custom Item Library",
   dictionary: "DnD Dictionary",
   fog: "Fog of War & Overlays",
@@ -102,6 +108,9 @@ class TabletopApp {
     this.messagesCtrl = new MessagesController(ctx);
     this.fogCtrl = new FogStudioController(ctx);
     this.dictCtrl = new DictionaryController(ctx);
+    this.rollPromptsCtrl = new RollPromptsController(ctx);
+    this.journalCtrl = new JournalController(ctx);
+    this.merchantCtrl = new MerchantController(ctx);
 
     this._initTheme();
     initDelayedHelpTooltips();
@@ -460,7 +469,7 @@ class TabletopApp {
 
   openPanel(panelName, opts = {}) {
     const isDM = this.state?.viewer?.role === "dm";
-    const dmOnly = new Set(["upgrades", "players", "map-builder", "room-builder", "enemies", "items", "settings"]);
+    const dmOnly = new Set(["roll-calls", "upgrades", "players", "map-builder", "room-builder", "enemies", "items", "settings"]);
     if (dmOnly.has(panelName) && !isDM) return;
 
     if (panelName === "sheet") {
@@ -794,7 +803,7 @@ class TabletopApp {
     }
 
     // Close DM-only panel if entering player preview
-    const dmOnly = new Set(["upgrades", "players", "map-builder", "room-builder", "enemies", "items", "dictionary", "fog", "settings"]);
+    const dmOnly = new Set(["roll-calls", "upgrades", "players", "map-builder", "room-builder", "enemies", "items", "dictionary", "fog", "settings"]);
     if (!isDM && dmOnly.has(this.activePanel)) this.closePanel();
 
     // Preview banner (never shown in Pop-Out Map mode)
@@ -824,6 +833,20 @@ class TabletopApp {
       railApr.textContent = String(approvals.length);
     }
 
+    // Open Shop & Active Roll Calls toolbar badges
+    const openShopsCount = (this.state.shops || []).filter((sh) => sh.is_open).length;
+    const shopBadge = document.getElementById("rail-shop-badge");
+    if (shopBadge) {
+      shopBadge.classList.toggle("hidden", openShopsCount === 0);
+      shopBadge.textContent = "OPEN";
+    }
+    const activeRollCalls = (this.state.roll_prompts || []).filter((pr) => pr.active).length;
+    const rcBadge = document.getElementById("rail-rollcall-badge");
+    if (rcBadge) {
+      rcBadge.classList.toggle("hidden", !isDM || activeRollCalls === 0);
+      rcBadge.textContent = String(activeRollCalls);
+    }
+
     // Secret Messages unread badge
     if (this.activePanel === "messages") {
       this.messagesCtrl.markAllSeen(this.state);
@@ -832,6 +855,9 @@ class TabletopApp {
 
     this.renderApprovalBar();
     this.renderInitiativeBar();
+    this.rollPromptsCtrl.renderPassiveBar(document.getElementById("dm-passive-bar"));
+    this.rollPromptsCtrl.renderPlayerBanner(document.getElementById("player-roll-prompt-banner"), this.isPopout);
+    this.journalCtrl.renderSpotlightOverlay(document.getElementById("spotlight-overlay"), this.isPopout);
     this.mapCtrl.syncUI();
     this.renderSidePanel();
   }
@@ -857,6 +883,12 @@ class TabletopApp {
         return base + JSON.stringify({ sh: s.shared_inventories, p: s.players, it: s.item_templates });
       case "messages":
         return base + JSON.stringify({ thr: s.dm_threads, p: (s.players || []).map((x) => [x.id, x.name, x.sheet?.character_name]) });
+      case "roll-calls":
+        return base + JSON.stringify({ rp: s.roll_prompts, p: (s.players || []).map((x) => [x.id, x.name, x.sheet?.character_name, x.sheet?.hp]) });
+      case "journal":
+        return base + JSON.stringify({ h: s.handouts, sp: s.active_spotlight, p: (s.players || []).map((x) => [x.id, x.name]) });
+      case "merchant":
+        return base + JSON.stringify({ sh: s.shops, it: s.item_templates, p: (s.players || []).map((x) => [x.id, x.name, x.sheet?.currency, (x.sheet?.inventory || []).length]) });
       case "upgrades":
         return base + JSON.stringify({ upg: s.presaved_updates, it: s.item_templates, p: (s.players || []).map((x) => [x.id, x.name, x.sheet?.character_name]) });
       case "dice":
@@ -906,6 +938,8 @@ class TabletopApp {
           aid: s.active_map_id,
           ehp: s.settings?.enemy_hp_visibility,
           et: s.enemy_templates,
+          ep: s.encounter_packs,
+          pl: (s.players || []).map((x) => x.sheet?.level || 1),
           t: (s.tokens || []).filter((t) => t.map_id === s.active_map_id && t.faction !== "player"),
         });
       case "items":
@@ -955,7 +989,10 @@ class TabletopApp {
         this.activePanel === "map-builder" ||
         this.activePanel === "items" ||
         this.activePanel === "room-builder" ||
-        this.activePanel === "fog") &&
+        this.activePanel === "fog" ||
+        this.activePanel === "roll-calls" ||
+        this.activePanel === "journal" ||
+        this.activePanel === "merchant") &&
       isTypingInPanel
     ) {
       return;
@@ -980,6 +1017,12 @@ class TabletopApp {
           if (hadFocus) nextInput.focus();
         }
       }
+    } else if (this.activePanel === "roll-calls") {
+      this.rollPromptsCtrl.renderPanel(body);
+    } else if (this.activePanel === "journal") {
+      this.journalCtrl.renderPanel(body);
+    } else if (this.activePanel === "merchant") {
+      this.merchantCtrl.renderPanel(body);
     } else if (this.activePanel === "upgrades") {
       this.upgradesCtrl.renderInto(body);
     } else if (this.activePanel === "dice") {

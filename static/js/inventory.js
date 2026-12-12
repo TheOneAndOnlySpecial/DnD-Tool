@@ -1,5 +1,6 @@
-/** Side-Panel Inventory & Bag of Holding Controller with Full Drag-and-Drop Transfers */
+/** Side-Panel Inventory & Bag of Holding Controller with Full Drag-and-Drop Transfers & Typed Item Integration */
 
+import { ITEM_TYPE_MAP, inferItemType, openTypedItemModal, renderItemStatBadges } from "./item_schema.js";
 import { esc } from "./utils.js";
 
 export class InventoryController {
@@ -61,9 +62,10 @@ export class InventoryController {
               return `
                 <div class="item-card ${it.hidden ? "item-hidden-dm" : ""}" draggable="true" data-drag-item="${esc(it.id)}" data-drag-from-type="shared" data-drag-from-id="${esc(activeShared.id)}">
                   <div class="item-top">
-                    <div>
+                    <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
                       <strong>${esc(it.name)}</strong>
                       <span class="badge mono">×${it.qty}</span>
+                      ${!it.unidentified ? renderItemStatBadges(it) : ""}
                       ${it.weight > 0 ? `<span class="badge mono">${(it.weight * it.qty).toFixed(1)} lb</span>` : ""}
                       ${it.unidentified ? `<span class="badge badge-warning">Unidentified</span>` : ""}
                       ${it.hidden ? `<span class="badge">Hidden</span>` : ""}
@@ -77,7 +79,8 @@ export class InventoryController {
                       }
                       ${
                         isDM
-                          ? `<button class="btn btn-xs" data-dm-toggle-unid="${esc(it.id)}" type="button">${it.unidentified ? "Identify" : "Mask"}</button>
+                          ? `<button class="btn btn-xs" data-edit-shared="${esc(it.id)}" type="button">Edit</button>
+                             <button class="btn btn-xs" data-dm-toggle-unid="${esc(it.id)}" type="button">${it.unidentified ? "Identify" : "Mask"}</button>
                              <button class="btn btn-xs" data-dm-toggle-hide="${esc(it.id)}" type="button">${it.hidden ? "Show" : "Hide"}</button>
                              <button class="btn btn-ghost btn-xs" data-del-shared="${esc(it.id)}" type="button">✕</button>`
                           : ""
@@ -123,21 +126,47 @@ export class InventoryController {
             .map((it) => {
               const otherPlayers = players.filter((p) => p.id !== targetPlayer.id);
               const giveOpts = otherPlayers.map((op) => `<option value="${esc(op.id)}">${esc(op.sheet?.character_name || op.name)}</option>`).join("");
+              const itype = it.item_type || inferItemType(it.category, it.name);
+              const meta = ITEM_TYPE_MAP[itype] || {};
+              const props = it.props || {};
+              const isEquippable = Boolean(meta.equippable);
+              const isConsumable = Boolean(meta.consumable) || (itype === "tool" && Number(props.max_uses || 0) > 0);
+              const hasCharges = Number(props.max_charges || 0) > 0;
+
               return `
-                <div class="item-card" draggable="true" data-drag-item="${esc(it.id)}" data-drag-from-type="player" data-drag-from-id="${esc(targetPlayer.id)}">
+                <div class="item-card ${it.equipped ? "item-equipped" : ""}" draggable="true" data-drag-item="${esc(it.id)}" data-drag-from-type="player" data-drag-from-id="${esc(targetPlayer.id)}">
                   <div class="item-top">
-                    <div>
+                    <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
                       <strong>${esc(it.name)}</strong>
+                      ${it.equipped ? `<span class="badge badge-success">Equipped</span>` : ""}
                       <span class="badge mono">×${it.qty}</span>
+                      ${renderItemStatBadges(it)}
                       ${it.weight > 0 ? `<span class="badge mono">${(it.weight * it.qty).toFixed(1)} lb</span>` : ""}
                     </div>
                     <div class="item-actions">
+                      ${
+                        isEquippable
+                          ? `<button class="btn btn-xs ${it.equipped ? "btn-toggle active" : ""}" data-equip-item="${esc(it.id)}" type="button" data-help="${it.equipped ? "Unequip this item (syncs attacks/AC on your sheet)." : "Equip this item (auto-syncs weapon attacks or armor/shield AC to your character sheet)."}">${it.equipped ? "Unequip" : "Equip"}</button>`
+                          : ""
+                      }
+                      ${
+                        isConsumable
+                          ? `<button class="btn btn-success btn-xs" data-use-item="${esc(it.id)}" type="button" data-help="Use or drink this item (auto-rolls healing/effects and decrements uses).">${itype === "potion" ? "Drink" : itype === "scroll" ? "Cast" : "Use"}</button>`
+                          : ""
+                      }
+                      ${
+                        hasCharges
+                          ? `<button class="btn btn-xs" data-spend-chg="${esc(it.id)}" type="button" title="Spend 1 charge">-1 Chg</button>
+                             <button class="btn btn-ghost btn-xs" data-rechg="${esc(it.id)}" type="button" title="Recharge to full">↻</button>`
+                          : ""
+                      }
                       ${activeShared ? `<button class="btn btn-primary btn-xs" data-to-shared="${esc(it.id)}" type="button">→ Bag</button>` : ""}
                       ${
                         canTrade && otherPlayers.length > 0
                           ? `<select class="select select-sm" data-give-player="${esc(it.id)}" style="padding:2px 6px; font-size:11.5px;"><option value="">Give...</option>${giveOpts}</select>`
                           : ""
                       }
+                      <button class="btn btn-xs" data-edit-personal="${esc(it.id)}" type="button">Edit</button>
                       <button class="btn btn-ghost btn-xs" data-del-personal="${esc(it.id)}" type="button">✕</button>
                     </div>
                   </div>
@@ -173,7 +202,7 @@ export class InventoryController {
       </div>
     `;
 
-    const dragTip = `<div style="font-size:11.5px; color:var(--text-muted); padding:0 2px;">Tip: <strong>Drag &amp; drop</strong> any item card between Personal Inventory and Bag of Holding!</div>`;
+    const dragTip = `<div style="font-size:11.5px; color:var(--text-muted); padding:0 2px;">Tip: <strong>Drag &amp; drop</strong> items between Backpack and Bag of Holding · Click <strong>Equip</strong> on weapons/armor to auto-sync attacks &amp; AC, or <strong>Drink/Use</strong> on consumables!</div>`;
 
     container.innerHTML =
       this.focusMode === "personal"
@@ -250,6 +279,111 @@ export class InventoryController {
     container.querySelector("#btn-dm-add-shared-item")?.addEventListener("click", () => {
       if (!activeShared) return;
       this.openAddItemModal("shared", activeShared.id, `Add Item to ${activeShared.name}`, true);
+    });
+
+    // Typed Item Integration Actions (Equip, Drink/Use, Charges, Edit)
+    container.querySelectorAll("[data-equip-item]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!targetPlayer) return;
+        const res = await this.ctx.sendAction("toggle_equip_item", {
+          player_id: targetPlayer.id,
+          item_id: btn.dataset.equipItem,
+          sync_sheet: true,
+        });
+        if (res?.ok) {
+          this.ctx.showToast(res.equipped ? `Equipped! (Sheet AC: ${res.ac})` : "Unequipped item.", "success");
+        }
+      });
+    });
+
+    container.querySelectorAll("[data-use-item]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!targetPlayer) return;
+        const res = await this.ctx.sendAction("use_item", {
+          player_id: targetPlayer.id,
+          item_id: btn.dataset.useItem,
+          mode: "use",
+        });
+        if (res?.ok) {
+          if (res.healed > 0) this.ctx.showToast(`Healed +${res.healed} HP!`, "success");
+          else if (res.roll) this.ctx.showToast(`Used item — rolled ${res.roll.total} (${res.roll.details})`, "info");
+          else this.ctx.showToast("Item used!", "info");
+        }
+      });
+    });
+
+    container.querySelectorAll("[data-spend-chg]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!targetPlayer) return;
+        const res = await this.ctx.sendAction("use_item", {
+          player_id: targetPlayer.id,
+          item_id: btn.dataset.spendChg,
+          mode: "spend_charge",
+          amount: 1,
+        });
+        if (res?.ok) this.ctx.showToast(`Spent 1 charge (${res.charges} remaining).`, "info");
+      });
+    });
+
+    container.querySelectorAll("[data-rechg]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!targetPlayer) return;
+        const res = await this.ctx.sendAction("use_item", {
+          player_id: targetPlayer.id,
+          item_id: btn.dataset.rechg,
+          mode: "recharge",
+          amount: 0,
+        });
+        if (res?.ok) this.ctx.showToast(`Recharged to ${res.charges} charges!`, "success");
+      });
+    });
+
+    container.querySelectorAll("[data-edit-personal]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!targetPlayer) return;
+        const it = (targetPlayer.sheet?.inventory || []).find((x) => x.id === btn.dataset.editPersonal);
+        if (!it) return;
+        openTypedItemModal(this.ctx, {
+          title: `Edit ${it.name}`,
+          submitLabel: "Save Item",
+          existing: it,
+          showQty: true,
+          showDmFlags: isDM,
+          onSubmit: async (payload) => {
+            await this.ctx.sendAction("update_item", {
+              target_type: "player",
+              target_id: targetPlayer.id,
+              item_id: it.id,
+              updates: payload,
+            });
+            this.ctx.showToast("Item updated!", "success");
+          },
+        });
+      });
+    });
+
+    container.querySelectorAll("[data-edit-shared]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!activeShared) return;
+        const it = (activeShared.items || []).find((x) => x.id === btn.dataset.editShared);
+        if (!it) return;
+        openTypedItemModal(this.ctx, {
+          title: `Edit ${it.name}`,
+          submitLabel: "Save Item",
+          existing: it,
+          showQty: true,
+          showDmFlags: true,
+          onSubmit: async (payload) => {
+            await this.ctx.sendAction("update_item", {
+              target_type: "shared",
+              target_id: activeShared.id,
+              item_id: it.id,
+              updates: payload,
+            });
+            this.ctx.showToast("Loot updated!", "success");
+          },
+        });
+      });
     });
 
     container.querySelectorAll("[data-to-shared]").forEach((btn) => {
@@ -345,122 +479,20 @@ export class InventoryController {
   }
 
   openAddItemModal(targetType, targetId, title, isDM) {
-    const comp = this.ctx.getCompendium?.() || {};
-    const compItems = [
-      ...(comp.equipment || []).map((e) => ({
-        key: `eq:${e.name}`,
-        name: e.name,
-        weight: Number(e.weight || 0),
-        category: e.category || "Gear",
-        rarity: "Common",
-        description: e.stats || "",
-        tag: `${e.subtype || e.category}${e.cost ? ` · ${e.cost}` : ""}`,
-      })),
-      ...(comp.magic_items || []).map((m) => ({
-        key: `mag:${m.name}`,
-        name: m.name,
-        weight: Number(m.weight || 0),
-        category: m.category === "Weapon" || m.category === "Armor" || m.category === "Consumable" ? m.category : "Magic Item",
-        rarity: m.rarity || "Uncommon",
-        description: m.description || "",
-        tag: `${m.rarity || "Magic"} · ${m.category || "Wondrous"}`,
-      })),
-    ];
-
-    this.ctx.openModal(
+    openTypedItemModal(this.ctx, {
       title,
-      `<form id="add-item-form" class="form-stack">
-        ${
-          compItems.length
-            ? `<div style="padding:9px; border-radius:9px; background:var(--bg-input); border:1px solid var(--border); display:flex; flex-direction:column; gap:6px;">
-                <label class="field-label" style="margin:0;">Autofill from 5e Items Compendium (${compItems.length} Basic &amp; Magic Items)</label>
-                <input id="it-comp-search" class="input input-sm" placeholder="Filter by item name or type (e.g. Longsword, Shield, Potion, Rope)..." />
-                <div style="display:flex; gap:6px;">
-                  <select id="it-comp-select" class="select select-sm" style="flex:1;">
-                    <option value="">Choose a known 5e item to autofill...</option>
-                    ${compItems
-                      .map((it) => `<option value="${esc(it.key)}">${esc(it.name)} (${esc(it.tag)} · ${it.weight} lb)</option>`)
-                      .join("")}
-                  </select>
-                  <button type="button" class="btn btn-xs" id="btn-it-comp-fill">Autofill</button>
-                </div>
-              </div>`
-            : ""
-        }
-        <div><label class="field-label">Item Name</label><input id="it-name" class="input" style="width:100%" placeholder="e.g. +1 Longsword, Healing Potion" required autofocus /></div>
-        <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px;">
-          <div><label class="field-label">Qty</label><input id="it-qty" class="input mono" type="number" min="1" value="1" style="width:100%" /></div>
-          <div><label class="field-label">Weight (lb)</label><input id="it-wt" class="input mono" type="number" step="0.25" min="0" value="1" style="width:100%" /></div>
-          <div><label class="field-label">Category</label><select id="it-cat" class="select" style="width:100%"><option>Gear</option><option>Weapon</option><option>Armor</option><option>Consumable</option><option>Magic Item</option><option>Treasure</option></select></div>
-        </div>
-        <div><label class="field-label">Description</label><textarea id="it-desc" class="textarea" rows="2"></textarea></div>
-        ${
-          isDM && targetType === "shared"
-            ? `<div style="display:flex; gap:14px; flex-wrap:wrap;">
-                <label class="switch"><input id="it-unid" type="checkbox" /><span>Unidentified</span></label>
-                <label class="switch"><input id="it-hid" type="checkbox" /><span>Hidden</span></label>
-              </div>`
-            : ""
-        }
-        <div style="display:flex; justify-content:flex-end; gap:8px;">
-          <button type="button" class="btn" id="modal-cancel">Cancel</button>
-          <button type="submit" class="btn btn-primary">Add Item</button>
-        </div>
-      </form>`,
-      (root) => {
-        let selectedRarity = "Common";
-        const searchEl = root.querySelector("#it-comp-search");
-        const selEl = root.querySelector("#it-comp-select");
-        searchEl?.addEventListener("input", () => {
-          const q = searchEl.value.trim().toLowerCase();
-          const list = q
-            ? compItems.filter(
-                (it) =>
-                  it.name.toLowerCase().includes(q) ||
-                  it.category.toLowerCase().includes(q) ||
-                  it.tag.toLowerCase().includes(q) ||
-                  it.description.toLowerCase().includes(q)
-              )
-            : compItems;
-          selEl.innerHTML =
-            `<option value="">Choose a known 5e item to autofill...</option>` +
-            list.map((it) => `<option value="${esc(it.key)}">${esc(it.name)} (${esc(it.tag)} · ${it.weight} lb)</option>`).join("");
+      submitLabel: "Add Item",
+      showQty: true,
+      showDmFlags: Boolean(isDM && targetType === "shared"),
+      onSubmit: async (payload) => {
+        await this.ctx.sendAction("add_item", {
+          target_type: targetType,
+          target_id: targetId,
+          item: payload,
         });
-        const applyFill = () => {
-          const it = compItems.find((x) => x.key === selEl?.value);
-          if (!it) return;
-          root.querySelector("#it-name").value = it.name;
-          root.querySelector("#it-wt").value = it.weight;
-          const catEl = root.querySelector("#it-cat");
-          if (catEl && [...catEl.options].some((o) => o.value === it.category)) {
-            catEl.value = it.category;
-          }
-          root.querySelector("#it-desc").value = it.description;
-          selectedRarity = it.rarity || "Common";
-        };
-        root.querySelector("#btn-it-comp-fill")?.addEventListener("click", applyFill);
-        selEl?.addEventListener("change", applyFill);
-
-        root.querySelector("#modal-cancel").addEventListener("click", () => this.ctx.closeModal());
-        root.querySelector("#add-item-form").addEventListener("submit", async (e) => {
-          e.preventDefault();
-          await this.ctx.sendAction("add_item", {
-            target_type: targetType,
-            target_id: targetId,
-            item: {
-              name: root.querySelector("#it-name").value.trim(),
-              qty: Math.max(1, Number(root.querySelector("#it-qty").value) || 1),
-              weight: Math.max(0, Number(root.querySelector("#it-wt").value) || 0),
-              category: root.querySelector("#it-cat").value,
-              rarity: selectedRarity,
-              description: root.querySelector("#it-desc").value.trim(),
-              unidentified: root.querySelector("#it-unid")?.checked || false,
-              hidden: root.querySelector("#it-hid")?.checked || false,
-            },
-          });
-          this.ctx.closeModal();
-        });
-      }
-    );
+        this.ctx.showToast(`Added "${payload.name}"!`, "success");
+      },
+    });
   }
 }
+

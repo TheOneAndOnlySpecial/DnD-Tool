@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import math
+import re
 import time
 import uuid
 from typing import Any
@@ -319,13 +321,90 @@ def default_enemy_templates() -> list[dict[str, Any]]:
 
 def default_item_templates() -> list[dict[str, Any]]:
     return [
-        {"id": "it_heal", "name": "Potion of Healing", "weight": 0.5, "category": "Consumable", "rarity": "Common", "description": "Regain 2d4 + 2 HP when consumed.", "unidentified": False},
-        {"id": "it_gheal", "name": "Potion of Greater Healing", "weight": 0.5, "category": "Consumable", "rarity": "Uncommon", "description": "Regain 4d4 + 4 HP when consumed.", "unidentified": False},
-        {"id": "it_sword1", "name": "+1 Longsword", "weight": 3.0, "category": "Weapon", "rarity": "Uncommon", "description": "+1 to attack and damage rolls (1d8 slashing, versatile 1d10).", "unidentified": False},
-        {"id": "it_cloak", "name": "Cloak of Protection", "weight": 1.0, "category": "Magic Item", "rarity": "Uncommon", "description": "+1 bonus to AC and all saving throws (attunement).", "unidentified": False},
-        {"id": "it_ring_fire", "name": "Ring of Fire Resistance", "weight": 0.1, "category": "Magic Item", "rarity": "Rare", "description": "Grants resistance to fire damage while worn.", "unidentified": True},
-        {"id": "it_scroll_fb", "name": "Spell Scroll: Fireball", "weight": 0.1, "category": "Consumable", "rarity": "Uncommon", "description": "Cast Fireball (3rd level, 8d6 fire, DC 15 DEX).", "unidentified": False},
-        {"id": "it_gold_pouch", "name": "Heavy Gold Pouch (100 gp)", "weight": 2.0, "category": "Treasure", "rarity": "Common", "description": "A leather pouch clinking with 100 gold pieces.", "unidentified": False},
+        {
+            "id": "it_heal",
+            "name": "Potion of Healing",
+            "item_type": "potion",
+            "weight": 0.5,
+            "value_gp": 50.0,
+            "category": "Consumable",
+            "rarity": "Common",
+            "description": "Regain 2d4 + 2 HP when consumed.",
+            "unidentified": False,
+            "props": {"effect_kind": "Healing", "effect_dice": "2d4+2", "action_type": "Action", "duration": "Instant", "uses": 1, "max_uses": 1},
+        },
+        {
+            "id": "it_gheal",
+            "name": "Potion of Greater Healing",
+            "item_type": "potion",
+            "weight": 0.5,
+            "value_gp": 150.0,
+            "category": "Consumable",
+            "rarity": "Uncommon",
+            "description": "Regain 4d4 + 4 HP when consumed.",
+            "unidentified": False,
+            "props": {"effect_kind": "Healing", "effect_dice": "4d4+4", "action_type": "Action", "duration": "Instant", "uses": 1, "max_uses": 1},
+        },
+        {
+            "id": "it_sword1",
+            "name": "+1 Longsword",
+            "item_type": "sword",
+            "weight": 3.0,
+            "value_gp": 500.0,
+            "category": "Weapon",
+            "rarity": "Uncommon",
+            "description": "+1 to attack and damage rolls (1d8 slashing, versatile 1d10).",
+            "unidentified": False,
+            "props": {"subtype": "Longsword", "damage_dice": "1d8", "damage_type": "slashing", "magic_bonus": 1, "versatile_dice": "1d10", "properties": ["Versatile", "Magical"]},
+        },
+        {
+            "id": "it_cloak",
+            "name": "Cloak of Protection",
+            "item_type": "wondrous",
+            "weight": 1.0,
+            "value_gp": 400.0,
+            "category": "Magic Item",
+            "rarity": "Uncommon",
+            "description": "+1 bonus to AC and all saving throws (attunement).",
+            "unidentified": False,
+            "props": {"slot": "Cloak / Back", "ac_bonus": 1, "save_bonus": 1, "requires_attunement": True},
+        },
+        {
+            "id": "it_ring_fire",
+            "name": "Ring of Fire Resistance",
+            "item_type": "wondrous",
+            "weight": 0.1,
+            "value_gp": 1500.0,
+            "category": "Magic Item",
+            "rarity": "Rare",
+            "description": "Grants resistance to fire damage while worn.",
+            "unidentified": True,
+            "props": {"slot": "Ring", "resistance": "Fire", "requires_attunement": True},
+        },
+        {
+            "id": "it_scroll_fb",
+            "name": "Spell Scroll: Fireball",
+            "item_type": "scroll",
+            "weight": 0.1,
+            "value_gp": 250.0,
+            "category": "Consumable",
+            "rarity": "Uncommon",
+            "description": "Cast Fireball (3rd level, 8d6 fire, DC 15 DEX).",
+            "unidentified": False,
+            "props": {"spell_name": "Fireball", "spell_level": 3, "save_dc": 15, "attack_bonus": "+7", "effect_dice": "8d6"},
+        },
+        {
+            "id": "it_gold_pouch",
+            "name": "Heavy Gold Pouch (100 gp)",
+            "item_type": "treasure",
+            "weight": 2.0,
+            "value_gp": 100.0,
+            "category": "Treasure",
+            "rarity": "Common",
+            "description": "A leather pouch clinking with 100 gold pieces.",
+            "unidentified": False,
+            "props": {"material": "Coin Pouch", "origin": "Dungeon Hoard"},
+        },
     ]
 
 
@@ -1072,4 +1151,830 @@ def default_demo_threads(players: list[dict[str, Any]]) -> list[dict[str, Any]]:
             }
         )
     return threads
+
+
+# =============================================================================
+# STRUCTURED TYPED ITEM SCHEMA & INTEGRATION HELPERS
+# =============================================================================
+
+ITEM_TYPE_TO_CATEGORY: dict[str, str] = {
+    "sword": "Weapon",
+    "melee_weapon": "Weapon",
+    "ranged_weapon": "Weapon",
+    "armor": "Armor",
+    "shield": "Armor",
+    "potion": "Consumable",
+    "scroll": "Consumable",
+    "consumable": "Consumable",
+    "wand_staff": "Magic Item",
+    "wondrous": "Magic Item",
+    "ammunition": "Gear",
+    "tool": "Gear",
+    "container": "Gear",
+    "gear": "Gear",
+    "treasure": "Treasure",
+    "quest": "Quest",
+}
+
+EQUIPPABLE_ITEM_TYPES = {"sword", "melee_weapon", "ranged_weapon", "armor", "shield", "wand_staff", "wondrous"}
+CONSUMABLE_ITEM_TYPES = {"potion", "scroll", "consumable"}
+
+
+def infer_item_type(category: str = "", name: str = "", subtype: str = "") -> str:
+    """Infer a structured item_type from legacy category/name/subtype fields."""
+    low_name = (name or "").lower()
+    low_sub = (subtype or "").lower()
+    low_cat = (category or "").lower()
+
+    if any(k in low_name for k in ("sword", "rapier", "scimitar", "blade", "katana", "sabre", "saber", "claymore")):
+        return "sword"
+    if "shield" in low_name or "shield" in low_sub:
+        return "shield"
+    if "scroll" in low_name:
+        return "scroll"
+    if "potion" in low_name or "elixir" in low_name or "antitoxin" in low_name:
+        return "potion"
+    if any(k in low_name for k in ("wand", "staff", "rod")) or low_cat in ("wand", "staff", "rod"):
+        return "wand_staff"
+    if any(k in low_name for k in ("arrow", "bolt", "bullet", "needle")) or "ammunition" in low_sub:
+        return "ammunition"
+    if any(k in low_name for k in ("bow", "crossbow", "sling", "dart", "blowgun")) or "ranged" in low_sub:
+        return "ranged_weapon"
+    if "weapon" in low_cat or "melee" in low_sub:
+        return "melee_weapon"
+    if "armor" in low_cat or "armor" in low_sub or any(k in low_name for k in ("mail", "plate", "leather", "breastplate")):
+        return "armor"
+    if "tool" in low_sub or "kit" in low_name or "tools" in low_name:
+        return "tool"
+    if "container" in low_sub or "pack" in low_sub or "backpack" in low_name or "bag of holding" in low_name or "pouch" in low_name:
+        if "gold pouch" in low_name:
+            return "treasure"
+        return "container"
+    if low_cat in ("magic item", "wondrous", "ring"):
+        return "wondrous"
+    if low_cat == "consumable":
+        return "consumable"
+    if low_cat == "treasure":
+        return "treasure"
+    if low_cat == "quest":
+        return "quest"
+    return "gear"
+
+
+def parse_cost_to_gp(raw: Any) -> float:
+    """Parse a 5e cost string like '15 gp', '5 sp', '1,500 gp', or numeric value into gp float."""
+    if raw is None or raw == "":
+        return 0.0
+    if isinstance(raw, (int, float)):
+        return max(0.0, round(float(raw), 4))
+    text = str(raw).strip().lower().replace(",", "")
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(pp|gp|ep|sp|cp)?", text)
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = m.group(2) or "gp"
+    mult = {"pp": 10.0, "gp": 1.0, "ep": 0.5, "sp": 0.1, "cp": 0.01}.get(unit, 1.0)
+    return max(0.0, round(val * mult, 4))
+
+
+def format_item_summary(item_type: str, props: dict[str, Any]) -> str:
+    """Generate a concise human-readable mechanical summary from structured item props."""
+    p = props or {}
+    parts: list[str] = []
+    if item_type in ("sword", "melee_weapon", "ranged_weapon"):
+        if p.get("subtype"):
+            parts.append(str(p["subtype"]))
+        mb = int(p.get("magic_bonus", 0) or 0)
+        if mb:
+            parts.append(f"+{mb} atk/dmg" if mb > 0 else f"{mb} atk/dmg")
+        if p.get("damage_dice"):
+            parts.append(f"{p['damage_dice']} {p.get('damage_type', 'slashing')}".strip())
+        if p.get("extra_damage"):
+            parts.append(f"+ {p['extra_damage']}")
+        if p.get("versatile_dice"):
+            parts.append(f"Versatile ({p['versatile_dice']})")
+        if item_type == "ranged_weapon" and (p.get("range_normal") or p.get("range_long")):
+            parts.append(f"Range {p.get('range_normal', 30)}/{p.get('range_long', 120)} ft")
+        elif p.get("thrown_range"):
+            parts.append(f"Thrown ({p['thrown_range']})")
+        if p.get("properties"):
+            props_list = p["properties"] if isinstance(p["properties"], list) else [str(p["properties"])]
+            if props_list:
+                parts.append(", ".join(str(x) for x in props_list))
+    elif item_type == "armor":
+        tier = p.get("armor_tier", "Light Armor")
+        base_ac = int(p.get("base_ac", 11) or 11)
+        mb = int(p.get("magic_bonus", 0) or 0)
+        dex_cap = p.get("dex_cap", "full")
+        ac_str = f"AC {base_ac + mb}"
+        if dex_cap == "full":
+            ac_str += " + DEX"
+        elif dex_cap == "max2":
+            ac_str += " + DEX (max 2)"
+        parts.extend([str(tier), ac_str])
+        if int(p.get("min_str", 0) or 0) > 0:
+            parts.append(f"STR {p['min_str']} req")
+        if p.get("stealth_disadvantage"):
+            parts.append("Stealth Disadv.")
+    elif item_type == "shield":
+        ac_b = int(p.get("ac_bonus", 2) or 2) + int(p.get("magic_bonus", 0) or 0)
+        parts.append(f"+{ac_b} AC")
+        if p.get("special_effect"):
+            parts.append(str(p["special_effect"]))
+    elif item_type == "potion":
+        if p.get("effect_kind"):
+            parts.append(str(p["effect_kind"]))
+        if p.get("effect_dice"):
+            parts.append(str(p["effect_dice"]))
+        if p.get("action_type"):
+            parts.append(str(p["action_type"]))
+        if p.get("duration") and str(p["duration"]).lower() != "instant":
+            parts.append(f"Duration: {p['duration']}")
+    elif item_type == "scroll":
+        if p.get("spell_name"):
+            parts.append(f"Cast {p['spell_name']}")
+        lvl = p.get("spell_level")
+        if lvl is not None and lvl != "":
+            parts.append("Cantrip" if int(lvl) == 0 else f"Lvl {lvl}")
+        if p.get("save_dc"):
+            parts.append(f"DC {p['save_dc']}")
+        if p.get("attack_bonus"):
+            parts.append(f"Atk {p['attack_bonus']}")
+    elif item_type == "consumable":
+        if p.get("effect_kind"):
+            parts.append(str(p["effect_kind"]))
+        if p.get("effect_dice"):
+            parts.append(str(p["effect_dice"]))
+        if p.get("save_dc"):
+            parts.append(f"DC {p['save_dc']} {p.get('save_ability', '')}".strip())
+        if p.get("range_ft"):
+            parts.append(f"Range {p['range_ft']} ft")
+    elif item_type == "wand_staff":
+        if p.get("focus_kind"):
+            parts.append(str(p["focus_kind"]))
+        mc = int(p.get("max_charges", 0) or 0)
+        cc = int(p.get("charges", mc) or 0)
+        if mc > 0:
+            parts.append(f"{cc}/{mc} charges")
+        if p.get("recharge"):
+            parts.append(f"Recharge: {p['recharge']}")
+        if int(p.get("spell_bonus", 0) or 0):
+            parts.append(f"+{int(p['spell_bonus'])} Spell Atk/DC")
+    elif item_type == "wondrous":
+        if p.get("slot"):
+            parts.append(str(p["slot"]))
+        if int(p.get("ac_bonus", 0) or 0):
+            parts.append(f"+{int(p['ac_bonus'])} AC")
+        if int(p.get("save_bonus", 0) or 0):
+            parts.append(f"+{int(p['save_bonus'])} Saves")
+        if p.get("ability_mod_note"):
+            parts.append(str(p["ability_mod_note"]))
+        if p.get("resistance"):
+            parts.append(f"Resist {p['resistance']}")
+        mc = int(p.get("max_charges", 0) or 0)
+        if mc > 0:
+            parts.append(f"{int(p.get('charges', mc) or 0)}/{mc} charges")
+    elif item_type == "ammunition":
+        if p.get("ammo_kind"):
+            parts.append(str(p["ammo_kind"]))
+        if int(p.get("magic_bonus", 0) or 0):
+            parts.append(f"+{int(p['magic_bonus'])} Magic")
+        if p.get("extra_damage"):
+            parts.append(f"+ {p['extra_damage']}")
+    elif item_type == "tool":
+        if p.get("tool_kind"):
+            parts.append(str(p["tool_kind"]))
+        if p.get("linked_ability"):
+            parts.append(f"({str(p['linked_ability']).upper()})")
+        if int(p.get("max_uses", 0) or 0) > 0:
+            parts.append(f"{int(p.get('uses', p['max_uses']) or 0)}/{p['max_uses']} uses")
+    elif item_type == "container":
+        if p.get("capacity_lb"):
+            parts.append(f"Holds {p['capacity_lb']} lb")
+        if p.get("extradimensional"):
+            parts.append("Extradimensional")
+    elif item_type == "gear":
+        if p.get("gear_subtype"):
+            parts.append(str(p["gear_subtype"]))
+        if int(p.get("bright_light_ft", 0) or 0) > 0:
+            parts.append(f"Light {p['bright_light_ft']}/{p.get('dim_light_ft', p['bright_light_ft'])} ft")
+        if p.get("duration"):
+            parts.append(str(p["duration"]))
+    elif item_type == "treasure":
+        if p.get("material"):
+            parts.append(str(p["material"]))
+        if p.get("origin"):
+            parts.append(str(p["origin"]))
+    elif item_type == "quest":
+        if p.get("quest_link"):
+            parts.append(f"Quest: {p['quest_link']}")
+        if p.get("unlock_target"):
+            parts.append(f"Key: {p['unlock_target']}")
+
+    if p.get("requires_attunement"):
+        parts.append("Requires Attunement")
+    return " · ".join(x for x in parts if x)
+
+
+def normalize_item(raw: dict[str, Any], *, keep_id: bool = True, is_dm: bool = True) -> dict[str, Any]:
+    """Normalize an item payload into the unified structured item model across inventory, library, chests, and shops."""
+    name = str(raw.get("name") or "New Item").strip()[:100]
+    raw_type = str(raw.get("item_type") or "").strip().lower()
+    if raw_type not in ITEM_TYPE_TO_CATEGORY:
+        raw_type = infer_item_type(str(raw.get("category") or ""), name, str(raw.get("subtype") or ""))
+    category = ITEM_TYPE_TO_CATEGORY.get(raw_type, str(raw.get("category") or "Gear"))
+
+    props_in = raw.get("props") if isinstance(raw.get("props"), dict) else {}
+    props = copy.deepcopy(props_in)
+
+    # Ensure current charges/uses initialized cleanly if max is set
+    if "max_charges" in props:
+        try:
+            mc = max(0, int(props.get("max_charges") or 0))
+            props["max_charges"] = mc
+            if "charges" not in props or props["charges"] is None:
+                props["charges"] = mc
+            else:
+                props["charges"] = max(0, min(mc, int(props.get("charges") or 0))) if mc > 0 else 0
+        except (ValueError, TypeError):
+            props["max_charges"] = 0
+            props["charges"] = 0
+    if "max_uses" in props:
+        try:
+            mu = max(0, int(props.get("max_uses") or 0))
+            props["max_uses"] = mu
+            if "uses" not in props or props["uses"] is None:
+                props["uses"] = mu
+            else:
+                props["uses"] = max(0, min(mu, int(props.get("uses") or 0))) if mu > 0 else 0
+        except (ValueError, TypeError):
+            props["max_uses"] = 0
+            props["uses"] = 0
+
+    try:
+        qty = max(1, int(raw.get("qty", 1) or 1))
+    except (ValueError, TypeError):
+        qty = 1
+    try:
+        weight = max(0.0, round(float(raw.get("weight", 0.0) or 0.0), 3))
+    except (ValueError, TypeError):
+        weight = 0.0
+
+    val_gp = parse_cost_to_gp(raw.get("value_gp", raw.get("price_gp", raw.get("cost", 0.0))))
+    desc = str(raw.get("description") or "").strip()
+    if not desc:
+        desc = format_item_summary(raw_type, props)
+
+    item_id = str(raw.get("id") or "") if keep_id else ""
+    return {
+        "id": item_id or new_id("itm"),
+        "name": name,
+        "item_type": raw_type,
+        "qty": qty,
+        "weight": weight,
+        "value_gp": val_gp,
+        "category": category,
+        "rarity": str(raw.get("rarity") or "Common"),
+        "description": desc,
+        "props": props,
+        "equipped": bool(raw.get("equipped", False)),
+        "attuned": bool(raw.get("attuned", False)),
+        "unidentified": bool(raw.get("unidentified", False)) if is_dm else False,
+        "hidden": bool(raw.get("hidden", False)) if is_dm else False,
+    }
+
+
+def compute_ability_mod(sheet: dict[str, Any], ab_key: str) -> int:
+    ab = (sheet.get("abilities") or {}).get(ab_key) or {}
+    ov = ab.get("mod_override")
+    if ov is not None and ov != "":
+        try:
+            return int(ov)
+        except (ValueError, TypeError):
+            pass
+    try:
+        score = int(ab.get("score", 10) or 10)
+    except (ValueError, TypeError):
+        score = 10
+    return (score - 10) // 2
+
+
+def compute_save_mod(sheet: dict[str, Any], ab_key: str) -> int:
+    ab = (sheet.get("abilities") or {}).get(ab_key) or {}
+    ov = ab.get("save_override")
+    if ov is not None and ov != "":
+        try:
+            return int(ov)
+        except (ValueError, TypeError):
+            pass
+    pb = int(sheet.get("proficiency_bonus", 2) or 2)
+    base = compute_ability_mod(sheet, ab_key) + (pb if ab.get("save_prof") else 0)
+    # Include equipped wondrous item save bonus if any
+    bonus = 0
+    for it in (sheet.get("inventory") or []):
+        if it.get("equipped") and isinstance(it.get("props"), dict):
+            bonus += int(it["props"].get("save_bonus", 0) or 0)
+    return base + bonus
+
+
+def compute_skill_mod(sheet: dict[str, Any], skill_key: str) -> int:
+    skill_map = {k: ab for k, _lbl, ab in SKILL_LIST}
+    ab_key = skill_map.get(skill_key, "wis")
+    sk = (sheet.get("skills") or {}).get(skill_key) or {}
+    ov = sk.get("override")
+    if ov is not None and ov != "":
+        try:
+            return int(ov)
+        except (ValueError, TypeError):
+            pass
+    pb = int(sheet.get("proficiency_bonus", 2) or 2)
+    prof = int(sk.get("prof", 0) or 0)
+    return compute_ability_mod(sheet, ab_key) + pb * prof
+
+
+def compute_sheet_passives(sheet: dict[str, Any]) -> dict[str, int]:
+    """Compute AC, Passive Perception, Investigation, Insight, and Spell Save DC."""
+    pb = int(sheet.get("proficiency_bonus", 2) or 2)
+    sc = sheet.get("spellcasting") or {}
+    sc_ab = sc.get("ability") or "int"
+    raw_dc = sc.get("save_dc")
+    try:
+        spell_dc = int(raw_dc) if raw_dc not in (None, "") else (8 + pb + compute_ability_mod(sheet, sc_ab))
+    except (ValueError, TypeError):
+        spell_dc = 8 + pb + compute_ability_mod(sheet, sc_ab)
+    return {
+        "ac": int(sheet.get("ac", 10) or 10),
+        "perception": 10 + compute_skill_mod(sheet, "perception"),
+        "investigation": 10 + compute_skill_mod(sheet, "investigation"),
+        "insight": 10 + compute_skill_mod(sheet, "insight"),
+        "spell_dc": spell_dc,
+    }
+
+
+def build_weapon_attack_from_item(sheet: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+    """Build a 5e Character Sheet attack entry directly from a structured weapon item."""
+    props = item.get("props") or {}
+    itype = item.get("item_type", "melee_weapon")
+    pb = int(sheet.get("proficiency_bonus", 2) or 2)
+    str_mod = compute_ability_mod(sheet, "str")
+    dex_mod = compute_ability_mod(sheet, "dex")
+    w_props = props.get("properties") or []
+    is_finesse = any(str(x).lower() == "finesse" for x in w_props)
+    if itype == "ranged_weapon":
+        ab_mod = max(str_mod, dex_mod) if is_finesse else dex_mod
+    else:
+        ab_mod = max(str_mod, dex_mod) if is_finesse else str_mod
+    magic_b = int(props.get("magic_bonus", 0) or 0)
+    atk_bonus = ab_mod + pb + magic_b
+    dmg_mod = ab_mod + magic_b
+    dmg_dice = str(props.get("damage_dice") or "1d6").strip()
+    dmg_type = str(props.get("damage_type") or "slashing").strip()
+    mod_str = f"+{dmg_mod}" if dmg_mod > 0 else (str(dmg_mod) if dmg_mod < 0 else "")
+    dmg_str = f"{dmg_dice}{mod_str} {dmg_type}".strip()
+    if props.get("extra_damage"):
+        dmg_str += f" + {props['extra_damage']}"
+    notes_bits = []
+    if props.get("versatile_dice"):
+        notes_bits.append(f"Versatile {props['versatile_dice']}{mod_str}")
+    if itype == "ranged_weapon" and (props.get("range_normal") or props.get("range_long")):
+        notes_bits.append(f"Range {props.get('range_normal', 30)}/{props.get('range_long', 120)} ft")
+    elif props.get("thrown_range"):
+        notes_bits.append(f"Thrown {props['thrown_range']}")
+    if w_props:
+        notes_bits.append(", ".join(str(x) for x in w_props))
+    return {
+        "id": f"atk_itm_{item['id']}",
+        "source_item_id": item["id"],
+        "name": item["name"],
+        "bonus": f"+{atk_bonus}" if atk_bonus >= 0 else str(atk_bonus),
+        "damage": dmg_str,
+        "notes": " · ".join(notes_bits),
+    }
+
+
+def compute_equipped_ac(sheet: dict[str, Any]) -> int | None:
+    """Calculate total AC from currently equipped armor, shield, and wondrous AC bonus items. Returns None if no AC gear equipped."""
+    inv = sheet.get("inventory") or []
+    dex_mod = compute_ability_mod(sheet, "dex")
+    equipped_armor = None
+    shield_bonus = 0
+    misc_ac_bonus = 0
+    has_any = False
+
+    for it in inv:
+        if not it.get("equipped"):
+            continue
+        itype = it.get("item_type") or infer_item_type(it.get("category", ""), it.get("name", ""))
+        props = it.get("props") or {}
+        if itype == "armor":
+            has_any = True
+            equipped_armor = props
+        elif itype == "shield":
+            has_any = True
+            shield_bonus = max(shield_bonus, int(props.get("ac_bonus", 2) or 2) + int(props.get("magic_bonus", 0) or 0))
+        elif itype == "wondrous" and int(props.get("ac_bonus", 0) or 0) != 0:
+            has_any = True
+            misc_ac_bonus += int(props.get("ac_bonus", 0) or 0)
+
+    if not has_any:
+        return None
+
+    if equipped_armor is not None:
+        base_ac = int(equipped_armor.get("base_ac", 11) or 11) + int(equipped_armor.get("magic_bonus", 0) or 0)
+        dex_cap = equipped_armor.get("dex_cap", "full")
+        if dex_cap == "none":
+            applied_dex = 0
+        elif dex_cap == "max2":
+            applied_dex = min(2, dex_mod)
+        else:
+            applied_dex = dex_mod
+        return max(1, base_ac + applied_dex + shield_bonus + misc_ac_bonus)
+    return max(1, 10 + dex_mod + shield_bonus + misc_ac_bonus)
+
+
+# =============================================================================
+# 5e CURRENCY ARITHMETIC (EXACT COPPER BASE)
+# =============================================================================
+
+COIN_CP_VALUES = {"pp": 1000, "gp": 100, "ep": 50, "sp": 10, "cp": 1}
+
+
+def currency_to_cp(cur: dict[str, Any] | None) -> int:
+    if not cur:
+        return 0
+    total = 0
+    for coin, mult in COIN_CP_VALUES.items():
+        try:
+            total += max(0, int(cur.get(coin, 0) or 0)) * mult
+        except (ValueError, TypeError):
+            pass
+    return total
+
+
+def cp_to_coin_breakdown(total_cp: int) -> dict[str, int]:
+    """Convert copper amount into clean gp / sp / cp breakdown (no awkward ep)."""
+    rem = max(0, int(total_cp))
+    gp = rem // 100
+    rem %= 100
+    sp = rem // 10
+    cp = rem % 10
+    return {"cp": cp, "sp": sp, "ep": 0, "gp": gp, "pp": 0}
+
+
+def add_cp_to_currency(cur: dict[str, Any], add_cp: int) -> dict[str, int]:
+    out = {c: max(0, int(cur.get(c, 0) or 0)) for c in ("cp", "sp", "ep", "gp", "pp")}
+    added = cp_to_coin_breakdown(add_cp)
+    for c in ("gp", "sp", "cp"):
+        out[c] += added[c]
+    return out
+
+
+def deduct_cp_from_currency(cur: dict[str, Any], cost_cp: int) -> tuple[bool, dict[str, int]]:
+    """Deduct cost_cp from currency dict using exact change-making. Returns (ok, new_currency)."""
+    have_cp = currency_to_cp(cur)
+    need_cp = max(0, int(cost_cp))
+    if have_cp < need_cp:
+        return False, {c: max(0, int(cur.get(c, 0) or 0)) for c in ("cp", "sp", "ep", "gp", "pp")}
+    out = {c: max(0, int(cur.get(c, 0) or 0)) for c in ("cp", "sp", "ep", "gp", "pp")}
+    # Try simple gp-only deduction if possible to preserve platinum/silver nicely
+    if need_cp % 100 == 0 and out["gp"] * 100 >= need_cp:
+        out["gp"] -= need_cp // 100
+        return True, out
+    # General exact change-making across denominations
+    leftover = have_cp - need_cp
+    # Preserve platinum as much as possible if they had platinum
+    pp = min(out["pp"], leftover // 1000)
+    leftover -= pp * 1000
+    gp = leftover // 100
+    leftover %= 100
+    sp = leftover // 10
+    cp = leftover % 10
+    return True, {"cp": cp, "sp": sp, "ep": 0, "gp": gp, "pp": pp}
+
+
+# =============================================================================
+# 5e ENCOUNTER DIFFICULTY & CR -> XP CALCULATOR
+# =============================================================================
+
+CR_XP_TABLE: dict[str, int] = {
+    "0": 10,
+    "1/8": 25,
+    "1/4": 50,
+    "1/2": 100,
+    "1": 200,
+    "2": 450,
+    "3": 700,
+    "4": 1100,
+    "5": 1800,
+    "6": 2300,
+    "7": 2900,
+    "8": 3900,
+    "9": 5000,
+    "10": 5900,
+    "11": 7200,
+    "12": 8400,
+    "13": 10000,
+    "14": 11500,
+    "15": 13000,
+    "16": 15000,
+    "17": 18000,
+    "18": 20000,
+    "19": 22000,
+    "20": 25000,
+    "21": 33000,
+    "22": 41000,
+    "23": 50000,
+    "24": 62000,
+    "25": 75000,
+    "30": 155000,
+}
+
+# Level -> (Easy, Medium, Hard, Deadly) per character
+LEVEL_XP_THRESHOLDS: dict[int, tuple[int, int, int, int]] = {
+    1: (25, 50, 75, 100),
+    2: (50, 100, 150, 200),
+    3: (75, 150, 225, 400),
+    4: (125, 250, 375, 500),
+    5: (250, 500, 750, 1100),
+    6: (300, 600, 900, 1400),
+    7: (350, 750, 1100, 1700),
+    8: (450, 900, 1400, 2100),
+    9: (550, 1100, 1600, 2400),
+    10: (600, 1200, 1900, 2800),
+    11: (800, 1600, 2400, 3600),
+    12: (1000, 2000, 3000, 4500),
+    13: (1100, 2200, 3400, 5100),
+    14: (1250, 2500, 3800, 5700),
+    15: (1400, 2800, 4300, 6400),
+    16: (1600, 3200, 4800, 7200),
+    17: (2000, 3900, 5900, 8800),
+    18: (2100, 4200, 6300, 9500),
+    19: (2400, 4900, 7300, 10900),
+    20: (2800, 5700, 8500, 12700),
+}
+
+
+def calculate_encounter_difficulty(entries: list[dict[str, Any]], player_levels: list[int]) -> dict[str, Any]:
+    """Compute official 5e encounter XP, adjusted XP, party thresholds, and difficulty rating."""
+    levels = [max(1, min(20, int(l or 1))) for l in (player_levels or [1, 1, 1, 1])]
+    party_size = len(levels)
+    easy = sum(LEVEL_XP_THRESHOLDS[l][0] for l in levels)
+    medium = sum(LEVEL_XP_THRESHOLDS[l][1] for l in levels)
+    hard = sum(LEVEL_XP_THRESHOLDS[l][2] for l in levels)
+    deadly = sum(LEVEL_XP_THRESHOLDS[l][3] for l in levels)
+
+    raw_xp = 0
+    total_monsters = 0
+    for e in entries or []:
+        qty = max(1, int(e.get("qty", 1) or 1))
+        cr = str(e.get("cr") or "1/4").strip()
+        raw_xp += CR_XP_TABLE.get(cr, 50) * qty
+        total_monsters += qty
+
+    # Standard DMG monster count multipliers
+    mult_steps = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0]
+    if total_monsters <= 1:
+        idx = 1
+    elif total_monsters == 2:
+        idx = 2
+    elif total_monsters <= 6:
+        idx = 3
+    elif total_monsters <= 10:
+        idx = 4
+    elif total_monsters <= 14:
+        idx = 5
+    else:
+        idx = 6
+    if party_size < 3:
+        idx = min(len(mult_steps) - 1, idx + 1)
+    elif party_size >= 6:
+        idx = max(0, idx - 1)
+    multiplier = mult_steps[idx] if total_monsters > 0 else 1.0
+    adjusted_xp = int(round(raw_xp * multiplier))
+
+    if total_monsters == 0 or adjusted_xp < easy:
+        rating = "Trivial"
+    elif adjusted_xp < medium:
+        rating = "Easy"
+    elif adjusted_xp < hard:
+        rating = "Medium"
+    elif adjusted_xp < deadly:
+        rating = "Hard"
+    else:
+        rating = "Deadly"
+
+    return {
+        "total_monsters": total_monsters,
+        "raw_xp": raw_xp,
+        "multiplier": multiplier,
+        "adjusted_xp": adjusted_xp,
+        "rating": rating,
+        "thresholds": {"easy": easy, "medium": medium, "hard": hard, "deadly": deadly},
+        "party_size": party_size,
+    }
+
+
+def default_encounter_packs() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "enc_goblin_ambush",
+            "name": "Roadside Goblin Ambush",
+            "description": "4 Goblin scouts flanking from the treeline backed by 1 Bugbear brute.",
+            "map_id": "map_starter",
+            "default_hidden": True,
+            "entries": [
+                {
+                    "id": "ee_1",
+                    "name": "Goblin",
+                    "cr": "1/4",
+                    "size": "small",
+                    "hp": 7,
+                    "ac": 15,
+                    "speed": "30 ft",
+                    "creature_type": "Humanoid",
+                    "abilities": {"str": 8, "dex": 14, "con": 10, "int": 10, "wis": 8, "cha": 8},
+                    "attacks": [{"name": "Scimitar", "bonus": "+4", "damage": "1d6+2 slashing", "notes": "5 ft"}],
+                    "traits": "Nimble Escape (Disengage/Hide as bonus action).",
+                    "notes": "",
+                    "qty": 4,
+                    "hidden": True,
+                },
+                {
+                    "id": "ee_2",
+                    "name": "Bugbear",
+                    "cr": "1",
+                    "size": "medium",
+                    "hp": 27,
+                    "ac": 16,
+                    "speed": "30 ft",
+                    "creature_type": "Humanoid",
+                    "abilities": {"str": 15, "dex": 14, "con": 13, "int": 8, "wis": 11, "cha": 9},
+                    "attacks": [{"name": "Morningstar", "bonus": "+4", "damage": "2d8+2 piercing", "notes": "Brute"}],
+                    "traits": "Surprise Attack (+2d6 dmg round 1).",
+                    "notes": "Commands the ambush.",
+                    "qty": 1,
+                    "hidden": True,
+                },
+            ],
+            "created_at": now_ts(),
+        },
+        {
+            "id": "enc_crypt_patrol",
+            "name": "Chasm Crypt Guardians",
+            "description": "Skeleton patrol led by a Ghoul stalking the dark bridge.",
+            "map_id": "map_dungeon",
+            "default_hidden": False,
+            "entries": [
+                {
+                    "id": "ee_3",
+                    "name": "Skeleton",
+                    "cr": "1/4",
+                    "size": "medium",
+                    "hp": 13,
+                    "ac": 13,
+                    "speed": "30 ft",
+                    "creature_type": "Undead",
+                    "abilities": {"str": 10, "dex": 14, "con": 15, "int": 6, "wis": 8, "cha": 5},
+                    "attacks": [{"name": "Shortsword", "bonus": "+4", "damage": "1d6+2 piercing", "notes": "5 ft"}],
+                    "traits": "Vulnerable to bludgeoning.",
+                    "notes": "",
+                    "qty": 3,
+                    "hidden": False,
+                },
+                {
+                    "id": "ee_4",
+                    "name": "Ghoul",
+                    "cr": "1",
+                    "size": "medium",
+                    "hp": 22,
+                    "ac": 12,
+                    "speed": "30 ft",
+                    "creature_type": "Undead",
+                    "abilities": {"str": 13, "dex": 15, "con": 10, "int": 7, "wis": 10, "cha": 6},
+                    "attacks": [{"name": "Claws", "bonus": "+4", "damage": "2d4+2 slashing", "notes": "DC 10 CON or Paralyzed"}],
+                    "traits": "Immune to poison & exhaustion.",
+                    "notes": "",
+                    "qty": 1,
+                    "hidden": False,
+                },
+            ],
+            "created_at": now_ts(),
+        },
+    ]
+
+
+def default_handouts() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "hnd_bounty_notice",
+            "title": "Bounty Notice — The Chasm Bridge",
+            "category": "Quest",
+            "image_url": "",
+            "summary": "Posted on the Crossroads Tavern hearth by Captain Rowan.",
+            "body": "BY ORDER OF THE WATCH:\nStrange tremors and skeletal patrols have been spotted beneath the Chasm Bridge. A reward of 250 gp awaits any company able to clear the North Sanctum and recover the missing courier's satchel.",
+            "dm_notes": "Captain Rowan knows the courier carried a sealed cipher letter addressed to the Lord Mayor.",
+            "shared_notes": "",
+            "visibility": "all",
+            "visible_player_ids": [],
+            "revealed_at": now_ts(),
+            "created_at": now_ts(),
+        },
+        {
+            "id": "hnd_captain_rowan",
+            "title": "Captain Rowan of the Crossroads Watch",
+            "category": "NPC",
+            "image_url": "",
+            "summary": "Grizzled veteran guarding the east road caravan post.",
+            "body": "A silver-haired watch captain with a chipped steel pauldron and a dry sense of humor. Fiercely protective of travelers passing through the Crossroads Tavern.",
+            "dm_notes": "Secretly suspects a spy inside the tavern staff; responds well to DC 13 Persuasion.",
+            "shared_notes": "",
+            "visibility": "hidden",
+            "visible_player_ids": [],
+            "revealed_at": None,
+            "created_at": now_ts(),
+        },
+    ]
+
+
+def default_shops() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "shop_crossroads",
+            "name": "Crossroads Outfitter & Apothecary",
+            "keeper_name": "Maren the Quartermaster",
+            "description": "Travel gear, honed blades, shields, and fresh alchemical brews for adventurers heading east.",
+            "is_open": False,
+            "price_multiplier": 1.0,
+            "buyback_rate": 0.5,
+            "require_approval": False,
+            "allow_player_selling": True,
+            "stock": [
+                {
+                    **normalize_item(
+                        {
+                            "id": "stk_longsword",
+                            "name": "Longsword",
+                            "item_type": "sword",
+                            "weight": 3.0,
+                            "value_gp": 15.0,
+                            "rarity": "Common",
+                            "description": "1d8 slashing · Versatile (1d10)",
+                            "props": {"subtype": "Longsword", "damage_dice": "1d8", "damage_type": "slashing", "magic_bonus": 0, "versatile_dice": "1d10", "properties": ["Versatile"]},
+                        }
+                    ),
+                    "price_gp": 15.0,
+                    "stock_qty": 3,
+                },
+                {
+                    **normalize_item(
+                        {
+                            "id": "stk_shield",
+                            "name": "Steel Heater Shield",
+                            "item_type": "shield",
+                            "weight": 6.0,
+                            "value_gp": 10.0,
+                            "rarity": "Common",
+                            "description": "+2 AC (requires 1 free hand)",
+                            "props": {"ac_bonus": 2, "magic_bonus": 0},
+                        }
+                    ),
+                    "price_gp": 10.0,
+                    "stock_qty": 2,
+                },
+                {
+                    **normalize_item(
+                        {
+                            "id": "stk_potion_heal",
+                            "name": "Potion of Healing",
+                            "item_type": "potion",
+                            "weight": 0.5,
+                            "value_gp": 50.0,
+                            "rarity": "Common",
+                            "description": "Regain 2d4 + 2 HP when consumed.",
+                            "props": {"effect_kind": "Healing", "effect_dice": "2d4+2", "action_type": "Action", "duration": "Instant", "uses": 1, "max_uses": 1},
+                        }
+                    ),
+                    "price_gp": 50.0,
+                    "stock_qty": 5,
+                },
+                {
+                    **normalize_item(
+                        {
+                            "id": "stk_torch",
+                            "name": "Torch",
+                            "item_type": "gear",
+                            "weight": 1.0,
+                            "value_gp": 0.01,
+                            "rarity": "Common",
+                            "description": "20 ft bright / +20 ft dim light for 1 hr.",
+                            "props": {"gear_subtype": "Light Source", "bright_light_ft": 20, "dim_light_ft": 20, "duration": "1 hr"},
+                        }
+                    ),
+                    "price_gp": 0.01,
+                    "stock_qty": -1,
+                },
+            ],
+        }
+    ]
+
 

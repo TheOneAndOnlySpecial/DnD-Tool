@@ -1195,6 +1195,404 @@ class TabletopEndToEndTest(unittest.TestCase):
             ws_p.close()
             ws_dm.close()
 
+    def _latest_ws_state(self, ws: websocket.WebSocket) -> dict:
+        """Read at least one state frame and drain any additional queued frames to return the freshest state."""
+        latest = ws_recv_until(ws, "state")["data"]
+        ws.settimeout(0.15)
+        try:
+            while True:
+                msg = json.loads(ws.recv())
+                if msg.get("type") == "state":
+                    latest = msg["data"]
+        except Exception:
+            pass
+        finally:
+            ws.settimeout(5)
+        return latest
+
+    def test_rc_group_roll_prompts_blind_rolls_and_passives(self) -> None:
+        """Verify DM passive stats, blind roll secrecy, physical/digital roll calls, and 1-click outcome application."""
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        dm_tok = dm_auth["token"]
+
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_tok}", timeout=5)
+        ws_p1 = None
+        ws_p2 = None
+        try:
+            ws_recv_until(ws_dm, "state")
+            ws_call(ws_dm, "rst_rc", "reset_campaign", {})
+
+            _, p1 = http_json("POST", "/api/auth/player", {"name": "Alice", "character_name": "Lyra"})
+            _, p2 = http_json("POST", "/api/auth/player", {"name": "Bob", "character_name": "Bram"})
+            p1_id, p2_id = p1["player_id"], p2["player_id"]
+
+            ws_p1 = websocket.create_connection(f"{WS_URL}?role=player&player_id={p1_id}&token={p1['token']}", timeout=5)
+            ws_p2 = websocket.create_connection(f"{WS_URL}?role=player&player_id={p2_id}&token={p2['token']}", timeout=5)
+            self._latest_ws_state(ws_p1)
+            self._latest_ws_state(ws_p2)
+            dm_init = self._latest_ws_state(ws_dm)
+
+            # 1. DM view carries computed passive stats for every seated player
+            dm_p1 = next(p for p in dm_init["players"] if p["id"] == p1_id)
+            self.assertIn("passives", dm_p1)
+            for k in ("ac", "perception", "investigation", "insight", "spell_dc"):
+                self.assertIn(k, dm_p1["passives"])
+
+            # 2. Blind Roll Prompt: player must NOT see DC or rolled value, DM DOES see both
+            ack_br, _ = ws_call(
+                ws_dm,
+                "br1",
+                "create_roll_prompt",
+                {"kind": "skill", "key": "stealth", "dc": 15, "blind": True, "target_player_ids": [p1_id]},
+            )
+            self.assertTrue(ack_br["ok"])
+            br_id = ack_br["prompt"]["id"]
+
+            p1_st = self._latest_ws_state(ws_p1)
+            p1_br = next(pr for pr in p1_st["roll_prompts"] if pr["id"] == br_id)
+            self.assertNotIn("dc", p1_br, "Hidden DC must never leak to players")
+            self.assertTrue(p1_br["blind"])
+
+            ack_resp, p1_after = ws_call(ws_p1, "br_r1", "respond_roll_prompt", {"prompt_id": br_id, "source": "digital"})
+            self.assertTrue(ack_resp["ok"])
+            self.assertTrue(ack_resp["blind"])
+            self.assertNotIn("response", ack_resp)
+            p1_br_after = next(pr for pr in p1_after["roll_prompts"] if pr["id"] == br_id)
+            self.assertTrue(p1_br_after["responses"][p1_id]["responded"])
+            self.assertNotIn("total", p1_br_after["responses"][p1_id], "Blind roll total must stay hidden from player")
+            self.assertNotIn("passed", p1_br_after["responses"][p1_id])
+            self.assertFalse(any("(Blind)" in r.get("label", "") for r in p1_after["rolls"]))
+
+            dm_after_br = self._latest_ws_state(ws_dm)
+            dm_br = next(pr for pr in dm_after_br["roll_prompts"] if pr["id"] == br_id)
+            self.assertIn("total", dm_br["responses"][p1_id])
+            self.assertIn("passed", dm_br["responses"][p1_id])
+
+            # 3. Group DEX Save with Damage + Half-on-Pass + Condition-on-Fail
+            ws_call(ws_dm, "hp_set1", "update_sheet", {"player_id": p1_id, "sheet": {**dm_p1["sheet"], "hp": 30, "max_hp": 30, "temp_hp": 0}})
+            dm_p2 = next(p for p in dm_init["players"] if p["id"] == p2_id)
+            ws_call(ws_dm, "hp_set2", "update_sheet", {"player_id": p2_id, "sheet": {**dm_p2["sheet"], "hp": 30, "max_hp": 30, "temp_hp": 0}})
+
+            ack_fb, _ = ws_call(
+                ws_dm,
+                "fb1",
+                "create_roll_prompt",
+                {
+                    "kind": "save",
+                    "key": "dex",
+                    "label": "Fireball DEX Save",
+                    "dc": 15,
+                    "blind": False,
+                    "damage_expr": "20",
+                    "half_on_save": True,
+                    "condition_on_fail": "On Fire",
+                    "target_player_ids": [p1_id, p2_id],
+                },
+            )
+            self.assertTrue(ack_fb["ok"])
+            fb_id = ack_fb["prompt"]["id"]
+
+            # Player 1 passes (physical 18), Player 2 fails (physical 9)
+            a1, _ = ws_call(ws_p1, "fb_r1", "respond_roll_prompt", {"prompt_id": fb_id, "source": "physical", "physical_mode": "total", "raw_value": 18})
+            a2, _ = ws_call(ws_p2, "fb_r2", "respond_roll_prompt", {"prompt_id": fb_id, "source": "physical", "physical_mode": "total", "raw_value": 9})
+            self.assertTrue(a1["ok"] and a2["ok"])
+
+            ack_app, st_app = ws_call(
+                ws_dm,
+                "fb_apply",
+                "apply_roll_prompt_outcomes",
+                {"prompt_id": fb_id, "scope": "failed_and_half", "damage_override": 20, "apply_damage": True, "apply_condition": True},
+            )
+            self.assertTrue(ack_app["ok"])
+            p1_post = next(p for p in st_app["players"] if p["id"] == p1_id)
+            p2_post = next(p for p in st_app["players"] if p["id"] == p2_id)
+            self.assertEqual(p1_post["sheet"]["hp"], 20, "Passed hero should take half damage (10)")
+            self.assertNotIn("On Fire", p1_post["sheet"]["conditions"])
+            self.assertEqual(p2_post["sheet"]["hp"], 10, "Failed hero should take full damage (20)")
+            self.assertIn("On Fire", p2_post["sheet"]["conditions"])
+        finally:
+            if ws_p1:
+                ws_p1.close()
+            if ws_p2:
+                ws_p2.close()
+            ws_dm.close()
+
+    def test_rd_saved_encounter_packs_capture_and_deploy(self) -> None:
+        """Verify saving Encounter Packs, 1-click deployment + auto-initiative, and capturing map enemies."""
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_auth['token']}", timeout=5)
+        try:
+            init_st = ws_recv_until(ws_dm, "state")["data"]
+            active_map = init_st["active_map_id"]
+
+            ack_save, _ = ws_call(
+                ws_dm,
+                "ep1",
+                "save_encounter_pack",
+                {
+                    "name": "Crypt Ambush Pack",
+                    "description": "2 Skeletons + 1 Ghoul",
+                    "map_id": active_map,
+                    "default_hidden": True,
+                    "entries": [
+                        {"name": "Crypt Skeleton", "cr": "1/4", "hp": 13, "ac": 13, "qty": 2, "hidden": True, "abilities": {"str": 10, "dex": 14, "con": 15, "int": 6, "wis": 8, "cha": 5}},
+                        {"name": "Crypt Ghoul", "cr": "1", "hp": 22, "ac": 12, "qty": 1, "hidden": True, "abilities": {"str": 13, "dex": 15, "con": 10, "int": 7, "wis": 10, "cha": 6}},
+                    ],
+                },
+            )
+            self.assertTrue(ack_save["ok"])
+            pack_id = ack_save["pack"]["id"]
+
+            ack_dep, st_dep = ws_call(
+                ws_dm,
+                "ep2",
+                "deploy_encounter_pack",
+                {"pack_id": pack_id, "auto_roll_initiative": True},
+            )
+            self.assertTrue(ack_dep["ok"])
+            self.assertEqual(ack_dep["spawned_count"], 3)
+            self.assertTrue(st_dep["settings"]["initiative_enabled"])
+            spawned_names = {t["name"] for t in ack_dep["tokens"]}
+            self.assertEqual(spawned_names, {"Crypt Skeleton 1", "Crypt Skeleton 2", "Crypt Ghoul"})
+            init_names = {e["name"] for e in st_dep["initiative"]["entries"]}
+            self.assertTrue(spawned_names.issubset(init_names))
+
+            # Capture active map enemies into a new pack
+            ack_cap, st_cap = ws_call(ws_dm, "ep3", "capture_map_encounter_pack", {"name": "Captured Snapshot"})
+            self.assertTrue(ack_cap["ok"])
+            self.assertGreaterEqual(len(ack_cap["pack"]["entries"]), 3)
+            self.assertTrue(any(p["id"] == ack_cap["pack"]["id"] for p in st_cap["encounter_packs"]))
+        finally:
+            ws_dm.close()
+
+    def test_re_handouts_spotlight_codex_and_privacy(self) -> None:
+        """Verify Handout creation, private DM notes stripping, targeted Spotlight reveal, and Party Codex notes."""
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_auth['token']}", timeout=5)
+        ws_p1 = None
+        ws_p2 = None
+        try:
+            ws_recv_until(ws_dm, "state")
+            ws_call(ws_dm, "rst_re", "reset_campaign", {})
+
+            _, p1 = http_json("POST", "/api/auth/player", {"name": "Cara", "character_name": "Nyx"})
+            _, p2 = http_json("POST", "/api/auth/player", {"name": "Dan", "character_name": "Toren"})
+            p1_id, p2_id = p1["player_id"], p2["player_id"]
+
+            ws_p1 = websocket.create_connection(f"{WS_URL}?role=player&player_id={p1_id}&token={p1['token']}", timeout=5)
+            ws_p2 = websocket.create_connection(f"{WS_URL}?role=player&player_id={p2_id}&token={p2['token']}", timeout=5)
+            self._latest_ws_state(ws_p1)
+            self._latest_ws_state(ws_p2)
+
+            ack_h, _ = ws_call(
+                ws_dm,
+                "h1",
+                "save_handout",
+                {
+                    "title": "Ciphered Scroll",
+                    "category": "Clue",
+                    "body": "Meet beneath the northern archway at midnight.",
+                    "dm_notes": "SECRET TRAP: Poison needle DC 15",
+                    "visibility": "hidden",
+                },
+            )
+            self.assertTrue(ack_h["ok"])
+            hid = ack_h["handout"]["id"]
+
+            # Hidden handout must not appear in player view
+            st_p1_h = self._latest_ws_state(ws_p1)
+            self.assertFalse(any(h["id"] == hid for h in st_p1_h["handouts"]))
+
+            # Push targeted spotlight to Player 1 only -> archives to Player 1 Codex without dm_notes, stays hidden from Player 2
+            ack_sp, _ = ws_call(
+                ws_dm,
+                "h2",
+                "push_spotlight",
+                {"handout_id": hid, "target": "selected", "target_player_ids": [p1_id]},
+            )
+            self.assertTrue(ack_sp["ok"])
+
+            st_p1_sp = self._latest_ws_state(ws_p1)
+            st_p2_sp = self._latest_ws_state(ws_p2)
+            self.assertIsNotNone(st_p1_sp["active_spotlight"])
+            self.assertEqual(st_p1_sp["active_spotlight"]["handout_id"], hid)
+            self.assertIsNone(st_p2_sp["active_spotlight"])
+
+            p1_entry = next(h for h in st_p1_sp["handouts"] if h["id"] == hid)
+            self.assertNotIn("dm_notes", p1_entry, "DM private notes must never leak to players")
+            self.assertFalse(any(h["id"] == hid for h in st_p2_sp["handouts"]))
+
+            # Player 1 saves shared party notes on the codex entry
+            ack_cn, st_p1_cn = ws_call(ws_p1, "h3", "update_codex_notes", {"handout_id": hid, "shared_notes": "Probably linked to the guild spy."})
+            self.assertTrue(ack_cn["ok"])
+            self.assertEqual(next(h for h in st_p1_cn["handouts"] if h["id"] == hid)["shared_notes"], "Probably linked to the guild spy.")
+
+            # DM clears spotlight
+            ack_cl, _ = ws_call(ws_dm, "h4", "clear_spotlight", {})
+            self.assertTrue(ack_cl["ok"])
+            self.assertIsNone(self._latest_ws_state(ws_p1)["active_spotlight"])
+        finally:
+            if ws_p1:
+                ws_p1.close()
+            if ws_p2:
+                ws_p2.close()
+            ws_dm.close()
+
+    def test_rf_merchant_mode_typed_items_and_gold_splitter(self) -> None:
+        """Verify Merchant Mode, typed item creation (Sword, Armor, Potion), Equip/AC/Attack sync, Drink/Heal, Sell, and Gold Splitter."""
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_auth['token']}", timeout=5)
+        ws_p1 = None
+        try:
+            ws_recv_until(ws_dm, "state")
+            ws_call(ws_dm, "rst_rf", "reset_campaign", {})
+
+            _, p1 = http_json("POST", "/api/auth/player", {"name": "Evan", "character_name": "Garrick"})
+            _, p2 = http_json("POST", "/api/auth/player", {"name": "Fay", "character_name": "Sera"})
+            p1_id, p2_id = p1["player_id"], p2["player_id"]
+
+            ws_p1 = websocket.create_connection(f"{WS_URL}?role=player&player_id={p1_id}&token={p1['token']}", timeout=5)
+            ws_recv_until(ws_p1, "state")
+
+            # 1. Create a closed shop -> invisible to players
+            ack_sh, _ = ws_call(ws_dm, "sh1", "save_shop", {"name": "Ironforge Emporium", "keeper_name": "Borin", "is_open": False, "buyback_rate": 0.5})
+            self.assertTrue(ack_sh["ok"])
+            shop_id = ack_sh["shop"]["id"]
+            st_p_closed = ws_recv_until(ws_p1, "state")["data"]
+            self.assertFalse(any(s["id"] == shop_id for s in st_p_closed["shops"]))
+
+            # 2. Stock Typed Custom Sword (+save_to_library), Typed Heavy Armor, and Typed Healing Potion + Blacksmith Preset
+            ack_sw, dm_sw = ws_call(
+                ws_dm,
+                "sh2",
+                "shop_add_stock",
+                {
+                    "shop_id": shop_id,
+                    "price_gp": 25,
+                    "stock_qty": 2,
+                    "save_to_library": True,
+                    "item": {
+                        "name": "Runed Longsword",
+                        "item_type": "sword",
+                        "weight": 3.0,
+                        "rarity": "Uncommon",
+                        "props": {
+                            "subtype": "Longsword",
+                            "damage_dice": "1d8",
+                            "damage_type": "slashing",
+                            "magic_bonus": 1,
+                            "versatile_dice": "1d10",
+                            "properties": ["Versatile", "Magical"],
+                        },
+                    },
+                },
+            )
+            self.assertTrue(ack_sw["ok"])
+            sword_stk_id = ack_sw["stock_item"]["id"]
+            self.assertTrue(any(t["name"] == "Runed Longsword" and t["item_type"] == "sword" for t in dm_sw["item_templates"]))
+
+            ack_ar, _ = ws_call(
+                ws_dm,
+                "sh3",
+                "shop_add_stock",
+                {
+                    "shop_id": shop_id,
+                    "price_gp": 20,
+                    "stock_qty": 1,
+                    "item": {
+                        "name": "Dwarven Splint",
+                        "item_type": "armor",
+                        "weight": 55.0,
+                        "rarity": "Common",
+                        "props": {"armor_tier": "Heavy Armor", "base_ac": 17, "dex_cap": "none", "magic_bonus": 0, "min_str": 15, "stealth_disadvantage": True},
+                    },
+                },
+            )
+            self.assertTrue(ack_ar["ok"])
+            armor_stk_id = ack_ar["stock_item"]["id"]
+
+            ack_po, _ = ws_call(
+                ws_dm,
+                "sh4",
+                "shop_add_stock",
+                {
+                    "shop_id": shop_id,
+                    "price_gp": 10,
+                    "stock_qty": 3,
+                    "item": {
+                        "name": "Alchemist's Elixir",
+                        "item_type": "potion",
+                        "weight": 0.5,
+                        "rarity": "Common",
+                        "props": {"effect_kind": "Healing", "effect_dice": "2d4+2", "action_type": "Action", "duration": "Instant", "max_uses": 1, "uses": 1},
+                    },
+                },
+            )
+            self.assertTrue(ack_po["ok"])
+            potion_stk_id = ack_po["stock_item"]["id"]
+
+            ack_pre, _ = ws_call(ws_dm, "sh5", "shop_stock_preset", {"shop_id": shop_id, "preset": "blacksmith"})
+            self.assertTrue(ack_pre["ok"])
+            self.assertGreater(ack_pre["added"], 10)
+
+            # Open the shop!
+            ws_call(ws_dm, "sh6", "save_shop", {"id": shop_id, "is_open": True})
+
+            # 3. 1-Click Party Gold Splitter (101 gp split evenly between 2 players -> 50 gp 5 sp each!)
+            ack_gs, dm_gs = ws_call(ws_dm, "gs1", "split_party_gold", {"gp": 101, "player_ids": [p1_id, p2_id]})
+            self.assertTrue(ack_gs["ok"])
+            self.assertEqual(ack_gs["each_cp"], 5050)
+            p1_cur = next(p for p in dm_gs["players"] if p["id"] == p1_id)["sheet"]["currency"]
+            self.assertEqual(p1_cur["gp"], 65)  # 15 starter + 50 split
+            self.assertEqual(p1_cur["sp"], 5)
+
+            # 4. Player buys Sword (25 gp), Armor (20 gp), Potion (10 gp) = 55 gp total -> leaves 10 gp 5 sp
+            b1, _ = ws_call(ws_p1, "buy1", "shop_buy_item", {"shop_id": shop_id, "stock_id": sword_stk_id, "qty": 1, "destination": "personal"})
+            b2, _ = ws_call(ws_p1, "buy2", "shop_buy_item", {"shop_id": shop_id, "stock_id": armor_stk_id, "qty": 1, "destination": "personal"})
+            b3, st_after_buy = ws_call(ws_p1, "buy3", "shop_buy_item", {"shop_id": shop_id, "stock_id": potion_stk_id, "qty": 1, "destination": "personal"})
+            self.assertTrue(b1["ok"] and b2["ok"] and b3["ok"])
+            p1_after_buy = next(p for p in st_after_buy["players"] if p["id"] == p1_id)
+            self.assertEqual(p1_after_buy["sheet"]["currency"]["gp"], 10)
+            self.assertEqual(p1_after_buy["sheet"]["currency"]["sp"], 5)
+
+            sword_itm_id = b1["item"]["id"]
+            armor_itm_id = b2["item"]["id"]
+            potion_itm_id = b3["item"]["id"]
+
+            # 5. Equip Typed Sword -> auto-syncs attack entry into Character Sheet Attacks!
+            eq1, st_eq1 = ws_call(ws_p1, "eq1", "toggle_equip_item", {"item_id": sword_itm_id, "sync_sheet": True})
+            self.assertTrue(eq1["ok"] and eq1["equipped"])
+            p1_eq1 = next(p for p in st_eq1["players"] if p["id"] == p1_id)
+            self.assertTrue(any(a.get("source_item_id") == sword_itm_id and a["name"] == "Runed Longsword" for a in p1_eq1["sheet"]["attacks"]))
+
+            # 6. Equip Typed Heavy Armor -> auto-syncs Sheet AC to 17!
+            eq2, st_eq2 = ws_call(ws_p1, "eq2", "toggle_equip_item", {"item_id": armor_itm_id, "sync_sheet": True})
+            self.assertTrue(eq2["ok"] and eq2["equipped"])
+            self.assertEqual(eq2["ac"], 17)
+            p1_eq2 = next(p for p in st_eq2["players"] if p["id"] == p1_id)
+            self.assertEqual(p1_eq2["sheet"]["ac"], 17)
+
+            # 7. Damage player then Drink Healing Potion -> auto-heals HP and consumes potion!
+            ws_call(ws_dm, "hurt1", "quick_hp", {"player_id": p1_id, "delta": -12})
+            use_res, st_heal = ws_call(ws_p1, "drink1", "use_item", {"item_id": potion_itm_id, "mode": "use"})
+            self.assertTrue(use_res["ok"])
+            self.assertGreaterEqual(use_res["healed"], 4)
+            p1_healed = next(p for p in st_heal["players"] if p["id"] == p1_id)
+            self.assertFalse(any(i["id"] == potion_itm_id for i in p1_healed["sheet"]["inventory"]))
+
+            # 8. Sell Sword back to merchant at 50% buyback -> +12.5 gp (12 gp 5 sp) credited!
+            sell_res, st_sold = ws_call(ws_p1, "sell1", "shop_sell_item", {"shop_id": shop_id, "item_id": sword_itm_id, "qty": 1})
+            self.assertTrue(sell_res["ok"])
+            self.assertAlmostEqual(sell_res["payout_gp"], 12.5, places=2)
+            p1_sold = next(p for p in st_sold["players"] if p["id"] == p1_id)
+            self.assertFalse(any(i["id"] == sword_itm_id for i in p1_sold["sheet"]["inventory"]))
+            self.assertFalse(any(a.get("source_item_id") == sword_itm_id for a in p1_sold["sheet"]["attacks"]))
+        finally:
+            if ws_p1:
+                ws_p1.close()
+            ws_dm.close()
+
 
 if __name__ == "__main__":
     unittest.main()
+

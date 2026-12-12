@@ -1756,3 +1756,262 @@ body.master-locked-player #map-canvas {
   .seat-list { grid-template-columns: 1fr; }
   .side-panel { width: 100%; }
 }
+
+/* =========================================================
+   FEATURE 1: DM PASSIVE STATS BAR & PLAYER ROLL CALL BANNER
+   ========================================================= */
+.dm-passive-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 12px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+  z-index: 24;
+  min-height: 34px;
+}
+
+body.popout-mode .dm-passive-bar,
+body.popout-mode .player-roll-banner {
+  display: none !important;
+}
+
+.passive-chips-scroll {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  flex: 1;
+  min-width: 0;
+  scrollbar-width: none;
+}
+.passive-chips-scroll::-webkit-scrollbar { display: none; }
+
+.passive-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px 3px 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.passive-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+.passive-dot {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9.5px;
+  color: #ffffff;
+}
+.passive-name {
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.passive-stat {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.passive-stat b {
+  font-weight: 400;
+  color: var(--text-primary);
+}
+
+.player-roll-banner {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(640px, calc(100% - 28px));
+  z-index: 34;
+  pointer-events: auto;
+}
+.workspace-stage.init-visible .player-roll-banner {
+  top: 64px;
+}
+.roll-prompt-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 11px 14px;
+  border-radius: 13px;
+  background: var(--bg-panel-glass);
+  backdrop-filter: blur(18px);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg), var(--specular);
+}
+.roll-prompt-card.responded {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 14px;
+}
+
+.rc-player-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+}
+
+/* =========================================================
+   FEATURE 2: SAVED ENCOUNTER PACKS & LIVE 5e CR GAUGE
+   ========================================================= */
+.cr-gauge-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+}
+.cr-bar-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.cr-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 220ms ease;
+}
+
+/* =========================================================
+   FEATURE 3A & 3B: SCENE SPOTLIGHT OVERLAY & PARTY CODEX
+   ========================================================= */
+.spotlight-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 42;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(8, 9, 13, 0.78);
+  backdrop-filter: blur(10px);
+}
+.spotlight-card {
+  width: min(780px, 96%);
+  max-height: 88vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px;
+  border-radius: 16px;
+  background: var(--bg-panel-glass);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg), var(--specular);
+}
+.spotlight-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.spotlight-img-wrap {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  background: var(--bg-input);
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.spotlight-img-wrap img {
+  max-width: 100%;
+  max-height: 54vh;
+  object-fit: contain;
+  display: block;
+}
+.spotlight-body {
+  font-size: 13.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+}
+
+.codex-thumb {
+  width: 58px;
+  height: 58px;
+  border-radius: 8px;
+  object-fit: cover;
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+  cursor: zoom-in;
+}
+.codex-body-text {
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+}
+.codex-dm-secret {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--warning-soft);
+  border: 1px dashed rgba(217, 119, 6, 0.45);
+}
+
+/* =========================================================
+   FEATURE 3C: TYPED ITEM BUILDER & MERCHANT SHOPFRONT
+   ========================================================= */
+.typed-fields-box {
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+}
+.typed-fields-title {
+  font-size: 11.5px;
+  color: var(--text-primary);
+  margin-bottom: 8px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--border);
+}
+.item-card.item-equipped {
+  border-color: rgba(22, 163, 74, 0.55);
+  box-shadow: inset 0 0 0 1px rgba(22, 163, 74, 0.22);
+}
+.purse-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+
