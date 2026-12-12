@@ -145,6 +145,10 @@ export class DMControlsController {
           <label class="switch"><input type="checkbox" data-setting-bool="map_visible_to_players" ${settings.map_visible_to_players ? "checked" : ""} /></label>
         </div>
         <div class="setting-row">
+          <div><strong>Players Can Zoom Out to Whole Map</strong><div class="setting-desc">Let players view the parent Big Map (only seeing areas cleared of Whole-Map Fog).</div></div>
+          <label class="switch"><input type="checkbox" data-setting-bool="allow_player_big_map_view" ${settings.allow_player_big_map_view !== false ? "checked" : ""} /></label>
+        </div>
+        <div class="setting-row">
           <div><strong>Freeze All Player Movement</strong><div class="setting-desc">Lock player tokens during narration.</div></div>
           <label class="switch"><input type="checkbox" data-setting-bool="freeze_all_tokens" ${settings.freeze_all_tokens ? "checked" : ""} /></label>
         </div>

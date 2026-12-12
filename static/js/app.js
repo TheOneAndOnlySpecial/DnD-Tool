@@ -11,6 +11,7 @@ import { EnemyTrackerController } from "./enemies.js";
 import { FogStudioController } from "./fog.js";
 import { InventoryController } from "./inventory.js";
 import { BattleMapController } from "./map.js";
+import { MapStudioController } from "./map_studio.js";
 import { MessagesController } from "./messages.js";
 import { CharacterSheetController } from "./sheet.js";
 import { initDelayedHelpTooltips } from "./tooltips.js";
@@ -30,8 +31,8 @@ const PANEL_TITLES = {
   dice: "Dice & Physical Rolls",
   upgrades: "Presaved Player Upgrades",
   players: "Player Management",
-  "map-builder": "Map Builder & Rooms",
-  "room-builder": "Saved Room Builder",
+  "map-builder": "Map Studio",
+  "room-builder": "Saved Room Presets",
   enemies: "Enemy Tracker & 5e Bestiary",
   items: "Custom Item Library",
   dictionary: "DnD Dictionary",
@@ -81,6 +82,11 @@ class TabletopApp {
       openPanel: (panelName, opts) => this.openPanel(panelName, opts),
       closePanel: () => this.closePanel(),
       openAddPlayerModal: () => this.openAddPlayerModal(),
+      onLocalMapViewChanged: () => {
+        if (this.activePanel === "map-builder" || this.activePanel === "fog") {
+          this.renderSidePanel(true);
+        }
+      },
       mapCtrl: null,
     };
 
@@ -90,6 +96,7 @@ class TabletopApp {
     this.invCtrl = new InventoryController(ctx);
     this.dmCtrl = new DMControlsController(ctx);
     this.buildersCtrl = new BuildersController(ctx);
+    this.mapStudioCtrl = new MapStudioController(ctx);
     this.enemyCtrl = new EnemyTrackerController(ctx);
     this.upgradesCtrl = new UpgradesController(ctx);
     this.messagesCtrl = new MessagesController(ctx);
@@ -477,7 +484,9 @@ class TabletopApp {
     this.activePanel = null;
     this._lastRenderSigs.panel = "";
     document.getElementById("side-panel")?.classList.remove("open");
-    document.querySelector(".workspace-stage")?.classList.remove("panel-open");
+    const stage = document.querySelector(".workspace-stage");
+    stage?.classList.remove("panel-open");
+    if (stage) stage.scrollLeft = 0;
     this._syncNavActive();
   }
 
@@ -813,12 +822,30 @@ class TabletopApp {
         return base + JSON.stringify({ p: s.players, a: s.approvals, t: (s.tokens || []).map((x) => [x.id, x.name, x.faction, x.owner_player_id]), st: s.settings });
       case "settings":
         return base + JSON.stringify(s.settings);
-      case "map-builder":
+      case "map-builder": {
+        const vm = this.mapCtrl.getActiveMap();
         return base + JSON.stringify({
           aid: s.active_map_id,
-          m: (s.maps || []).map((m) => ({ ...m, fog_strokes: (m.fog_strokes || []).length })),
-          ch: s.chests,
+          vid: vm?.id || "",
+          sync: this.mapCtrl.dmSyncParty,
+          pdm: this.mapCtrl.portalDrawMode,
+          m: (s.maps || []).map((m) => ({
+            id: m.id,
+            name: m.name,
+            map_kind: m.map_kind,
+            parent_map_id: m.parent_map_id,
+            width: m.width,
+            height: m.height,
+            grid_enabled: m.grid_enabled,
+            grid_size: m.grid_size,
+            grid_opacity: m.grid_opacity,
+            snap_to_grid: m.snap_to_grid,
+            fog_enabled: m.fog_enabled,
+            portals: m.portals || [],
+            decorations: m.decorations || [],
+          })),
         });
+      }
       case "room-builder":
         return base + JSON.stringify({ r: s.saved_rooms, et: s.enemy_templates, it: s.item_templates });
       case "enemies":
@@ -831,9 +858,9 @@ class TabletopApp {
       case "items":
         return base + JSON.stringify({ it: s.item_templates, p: (s.players || []).map((x) => [x.id, x.name]), sh: (s.shared_inventories || []).map((x) => [x.id, x.name]) });
       case "fog": {
-        const am = (s.maps || []).find((m) => m.id === s.active_map_id);
+        const am = this.mapCtrl.getActiveMap();
         return base + JSON.stringify({
-          aid: s.active_map_id,
+          aid: am?.id || s.active_map_id,
           fe: am?.fog_enabled,
           ft: am?.fog_texture_opacity,
           sc: (am?.fog_strokes || []).length,
@@ -858,7 +885,7 @@ class TabletopApp {
     const sig = this._panelSliceSignature(this.activePanel);
     if (!force && sig === this._lastRenderSigs.panel) return;
 
-    // Never clobber an active form input while DM is typing in Upgrades, Enemy Maker, or Dictionary
+    // Never clobber an active form input while DM is typing in Upgrades, Enemy Maker, Map Studio, or Dictionary
     const activeEl = document.activeElement;
     const isTypingInPanel =
       !force &&
@@ -869,7 +896,7 @@ class TabletopApp {
     if (this.activePanel === "upgrades" && isTypingInPanel && this.upgradesCtrl.showForm) {
       return;
     }
-    if ((this.activePanel === "enemies" || this.activePanel === "dictionary") && isTypingInPanel) {
+    if ((this.activePanel === "enemies" || this.activePanel === "dictionary" || this.activePanel === "map-builder") && isTypingInPanel) {
       return;
     }
 
@@ -901,7 +928,7 @@ class TabletopApp {
     } else if (this.activePanel === "settings") {
       this.dmCtrl.renderSettingsPanel(body);
     } else if (this.activePanel === "map-builder") {
-      this.buildersCtrl.renderMapBuilder(body);
+      this.mapStudioCtrl.renderInto(body);
     } else if (this.activePanel === "room-builder") {
       this.buildersCtrl.renderRoomBuilder(body);
     } else if (this.activePanel === "enemies") {
@@ -1046,12 +1073,15 @@ class TabletopApp {
     if (sig === this._lastRenderSigs.init) return;
     this._lastRenderSigs.init = sig;
 
+    const stage = document.querySelector(".workspace-stage");
     if (!settings.initiative_enabled) {
       bar.classList.add("hidden");
+      stage?.classList.remove("init-visible");
       return;
     }
 
     bar.classList.remove("hidden");
+    stage?.classList.add("init-visible");
     const entries = init.entries || [];
 
     let activeEntryId = init.active_entry_id || null;

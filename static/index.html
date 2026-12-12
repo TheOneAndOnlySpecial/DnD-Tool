@@ -174,13 +174,13 @@
             <svg class="ico" viewBox="0 0 24 24"><path d="M12 2c-4 0-7 3-7 7 0 2.8 1.5 5 3.5 6.2V19a1 1 0 0 0 1 1h5a1 1 0 0 0 1-1v-3.8C17.5 14 19 11.8 19 9c0-4-3-7-7-7z"/><circle cx="9.5" cy="9.5" r="1"/><circle cx="14.5" cy="9.5" r="1"/></svg>
             <span class="rail-label">Enemy Tracker</span>
           </button>
-          <button class="rail-btn" data-panel="map-builder" data-tooltip="Map Builder &amp; Rooms" data-help="Upload PNG maps, configure grid snap, draw Exploration Room zones, and open or hide rooms for all players in 1 click." type="button">
+          <button class="rail-btn" data-panel="map-builder" data-tooltip="Map Studio" data-help="Complete Map Studio: Load Map, Make Big Map, Resize Map, Make/Crop Rooms from Big Map, Link Interaction Boxes, Doors &amp; Hidden Doors, and place Room Decorations." type="button">
             <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
-            <span class="rail-label">Map Builder</span>
+            <span class="rail-label">Map Studio</span>
           </button>
-          <button class="rail-btn" data-panel="room-builder" data-tooltip="Saved Room Builder" data-help="Prep rooms offline with uploaded maps, pre-placed monsters, and loot chests, then load any room live in 1 click." type="button">
+          <button class="rail-btn" data-panel="room-builder" data-tooltip="Saved Room Presets" data-help="Save &amp; reload reusable encounter room snapshots with pre-placed monsters and loot chests." type="button">
             <svg class="ico" viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
-            <span class="rail-label">Room Builder</span>
+            <span class="rail-label">Saved Presets</span>
           </button>
           <button class="rail-btn" data-panel="items" data-tooltip="Item Maker &amp; Library" data-help="Create reusable custom magic items, potions, and loot, and send them to the Bag of Holding or any player." type="button">
             <svg class="ico" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
@@ -304,18 +304,21 @@
           <button id="popout-btn-fullscreen" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Toggle fullscreen on this monitor or table TV.">Fullscreen</button>
         </div>
 
-        <!-- Floating Fog / Zone Draw Bar -->
+        <!-- Floating Big Map / Room Breadcrumb & Zoom-Out HUD -->
+        <div id="map-nav-breadcrumb" class="floating-nav-breadcrumb hidden"></div>
+
+        <!-- Floating Fog / Zone Draw / Portal Draw Bar -->
         <div id="fog-subbar" class="floating-fog-bar hidden"></div>
 
         <!-- Compact Edge Zoom Pill -->
         <div class="floating-zoom-bar">
-          <button id="btn-map-zoom-out" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Zoom out on the battle map (or scroll mouse wheel down).">−</button>
+          <button id="btn-map-zoom-out" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Zoom out on the battle map (scroll all the way out inside a Room to return to the Whole Map).">−</button>
           <button id="btn-map-fit" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Center and fit the entire battle map neatly inside your screen.">Fit</button>
           <button id="btn-map-zoom-in" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Zoom in closer on the battle map (or scroll mouse wheel up).">+</button>
         </div>
 
         <div id="map-hint-pill" class="map-hint-pill">
-          LMB: Move / Click Hero · RMB: Quick Menu · Scroll: Zoom · Double-Click: Ping
+          LMB: Move · RMB: Menu · Double-Click Room Box: Zoom In · Scroll Out: Whole Map
         </div>
 
         <!-- Bottom Quick Token Bar -->

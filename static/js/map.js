@@ -5,6 +5,7 @@
  *  - Room Exploration Mode: Only shows opened rooms to players; DM opens any room with 1 click!
  */
 
+import { DECORATION_CATALOG, drawDecoration, drawSculptedToken } from "./decorations.js";
 import { CONDITIONS, SIZE_SCALE_MAP, TOKEN_SIZES, esc, initials } from "./utils.js";
 
 export class BattleMapController {
@@ -14,6 +15,7 @@ export class BattleMapController {
     this.g = this.canvas.getContext("2d");
     this.viewport = document.getElementById("map-viewport");
     this.fogSubbar = document.getElementById("fog-subbar");
+    this.navBreadcrumb = document.getElementById("map-nav-breadcrumb");
     this.quickbar = document.getElementById("token-quickbar");
     this.hiddenOverlay = document.getElementById("map-hidden-overlay");
     this.ctxMenu = document.getElementById("ctx-menu");
@@ -22,6 +24,14 @@ export class BattleMapController {
     this.panX = 80;
     this.panY = 20;
     this.hasAutoFitMapId = null;
+
+    // Multi-map / Room navigation & smooth zoom transitions
+    this.localViewMapId = null; // null = follow server active_map_id
+    this.dmSyncParty = true; // DM: true = switch everyone when entering portals; false = DM Peek
+    this._lastServerMapId = null;
+    this._camAnim = null;
+    this._transitionFade = 0;
+    this._wheelZoomOutTicks = 0;
 
     this.imgCache = new Map();
     this.fogCanvas = document.createElement("canvas");
@@ -35,10 +45,13 @@ export class BattleMapController {
 
     // Interaction state
     this.selectedTokenId = null;
+    this.selectedDecorationId = null;
     this.draggingToken = null;
     this.draggingChest = null;
     this.draggingMarker = null;
     this.draggingAnnotation = null;
+    this.draggingDecoration = null;
+    this.draggingPortal = null;
     this.resizingToken = null;
     this.panning = null;
     this.rmbDown = null; // { clientX, clientY, worldX, worldY, moved }
@@ -56,6 +69,7 @@ export class BattleMapController {
     this._lastFogBaseSig = "";
     this._lastFogCanvasSig = "";
     this._lastFogBarSig = "";
+    this._lastNavSig = "";
     this._lastQuickbarSig = "";
     this.annotationTool = "off"; // "off" | "text" | "freehand" | "arrow" | "box"
     this.annotationAboveFog = false;
@@ -63,6 +77,8 @@ export class BattleMapController {
     this.drawingAnnotation = null;
     this.zoneDrawMode = false;
     this.drawingZone = null; // { startX, startY, curX, curY }
+    this.portalDrawMode = "off"; // "off" | "room_box" | "crop_room" | "door" | "hidden_door"
+    this.drawingPortalBox = null; // { mode, startX, startY, curX, curY }
     this.hoverWorld = null;
     this.pings = [];
 
@@ -170,9 +186,12 @@ export class BattleMapController {
       }
     });
     window.addEventListener("keydown", (e) => {
+      const tag = document.activeElement?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.key === "Escape") {
         this.hideContextMenu();
         if (this.zoneDrawMode) this.setZoneDrawMode(false);
+        if (this.portalDrawMode !== "off") this.setPortalDrawMode("off");
         if (this.fogPolyPoints.length) {
           this.fogPolyPoints = [];
           this._lastFogBarSig = "";
@@ -181,10 +200,20 @@ export class BattleMapController {
         if (this.annotationTool !== "off") this.setAnnotationTool("off");
       } else if (e.key === "Enter" && this.fogPolyPoints.length >= 3) {
         this.commitFogPolygon();
+      } else if ((e.key === "r" || e.key === "R") && this.isDM() && this.selectedDecorationId) {
+        const map = this.getActiveMap();
+        const dec = this.getMapDecorations().find((d) => d.id === this.selectedDecorationId);
+        if (map && dec) {
+          this.ctx.sendAction("update_map_decoration", {
+            map_id: map.id,
+            decoration_id: dec.id,
+            rotation: ((Number(dec.rotation || 0) + 45) % 360),
+          });
+        }
       }
     });
 
-    // HTML5 Drag & Drop onto the Battle Map (Enemies from Library -> Spawn at drop point!)
+    // HTML5 Drag & Drop onto the Battle Map (Enemies, Chests, Decorations -> Place at drop point!)
     this.viewport.addEventListener("dragover", (e) => {
       if (!this.isDM()) return;
       e.preventDefault();
@@ -204,8 +233,8 @@ export class BattleMapController {
         const world = this.screenToWorld(e.clientX, e.clientY);
         const map = this.getActiveMap();
         if (!map) return;
-        const x = Math.max(30, Math.min(map.width - 30, Math.round(world.x)));
-        const y = Math.max(30, Math.min(map.height - 30, Math.round(world.y)));
+        const x = Math.max(24, Math.min(map.width - 24, Math.round(world.x)));
+        const y = Math.max(24, Math.min(map.height - 24, Math.round(world.y)));
 
         if (dragData.kind === "enemy_template") {
           await this.ctx.sendAction("spawn_enemy_template", {
@@ -225,6 +254,18 @@ export class BattleMapController {
             items: [],
           });
           this.ctx.showToast("Placed chest on the map!", "success");
+        } else if (dragData.kind === "decoration") {
+          await this.ctx.sendAction("add_map_decoration", {
+            map_id: map.id,
+            kind: dragData.dec_kind || "torch",
+            label: dragData.name || "",
+            x,
+            y,
+            scale: 1.0,
+            rotation: 0,
+            hidden: dragData.dec_kind === "trap",
+          });
+          this.ctx.showToast(`Placed ${dragData.name || dragData.dec_kind} on ${map.name}!`, "success");
         }
       } catch {
         // ignore invalid drag data
@@ -235,7 +276,12 @@ export class BattleMapController {
       this.zoom = Math.min(3.5, this.zoom * 1.18);
     });
     document.getElementById("btn-map-zoom-out")?.addEventListener("click", () => {
-      this.zoom = Math.max(0.2, this.zoom * 0.84);
+      const next = Math.max(0.2, this.zoom * 0.84);
+      if (this.zoom <= 0.28 && this.getParentBigMap()) {
+        this.zoomOutToParentMap();
+        return;
+      }
+      this.zoom = next;
     });
     document.getElementById("btn-map-fit")?.addEventListener("click", () => this.fitToScreen());
   }
@@ -253,10 +299,30 @@ export class BattleMapController {
     this.pings.push({ ...ping, startTs: performance.now() });
   }
 
-  getActiveMap() {
+  getServerActiveMap() {
     const state = this.ctx.getState();
     if (!state || !state.active_map_id) return null;
     return (state.maps || []).find((m) => m.id === state.active_map_id) || null;
+  }
+
+  getActiveMap() {
+    const state = this.ctx.getState();
+    if (!state) return null;
+    const maps = state.maps || [];
+    if (this.localViewMapId) {
+      const local = maps.find((m) => m.id === this.localViewMapId);
+      if (local) return local;
+      this.localViewMapId = null;
+    }
+    if (!state.active_map_id) return maps[0] || null;
+    return maps.find((m) => m.id === state.active_map_id) || maps[0] || null;
+  }
+
+  getParentBigMap(map = null) {
+    const state = this.ctx.getState();
+    const cur = map || this.getActiveMap();
+    if (!state || !cur || !cur.parent_map_id) return null;
+    return (state.maps || []).find((m) => m.id === cur.parent_map_id) || null;
   }
 
   getMapTokens() {
@@ -283,6 +349,16 @@ export class BattleMapController {
     return map?.annotations || [];
   }
 
+  getMapPortals() {
+    const map = this.getActiveMap();
+    return map?.portals || [];
+  }
+
+  getMapDecorations() {
+    const map = this.getActiveMap();
+    return map?.decorations || [];
+  }
+
   isDM() {
     return this.ctx.getState()?.viewer?.role === "dm";
   }
@@ -295,6 +371,8 @@ export class BattleMapController {
     if (mode !== "off") {
       this.zoneDrawMode = false;
       this.annotationTool = "off";
+      this.portalDrawMode = "off";
+      this.drawingPortalBox = null;
     }
     this._lastFogBarSig = "";
     this.renderFogSubbar();
@@ -307,7 +385,23 @@ export class BattleMapController {
       this.fogTool = "off";
       this.fogPolyPoints = [];
       this.zoneDrawMode = false;
+      this.portalDrawMode = "off";
+      this.drawingPortalBox = null;
     }
+    this._lastFogBarSig = "";
+    this.renderFogSubbar();
+  }
+
+  setPortalDrawMode(mode) {
+    this.portalDrawMode = mode || "off";
+    this.drawingPortalBox = null;
+    if (this.portalDrawMode !== "off") {
+      this.fogTool = "off";
+      this.fogPolyPoints = [];
+      this.annotationTool = "off";
+      this.zoneDrawMode = false;
+    }
+    this.viewport?.classList.toggle("zone-drawing", this.portalDrawMode !== "off" || this.zoneDrawMode);
     this._lastFogBarSig = "";
     this.renderFogSubbar();
   }
@@ -351,10 +445,143 @@ export class BattleMapController {
     if (this.zoneDrawMode) {
       this.fogTool = "off";
       this.annotationTool = "off";
+      this.portalDrawMode = "off";
+      this.drawingPortalBox = null;
     }
     this.viewport.classList.toggle("zone-drawing", this.zoneDrawMode);
     this._lastFogBarSig = "";
     this.renderFogSubbar();
+  }
+
+  // --- Smooth Zoom-In & Zoom-Out Transitions Between Big Map & Rooms ---
+
+  _computeFitCamera(map) {
+    const rect = this.viewport.getBoundingClientRect();
+    const availW = Math.max(100, rect.width || 900);
+    const availH = Math.max(100, rect.height || 600);
+    const zx = availW / Math.max(1, map.width);
+    const zy = availH / Math.max(1, map.height);
+    const zoom = Math.max(0.22, Math.min(2.4, Math.min(zx, zy)));
+    return {
+      zoom,
+      panX: (availW - map.width * zoom) / 2,
+      panY: (availH - map.height * zoom) / 2,
+    };
+  }
+
+  animateZoomToMap(targetMapId, opts = {}) {
+    const state = this.ctx.getState();
+    const targetMap = (state?.maps || []).find((m) => m.id === targetMapId);
+    if (!targetMap) return;
+    const rect = this.viewport.getBoundingClientRect();
+    const vw = Math.max(100, rect.width || 900);
+    const vh = Math.max(100, rect.height || 600);
+    const direction = opts.direction || "in"; // "in" | "out"
+    const focusRect = opts.focusRect || null;
+
+    let endZoom = direction === "in" ? Math.min(3.4, this.zoom * 2.15) : Math.max(0.18, this.zoom * 0.62);
+    let endPanX = this.panX;
+    let endPanY = this.panY;
+
+    if (direction === "in" && focusRect) {
+      const fcx = focusRect.x + (focusRect.w || 40) / 2;
+      const fcy = focusRect.y + (focusRect.h || 40) / 2;
+      const targetZ = Math.min(3.4, Math.max(this.zoom * 1.45, Math.min(vw / Math.max(60, focusRect.w || 160), vh / Math.max(60, focusRect.h || 120)) * 0.92));
+      endZoom = targetZ;
+      endPanX = vw / 2 - fcx * targetZ;
+      endPanY = vh / 2 - fcy * targetZ;
+    } else if (direction === "out") {
+      const curMap = this.getActiveMap();
+      const cx = curMap ? curMap.width / 2 : vw / 2;
+      const cy = curMap ? curMap.height / 2 : vh / 2;
+      endPanX = vw / 2 - cx * endZoom;
+      endPanY = vh / 2 - cy * endZoom;
+    }
+
+    this._camAnim = {
+      phase: "depart",
+      startTs: performance.now(),
+      duration: 240,
+      fromZoom: this.zoom,
+      fromPanX: this.panX,
+      fromPanY: this.panY,
+      toZoom: endZoom,
+      toPanX: endPanX,
+      toPanY: endPanY,
+      direction,
+      onMidpoint: async () => {
+        if (opts.syncServer && this.isDM()) {
+          this.localViewMapId = null;
+          if (opts.portalId && opts.sourceMapId) {
+            await this.ctx.sendAction("enter_portal", { map_id: opts.sourceMapId, portal_id: opts.portalId });
+          } else {
+            await this.ctx.sendAction("select_map", { map_id: targetMapId });
+          }
+        } else {
+          this.localViewMapId = targetMapId === state.active_map_id ? null : targetMapId;
+        }
+
+        const freshMap = (this.ctx.getState()?.maps || []).find((m) => m.id === targetMapId) || targetMap;
+        const fit = this._computeFitCamera(freshMap);
+        this.hasAutoFitMapId = freshMap.id;
+        this._lastFogBaseSig = "";
+        this._lastFogCanvasSig = "";
+        this._lastNavSig = "";
+        this._lastFogBarSig = "";
+        this.selectedTokenId = null;
+        this.selectedDecorationId = null;
+
+        // Arrival settle animation (slight zoom-in settle when entering, slight zoom-out settle when returning to Big Map)
+        const startScale = direction === "in" ? 0.88 : 1.14;
+        const sZoom = fit.zoom * startScale;
+        const sPanX = (vw - freshMap.width * sZoom) / 2;
+        const sPanY = (vh - freshMap.height * sZoom) / 2;
+        this.zoom = sZoom;
+        this.panX = sPanX;
+        this.panY = sPanY;
+        this._camAnim = {
+          phase: "arrive",
+          startTs: performance.now(),
+          duration: 230,
+          fromZoom: sZoom,
+          fromPanX: sPanX,
+          fromPanY: sPanY,
+          toZoom: fit.zoom,
+          toPanX: fit.panX,
+          toPanY: fit.panY,
+          direction,
+        };
+        this.renderNavBreadcrumb();
+        this.renderFogSubbar();
+        this.renderQuickbar();
+        if (this.ctx.onLocalMapViewChanged) this.ctx.onLocalMapViewChanged();
+      },
+    };
+  }
+
+  zoomOutToParentMap(syncServer = null) {
+    const cur = this.getActiveMap();
+    const parent = this.getParentBigMap(cur);
+    if (!parent) return;
+    const shouldSync = syncServer !== null ? syncServer : (this.isDM() && this.dmSyncParty);
+    this.animateZoomToMap(parent.id, { direction: "out", syncServer: shouldSync });
+  }
+
+  returnToServerActiveMap() {
+    const serverMap = this.getServerActiveMap();
+    if (!serverMap) return;
+    const cur = this.getActiveMap();
+    if (cur && cur.id === serverMap.id) {
+      this.localViewMapId = null;
+      this.renderNavBreadcrumb();
+      return;
+    }
+    const matchingPortal = (cur?.portals || []).find((p) => p.target_map_id === serverMap.id);
+    this.animateZoomToMap(serverMap.id, {
+      direction: matchingPortal ? "in" : "out",
+      focusRect: matchingPortal || null,
+      syncServer: false,
+    });
   }
 
   focusOnToken(tokenId) {
@@ -372,13 +599,10 @@ export class BattleMapController {
     if (!map) return;
     const rect = this.viewport.getBoundingClientRect();
     if (rect.width < 10 || rect.height < 10) return;
-    const availW = Math.max(100, rect.width);
-    const availH = Math.max(100, rect.height);
-    const zx = availW / map.width;
-    const zy = availH / map.height;
-    this.zoom = Math.max(0.22, Math.min(2.4, Math.min(zx, zy)));
-    this.panX = (availW - map.width * this.zoom) / 2;
-    this.panY = (availH - map.height * this.zoom) / 2;
+    const fit = this._computeFitCamera(map);
+    this.zoom = fit.zoom;
+    this.panX = fit.panX;
+    this.panY = fit.panY;
     this.hasAutoFitMapId = map.id;
   }
 
@@ -435,6 +659,40 @@ export class BattleMapController {
     for (let i = markers.length - 1; i >= 0; i--) {
       const mk = markers[i];
       if (Math.hypot(wx - mk.x, wy - mk.y) <= Math.max(18, 20 / Math.max(0.6, this.zoom))) return mk;
+    }
+    return null;
+  }
+
+  hitTestPortal(wx, wy, preferDoorsFirst = true) {
+    const portals = this.getMapPortals();
+    // Check point doors / hidden doors first so they win over large room_box rectangles
+    if (preferDoorsFirst) {
+      for (let i = portals.length - 1; i >= 0; i--) {
+        const p = portals[i];
+        if (p.kind !== "room_box") {
+          const hitR = Math.max(22, 24 / Math.max(0.6, this.zoom));
+          if (Math.hypot(wx - p.x, wy - p.y) <= hitR) return p;
+        }
+      }
+    }
+    for (let i = portals.length - 1; i >= 0; i--) {
+      const p = portals[i];
+      if (p.kind === "room_box") {
+        if (wx >= p.x && wx <= p.x + p.w && wy >= p.y && wy <= p.y + p.h) return p;
+      } else {
+        const hitR = Math.max(22, 24 / Math.max(0.6, this.zoom));
+        if (Math.hypot(wx - p.x, wy - p.y) <= hitR) return p;
+      }
+    }
+    return null;
+  }
+
+  hitTestDecoration(wx, wy) {
+    const decs = this.getMapDecorations();
+    for (let i = decs.length - 1; i >= 0; i--) {
+      const d = decs[i];
+      const rad = 24 * Number(d.scale || 1.0);
+      if (Math.hypot(wx - d.x, wy - d.y) <= rad) return d;
     }
     return null;
   }
@@ -508,6 +766,26 @@ export class BattleMapController {
       this.panning = { startX: e.clientX, startY: e.clientY, origPanX: this.panX, origPanY: this.panY };
       this.viewport.classList.add("panning");
       return;
+    }
+
+    // DM Portal / Crop Room Drawing Modes (LMB)
+    if (this.isDM() && this.portalDrawMode !== "off") {
+      if (this.portalDrawMode === "room_box" || this.portalDrawMode === "crop_room") {
+        this.drawingPortalBox = {
+          mode: this.portalDrawMode,
+          startX: Math.max(0, Math.min(map.width, world.x)),
+          startY: Math.max(0, Math.min(map.height, world.y)),
+          curX: Math.max(0, Math.min(map.width, world.x)),
+          curY: Math.max(0, Math.min(map.height, world.y)),
+        };
+        return;
+      }
+      if (this.portalDrawMode === "door" || this.portalDrawMode === "hidden_door") {
+        const mode = this.portalDrawMode;
+        this.setPortalDrawMode("off");
+        this.openAddPortalModal(mode, world.x, world.y);
+        return;
+      }
     }
 
     // DM Draw Room Zone Mode (LMB drag)
@@ -627,10 +905,32 @@ export class BattleMapController {
       return;
     }
 
+    // Hit Door / Hidden Door pin (LMB: DM can drag doors; Player clicking an unopened Hidden Door asks DM to open!)
+    const hitDoor = this.hitTestPortal(world.x, world.y, true);
+    if (hitDoor && hitDoor.kind !== "room_box") {
+      if (this.isDM()) {
+        this.draggingPortal = {
+          portalId: hitDoor.id,
+          offsetX: world.x - hitDoor.x,
+          offsetY: world.y - hitDoor.y,
+          startX: hitDoor.x,
+          startY: hitDoor.y,
+          curX: hitDoor.x,
+          curY: hitDoor.y,
+          moved: false,
+        };
+        return;
+      } else {
+        this.openPlayerPortalModal(hitDoor, map);
+        return;
+      }
+    }
+
     // Hit Token (LMB)
     const hitTok = this.hitTestToken(world.x, world.y, map);
     if (hitTok) {
       this.selectedTokenId = hitTok.id;
+      this.selectedDecorationId = null;
       this.renderQuickbar();
       this.draggingToken = {
         tokenId: hitTok.id,
@@ -661,8 +961,25 @@ export class BattleMapController {
       return;
     }
 
-    // Hit Text Annotation (DM can drag text annotations directly on canvas!)
+    // Hit Decoration (DM drags/selects decorations, press R to rotate)
     if (this.isDM()) {
+      const hitDec = this.hitTestDecoration(world.x, world.y);
+      if (hitDec) {
+        this.selectedDecorationId = hitDec.id;
+        this.draggingDecoration = {
+          decorationId: hitDec.id,
+          offsetX: world.x - hitDec.x,
+          offsetY: world.y - hitDec.y,
+          startX: hitDec.x,
+          startY: hitDec.y,
+          curX: hitDec.x,
+          curY: hitDec.y,
+          moved: false,
+        };
+        return;
+      }
+
+      // Hit Text Annotation (DM can drag text annotations directly on canvas!)
       const hitAnn = this.hitTestAnnotation(world.x, world.y);
       if (hitAnn && hitAnn.kind === "text") {
         this.draggingAnnotation = {
@@ -680,6 +997,7 @@ export class BattleMapController {
     }
 
     // Empty map LMB -> deselect & pan
+    this.selectedDecorationId = null;
     if (this.selectedTokenId) {
       this.selectedTokenId = null;
       this.renderQuickbar();
@@ -711,6 +1029,12 @@ export class BattleMapController {
     if (this.panning) {
       this.panX = this.panning.origPanX + (e.clientX - this.panning.startX);
       this.panY = this.panning.origPanY + (e.clientY - this.panning.startY);
+      return;
+    }
+
+    if (this.drawingPortalBox) {
+      this.drawingPortalBox.curX = Math.max(0, Math.min(map.width, world.x));
+      this.drawingPortalBox.curY = Math.max(0, Math.min(map.height, world.y));
       return;
     }
 
@@ -762,6 +1086,28 @@ export class BattleMapController {
       if (tok) {
         this.resizingToken.previewSize = this.sizeFromRadius(Math.hypot(world.x - tok.x, world.y - tok.y), map);
       }
+      return;
+    }
+
+    if (this.draggingPortal && this.isDM()) {
+      const nx = Math.max(18, Math.min(map.width - 18, world.x - this.draggingPortal.offsetX));
+      const ny = Math.max(18, Math.min(map.height - 18, world.y - this.draggingPortal.offsetY));
+      if (Math.hypot(nx - this.draggingPortal.startX, ny - this.draggingPortal.startY) > 4) {
+        this.draggingPortal.moved = true;
+      }
+      this.draggingPortal.curX = nx;
+      this.draggingPortal.curY = ny;
+      return;
+    }
+
+    if (this.draggingDecoration && this.isDM()) {
+      const nx = Math.max(16, Math.min(map.width - 16, world.x - this.draggingDecoration.offsetX));
+      const ny = Math.max(16, Math.min(map.height - 16, world.y - this.draggingDecoration.offsetY));
+      if (Math.hypot(nx - this.draggingDecoration.startX, ny - this.draggingDecoration.startY) > 4) {
+        this.draggingDecoration.moved = true;
+      }
+      this.draggingDecoration.curX = nx;
+      this.draggingDecoration.curY = ny;
       return;
     }
 
@@ -827,6 +1173,24 @@ export class BattleMapController {
     if (this.panning) {
       this.panning = null;
       this.viewport.classList.remove("panning");
+    }
+
+    if (this.drawingPortalBox && map) {
+      const pb = this.drawingPortalBox;
+      this.drawingPortalBox = null;
+      const x = Math.round(Math.min(pb.startX, pb.curX));
+      const y = Math.round(Math.min(pb.startY, pb.curY));
+      const w = Math.round(Math.abs(pb.curX - pb.startX));
+      const h = Math.round(Math.abs(pb.curY - pb.startY));
+      if (w >= 32 && h >= 32) {
+        this.setPortalDrawMode("off");
+        if (pb.mode === "crop_room") {
+          this.openCropRoomModal(map, x, y, w, h);
+        } else {
+          this.openAddPortalModal("room_box", x, y, w, h);
+        }
+      }
+      return;
     }
 
     if (this.drawingFogBox && map) {
@@ -949,6 +1313,34 @@ export class BattleMapController {
       return;
     }
 
+    if (this.draggingPortal && map) {
+      const dp = this.draggingPortal;
+      this.draggingPortal = null;
+      if (dp.moved && this.isDM()) {
+        await this.ctx.sendAction("update_map_portal", {
+          map_id: map.id,
+          portal_id: dp.portalId,
+          x: Math.round(dp.curX),
+          y: Math.round(dp.curY),
+        });
+      }
+      return;
+    }
+
+    if (this.draggingDecoration && map) {
+      const dd = this.draggingDecoration;
+      this.draggingDecoration = null;
+      if (dd.moved && this.isDM()) {
+        await this.ctx.sendAction("update_map_decoration", {
+          map_id: map.id,
+          decoration_id: dd.decorationId,
+          x: Math.round(dd.curX),
+          y: Math.round(dd.curY),
+        });
+      }
+      return;
+    }
+
     if (this.draggingMarker && map) {
       const dm = this.draggingMarker;
       this.draggingMarker = null;
@@ -1043,8 +1435,23 @@ export class BattleMapController {
     const my = e.clientY - rect.top;
     const wx = (mx - this.panX) / this.zoom;
     const wy = (my - this.panY) / this.zoom;
-    const factor = e.deltaY < 0 ? 1.12 : 0.89;
-    this.zoom = Math.max(0.2, Math.min(3.5, this.zoom * factor));
+    const zoomingOut = e.deltaY > 0;
+    const factor = zoomingOut ? 0.89 : 1.12;
+    const nextZoom = Math.max(0.2, Math.min(3.5, this.zoom * factor));
+
+    // Smoothly zoom out to the Whole Big Map if user scrolls all the way out inside a linked Room!
+    if (zoomingOut && this.zoom <= 0.28 && this.getParentBigMap(map) && !this._camAnim) {
+      this._wheelZoomOutTicks += 1;
+      if (this._wheelZoomOutTicks >= 2) {
+        this._wheelZoomOutTicks = 0;
+        this.zoomOutToParentMap();
+        return;
+      }
+    } else {
+      this._wheelZoomOutTicks = 0;
+    }
+
+    this.zoom = nextZoom;
     this.panX = mx - wx * this.zoom;
     this.panY = my - wy * this.zoom;
   }
@@ -1057,9 +1464,98 @@ export class BattleMapController {
       if (this.fogPolyPoints.length >= 3) this.commitFogPolygon();
       return;
     }
-    if (this.isDM() && ((map.fog_enabled && this.fogTool !== "off") || this.zoneDrawMode || this.annotationTool !== "off")) return;
+    if (this.isDM() && ((map.fog_enabled && this.fogTool !== "off") || this.zoneDrawMode || this.annotationTool !== "off" || this.portalDrawMode !== "off")) return;
+
     const world = this.screenToWorld(e.clientX, e.clientY);
+
+    // Double-click on an Interaction Box, Door, or Hidden Door -> Smooth Zoom-In into Linked Room!
+    const portal = this.hitTestPortal(world.x, world.y, true);
+    if (portal) {
+      this.activatePortal(portal, map);
+      return;
+    }
+
     this.ctx.sendAction("map_ping", { x: world.x, y: world.y, map_id: map.id });
+  }
+
+  activatePortal(portal, sourceMap = null) {
+    const map = sourceMap || this.getActiveMap();
+    const state = this.ctx.getState();
+    if (!portal || !map || !state) return;
+
+    if (this.isDM()) {
+      if (!portal.target_map_id) {
+        this.openEditPortalModal(portal, map);
+        return;
+      }
+      const focusRect =
+        portal.kind === "room_box"
+          ? { x: portal.x, y: portal.y, w: portal.w, h: portal.h }
+          : { x: portal.x - 90, y: portal.y - 70, w: 180, h: 140 };
+      this.animateZoomToMap(portal.target_map_id, {
+        direction: "in",
+        focusRect,
+        syncServer: this.dmSyncParty,
+        portalId: portal.id,
+        sourceMapId: map.id,
+      });
+      return;
+    }
+
+    // Player double-clicking the room box for the room their party is currently in (returning from Big Map view)
+    if (portal.target_map_id && portal.target_map_id === state.active_map_id && map.id !== state.active_map_id) {
+      const focusRect =
+        portal.kind === "room_box"
+          ? { x: portal.x, y: portal.y, w: portal.w, h: portal.h }
+          : { x: portal.x - 90, y: portal.y - 70, w: 180, h: 140 };
+      this.animateZoomToMap(portal.target_map_id, { direction: "in", focusRect, syncServer: false });
+      return;
+    }
+
+    // Player clicking/double-clicking Hidden Door, Locked Door, or Room Box -> Ask DM for approval!
+    this.openPlayerPortalModal(portal, map);
+  }
+
+  openPlayerPortalModal(portal, map) {
+    const state = this.ctx.getState();
+    const isHiddenUnopened = portal.kind === "hidden_door" && !portal.opened;
+    const isLocked = !!portal.locked;
+    const title = isHiddenUnopened
+      ? "Suspicious Wall / Hidden Door"
+      : isLocked
+      ? `${portal.label || "Door"} (Locked)`
+      : portal.label || "Room Entrance";
+    const desc = isHiddenUnopened
+      ? "You notice faint seams along the masonry — there may be a hidden door here. Ask the Dungeon Master if it opens?"
+      : isLocked
+      ? "This door appears locked. Ask the Dungeon Master to unlock and open it?"
+      : "Ask the Dungeon Master to move the party through this entrance?";
+
+    this.ctx.openModal(
+      title,
+      `<div class="form-stack">
+        <p style="margin:0; color:var(--text-secondary); font-size:13px;">${esc(desc)}</p>
+        <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+          <button type="button" class="btn" id="modal-cancel">Cancel</button>
+          <button type="button" class="btn btn-primary" id="btn-ask-open-portal">
+            ${isHiddenUnopened ? "Ask DM to Open Hidden Door" : isLocked ? "Ask DM to Unlock" : "Ask DM to Enter Room"}
+          </button>
+        </div>
+      </div>`,
+      (root) => {
+        root.querySelector("#modal-cancel").addEventListener("click", () => this.ctx.closeModal());
+        root.querySelector("#btn-ask-open-portal").addEventListener("click", async () => {
+          const res = await this.ctx.sendAction("enter_portal", { map_id: map.id, portal_id: portal.id });
+          if (res && res.can_request_approval && res.approval_hint) {
+            await this.ctx.sendAction("request_approval", res.approval_hint);
+            this.ctx.showToast("Request sent to the Dungeon Master!", "info");
+          } else if (res && res.ok) {
+            this.ctx.showToast("Entered room!", "success");
+          }
+          this.ctx.closeModal();
+        });
+      }
+    );
   }
 
   _stampFog(x, y, map) {
@@ -1138,6 +1634,31 @@ export class BattleMapController {
       return;
     }
 
+    // 0b. Right-click on Door / Hidden Door pin
+    const doorPin = this.hitTestPortal(wx, wy, true);
+    if (doorPin && doorPin.kind !== "room_box") {
+      if (dm) {
+        const target = (state.maps || []).find((m) => m.id === doorPin.target_map_id);
+        const items = [
+          ...(target ? [{ label: `Enter Room: ${target.name}`, hint: "Zoom In", onClick: () => this.activatePortal(doorPin, map) }] : []),
+          ...(doorPin.kind === "hidden_door"
+            ? [{ label: doorPin.opened ? "Close & Conceal Hidden Door" : "Open & Reveal Hidden Door", onClick: () => this.ctx.sendAction("update_map_portal", { map_id: map.id, portal_id: doorPin.id, opened: !doorPin.opened, discovered: !doorPin.opened }) }]
+            : []),
+          { label: doorPin.locked ? "Unlock Door" : "Lock Door", onClick: () => this.ctx.sendAction("update_map_portal", { map_id: map.id, portal_id: doorPin.id, locked: !doorPin.locked }) },
+          { label: doorPin.above_fog ? "Hide Under Fog of War" : "Show Above Fog of War", onClick: () => this.ctx.sendAction("update_map_portal", { map_id: map.id, portal_id: doorPin.id, above_fog: !doorPin.above_fog }) },
+          { label: "Edit Door / Link Room", onClick: () => this.openEditPortalModal(doorPin, map) },
+          "---",
+          { label: "Delete Door", danger: true, onClick: () => this.ctx.sendAction("delete_map_portal", { map_id: map.id, portal_id: doorPin.id }) },
+        ];
+        this._showContextMenuAt(clientX, clientY, `${doorPin.kind === "hidden_door" ? "Hidden Door" : "Door"}: ${doorPin.label}`, items);
+      } else {
+        this._showContextMenuAt(clientX, clientY, doorPin.label || "Door", [
+          { label: doorPin.kind === "hidden_door" && !doorPin.opened ? "Ask DM to Open Hidden Door" : "Inspect / Enter Door", onClick: () => this.openPlayerPortalModal(doorPin, map) },
+        ]);
+      }
+      return;
+    }
+
     // 1. Right-click on Token
     const tok = this.hitTestToken(wx, wy, map);
     if (tok) {
@@ -1200,6 +1721,23 @@ export class BattleMapController {
       return;
     }
 
+    // 2a. Right-click on Decoration (DM)
+    const dec = dm ? this.hitTestDecoration(wx, wy) : null;
+    if (dm && dec) {
+      const meta = DECORATION_CATALOG.find((c) => c.kind === dec.kind);
+      this._showContextMenuAt(clientX, clientY, `Prop: ${dec.label || meta?.name || dec.kind}`, [
+        { label: "Rotate +45°", hint: "R", onClick: () => this.ctx.sendAction("update_map_decoration", { map_id: map.id, decoration_id: dec.id, rotation: (Number(dec.rotation || 0) + 45) % 360 }) },
+        { label: "Rotate +90°", onClick: () => this.ctx.sendAction("update_map_decoration", { map_id: map.id, decoration_id: dec.id, rotation: (Number(dec.rotation || 0) + 90) % 360 }) },
+        "---",
+        { label: "Scale Smaller (0.75×)", onClick: () => this.ctx.sendAction("update_map_decoration", { map_id: map.id, decoration_id: dec.id, scale: Math.max(0.5, Number(dec.scale || 1) - 0.25) }) },
+        { label: "Scale Larger (+0.25×)", onClick: () => this.ctx.sendAction("update_map_decoration", { map_id: map.id, decoration_id: dec.id, scale: Math.min(3.0, Number(dec.scale || 1) + 0.25) }) },
+        { label: dec.hidden ? "Reveal to Players" : "Hide from Players", onClick: () => this.ctx.sendAction("update_map_decoration", { map_id: map.id, decoration_id: dec.id, hidden: !dec.hidden }) },
+        "---",
+        { label: "Delete Decoration", danger: true, onClick: () => this.ctx.sendAction("delete_map_decoration", { map_id: map.id, decoration_id: dec.id }) },
+      ]);
+      return;
+    }
+
     // 2b. Right-click on Annotation (DM)
     const ann = dm ? this.hitTestAnnotation(wx, wy) : null;
     if (dm && ann) {
@@ -1209,6 +1747,27 @@ export class BattleMapController {
         "---",
         { label: "Delete Annotation", danger: true, onClick: () => this.ctx.sendAction("delete_map_annotation", { map_id: map.id, annotation_id: ann.id }) },
       ]);
+      return;
+    }
+
+    // 2c. Right-click on Room Interaction Box
+    const roomBox = this.hitTestPortal(wx, wy, false);
+    if (roomBox && roomBox.kind === "room_box") {
+      if (dm) {
+        const target = (state.maps || []).find((m) => m.id === roomBox.target_map_id);
+        this._showContextMenuAt(clientX, clientY, `Room Box: ${roomBox.label}`, [
+          ...(target ? [{ label: `Zoom Into Room: ${target.name}`, hint: "Dbl-Click", onClick: () => this.activatePortal(roomBox, map) }] : []),
+          { label: "Edit / Link Room", onClick: () => this.openEditPortalModal(roomBox, map) },
+          ...(!target ? [{ label: "Crop This Box into New Room", hint: "PNG", onClick: () => this.openCropRoomModal(map, roomBox.x, roomBox.y, roomBox.w, roomBox.h, roomBox.id) }] : []),
+          { label: roomBox.above_fog ? "Hide Box Under Fog" : "Show Box Above Fog", onClick: () => this.ctx.sendAction("update_map_portal", { map_id: map.id, portal_id: roomBox.id, above_fog: !roomBox.above_fog }) },
+          "---",
+          { label: "Delete Interaction Box", danger: true, onClick: () => this.ctx.sendAction("delete_map_portal", { map_id: map.id, portal_id: roomBox.id }) },
+        ]);
+      } else {
+        this._showContextMenuAt(clientX, clientY, roomBox.label || "Room", [
+          { label: "Enter / Ask DM to Enter Room", onClick: () => this.activatePortal(roomBox, map) },
+        ]);
+      }
       return;
     }
 
@@ -1237,41 +1796,138 @@ export class BattleMapController {
 
     // 4. Right-click on Empty Map
     if (dm) {
+      const parentMap = this.getParentBigMap(map);
       this._showContextMenuAt(clientX, clientY, map.name, [
         { label: "Add Red Enemy Here", onClick: () => this.openAddTokenModal("enemy", wx, wy) },
         { label: "Add Blue Ally Here", onClick: () => this.openAddTokenModal("ally", wx, wy) },
         { label: "Place Treasure Chest Here", onClick: () => this.openAddChestModal(wx, wy) },
         "---",
+        { label: "Crop New Room from Map", hint: "Drag", onClick: () => this.setPortalDrawMode("crop_room") },
+        { label: "Draw Room Interaction Box", hint: "Drag", onClick: () => this.setPortalDrawMode("room_box") },
+        { label: "Place Linked Door Here", onClick: () => this.openAddPortalModal("door", wx, wy) },
+        { label: "Place Hidden Door Here", onClick: () => this.openAddPortalModal("hidden_door", wx, wy) },
+        "---",
         { label: "Place Room-Linked Marker Here", onClick: () => this.openAddMarkerModal(wx, wy) },
         { label: "Add Text Annotation Here", onClick: () => this.openAddAnnotationModal(wx, wy) },
-        { label: "Draw Pre-Assigned Room Zone", onClick: () => this.setZoneDrawMode(true) },
+        ...(parentMap ? [{ label: `↑ Zoom Out to ${parentMap.name}`, onClick: () => this.zoomOutToParentMap() }] : []),
         "---",
         { label: "Ping Location", onClick: () => this.ctx.sendAction("map_ping", { x: wx, y: wy, map_id: map.id }) },
         { label: "Fit Map to Screen", onClick: () => this.fitToScreen() },
       ]);
     } else {
+      const parentMap = this.getParentBigMap(map);
       this._showContextMenuAt(clientX, clientY, map.name, [
+        ...(parentMap ? [{ label: `↑ Zoom Out to ${parentMap.name}`, onClick: () => this.zoomOutToParentMap(false) }] : []),
+        ...(this.localViewMapId ? [{ label: "↩ Back to Current Room", onClick: () => this.returnToServerActiveMap() }] : []),
         { label: "Ping Here", onClick: () => this.ctx.sendAction("map_ping", { x: wx, y: wy, map_id: map.id }) },
         { label: "Fit Map to Screen", onClick: () => this.fitToScreen() },
       ]);
     }
   }
 
-  // --- UI Bars ---
+  // --- UI Bars & Breadcrumb HUD ---
 
   syncUI() {
     const state = this.ctx.getState();
     if (!state) return;
+
+    // If the DM switched the live server active map, automatically follow it for players & synced DMs
+    if (this._lastServerMapId && state.active_map_id && state.active_map_id !== this._lastServerMapId) {
+      if (!this.isDM() || this.dmSyncParty) {
+        this.localViewMapId = null;
+      }
+    }
+    this._lastServerMapId = state.active_map_id || null;
+
     const map = this.getActiveMap();
-    if (map && this.hasAutoFitMapId !== map.id) {
+    if (map && this.hasAutoFitMapId !== map.id && !this._camAnim) {
       requestAnimationFrame(() => {
         this.resizeCanvas();
         this.fitToScreen();
       });
     }
     this.hiddenOverlay.classList.toggle("hidden", !state.map_hidden);
+    this.renderNavBreadcrumb();
     this.renderFogSubbar();
     this.renderQuickbar();
+  }
+
+  renderNavBreadcrumb() {
+    if (!this.navBreadcrumb) return;
+    const state = this.ctx.getState();
+    const map = this.getActiveMap();
+    const serverMap = this.getServerActiveMap();
+    const isPopout = document.body.classList.contains("popout-mode");
+
+    if (!state || !map || isPopout) {
+      if (this._lastNavSig !== "hidden") {
+        this._lastNavSig = "hidden";
+        this.navBreadcrumb.classList.add("hidden");
+      }
+      return;
+    }
+
+    const dm = this.isDM();
+    const parent = this.getParentBigMap(map);
+    const isPeekingDifferent = Boolean(serverMap && serverMap.id !== map.id);
+    const showForPlayer = Boolean(parent || isPeekingDifferent);
+
+    if (!dm && !showForPlayer) {
+      if (this._lastNavSig !== "hidden") {
+        this._lastNavSig = "hidden";
+        this.navBreadcrumb.classList.add("hidden");
+      }
+      return;
+    }
+
+    const sig = `${dm}|${map.id}|${map.name}|${map.map_kind || "world"}|${parent?.id || ""}|${parent?.name || ""}|${serverMap?.id || ""}|${serverMap?.name || ""}|${this.dmSyncParty}|${!!map.fog_enabled}`;
+    if (sig === this._lastNavSig) return;
+    this._lastNavSig = sig;
+
+    this.navBreadcrumb.classList.remove("hidden");
+    const kindLabel = map.map_kind === "room" ? "Room" : "Whole Map";
+
+    if (!dm) {
+      this.navBreadcrumb.innerHTML = `
+        <span class="badge">${esc(kindLabel)}</span>
+        <span>${parent ? `${esc(parent.name)} ▸ ` : ""}${esc(map.name)}</span>
+        ${parent ? `<button id="btn-nav-zoom-parent" class="btn btn-xs btn-pill" type="button" data-help="Zoom all the way out to view the Whole Map (only showing areas cleared of Fog of War).">↑ Whole Map</button>` : ""}
+        ${isPeekingDifferent && serverMap ? `<button id="btn-nav-back-party" class="btn btn-primary btn-xs btn-pill" type="button" data-help="Zoom smoothly back into the active room where your party is located.">↩ Back to ${esc(serverMap.name)}</button>` : ""}
+      `;
+    } else {
+      this.navBreadcrumb.innerHTML = `
+        <span class="badge ${map.map_kind === "room" ? "badge-accent" : ""}">${esc(kindLabel)}</span>
+        <span>${parent ? `${esc(parent.name)} ▸ ` : ""}${esc(map.name)}</span>
+        <span class="badge" data-help="Each Big Map and each Room keeps its own independent Fog of War.">${map.fog_enabled ? "Fog: On" : "Fog: Off"}</span>
+        ${parent ? `<button id="btn-nav-zoom-parent" class="btn btn-xs btn-pill" type="button" data-help="Smoothly zoom out to the parent Whole Map (or scroll wheel all the way out).">↑ Whole Map</button>` : ""}
+        <button id="btn-nav-sync-toggle" class="btn btn-xs btn-pill btn-toggle ${this.dmSyncParty ? "active" : ""}" type="button" data-help="Sync Party: double-clicking rooms moves everyone. DM Peek: browse rooms &amp; maps privately without moving players.">${this.dmSyncParty ? "Sync Party" : "DM Peek"}</button>
+        ${isPeekingDifferent ? `<button id="btn-nav-pull-party" class="btn btn-primary btn-xs btn-pill" type="button" data-help="Switch all connected players onto the map you are currently inspecting.">Pull Party Here</button>` : ""}
+        ${isPeekingDifferent && serverMap ? `<button id="btn-nav-back-party" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Return your view to where the party currently is.">Party: ${esc(serverMap.name)}</button>` : ""}
+      `;
+    }
+
+    this.navBreadcrumb.querySelector("#btn-nav-zoom-parent")?.addEventListener("click", () => {
+      this.zoomOutToParentMap(dm ? this.dmSyncParty : false);
+    });
+    this.navBreadcrumb.querySelector("#btn-nav-back-party")?.addEventListener("click", () => {
+      this.returnToServerActiveMap();
+    });
+    this.navBreadcrumb.querySelector("#btn-nav-sync-toggle")?.addEventListener("click", () => {
+      this.dmSyncParty = !this.dmSyncParty;
+      this._lastNavSig = "";
+      this.renderNavBreadcrumb();
+      this.ctx.showToast(
+        this.dmSyncParty ? "Sync Party ON — entering rooms switches all players." : "DM Peek ON — double-click rooms privately without moving players.",
+        "info"
+      );
+    });
+    this.navBreadcrumb.querySelector("#btn-nav-pull-party")?.addEventListener("click", async () => {
+      this.localViewMapId = null;
+      await this.ctx.sendAction("select_map", { map_id: map.id });
+      this._lastNavSig = "";
+      this.renderNavBreadcrumb();
+      this.ctx.showToast(`Switched all players to "${map.name}"!`, "success");
+    });
   }
 
   focusToken(tokenId) {
@@ -1292,6 +1948,8 @@ export class BattleMapController {
     const isPopout = document.body.classList.contains("popout-mode");
     const sig = !dm || !map || isPopout
       ? "hidden"
+      : this.portalDrawMode !== "off"
+      ? `portal:${this.portalDrawMode}`
       : this.zoneDrawMode
       ? "zone-draw"
       : this.annotationTool !== "off"
@@ -1309,11 +1967,30 @@ export class BattleMapController {
       return;
     }
 
+    if (this.portalDrawMode !== "off") {
+      this.fogSubbar.classList.remove("hidden");
+      this.viewport.classList.add("zone-drawing");
+      const labels = {
+        crop_room: ["Crop Room from Big Map", "Click & drag a rectangle over the room area to crop it into a linked Room"],
+        room_box: ["Draw Room Interaction Box", "Click & drag a rectangle on the map to link a double-clickable room"],
+        door: ["Place Linked Door", "Click on the map where you want to place a door linking to another room"],
+        hidden_door: ["Place Hidden Door", "Click on the map to place a secret door (players must ask DM to open)"],
+      };
+      const [title, hint] = labels[this.portalDrawMode] || ["Map Studio Tool", "Click on the map"];
+      this.fogSubbar.innerHTML = `
+        <span>${esc(title)}:</span>
+        <span style="color:var(--text-secondary);">${esc(hint)}</span>
+        <button id="btn-cancel-portal-draw" class="btn btn-primary btn-xs btn-pill" type="button">Done</button>
+      `;
+      this.fogSubbar.querySelector("#btn-cancel-portal-draw")?.addEventListener("click", () => this.setPortalDrawMode("off"));
+      return;
+    }
+
     if (this.zoneDrawMode) {
       this.fogSubbar.classList.remove("hidden");
       this.viewport.classList.add("zone-drawing");
       this.fogSubbar.innerHTML = `
-        <strong>Draw Room Zone:</strong>
+        <span>Draw Room Zone:</span>
         <span style="color:var(--text-secondary);">Click &amp; drag a rectangle on the map to assign a room</span>
         <button id="btn-cancel-zone-draw" class="btn btn-primary btn-xs btn-pill" type="button" data-help="Finish drawing room zones and return to normal map controls.">Done</button>
       `;
@@ -1858,6 +2535,27 @@ export class BattleMapController {
     if (rect.width < 4 || rect.height < 4) return;
     g.clearRect(0, 0, rect.width, rect.height);
 
+    // Step smooth zoom-in / zoom-out camera transition if active
+    if (this._camAnim) {
+      const a = this._camAnim;
+      const rawT = Math.min(1, (now - a.startTs) / Math.max(1, a.duration));
+      const ease = a.phase === "depart" ? rawT * rawT : 1 - Math.pow(1 - rawT, 3);
+      this.zoom = a.fromZoom + (a.toZoom - a.fromZoom) * ease;
+      this.panX = a.fromPanX + (a.toPanX - a.fromPanX) * ease;
+      this.panY = a.fromPanY + (a.toPanY - a.fromPanY) * ease;
+      this._transitionFade = a.phase === "depart" ? rawT * 0.45 : (1 - rawT) * 0.45;
+      if (rawT >= 1) {
+        if (a.phase === "depart" && typeof a.onMidpoint === "function") {
+          const cb = a.onMidpoint;
+          this._camAnim = null;
+          cb();
+        } else {
+          this._camAnim = null;
+          this._transitionFade = 0;
+        }
+      }
+    }
+
     const state = this.ctx.getState();
     const map = this.getActiveMap();
     if (!state || !map || state.map_hidden) return;
@@ -1932,6 +2630,9 @@ export class BattleMapController {
         g.restore();
       }
     }
+
+    // Map Decorations Layer (beds, torches, tables, rugs, traps, campfires, etc. — below tokens!)
+    this._drawDecorationsLayer(g, now, dm);
 
     // Live Zone Drawing Preview
     if (this.drawingZone) {
@@ -2011,7 +2712,7 @@ export class BattleMapController {
       }
     }
 
-    // Draw Tokens
+    // Draw Sculpted Tokens (Remade Enemy Medallions + Polished Ally/Hero Markers)
     const myPlayerId = state.viewer?.player_id;
     for (const tok of this.getMapTokens()) {
       const tx = this.draggingToken && this.draggingToken.tokenId === tok.id ? this.draggingToken.curX : tok.x;
@@ -2022,156 +2723,61 @@ export class BattleMapController {
       const isMine = !dm && tok.owner_player_id && tok.owner_player_id === myPlayerId;
       const isActiveTurn = (activeTokenId && tok.id === activeTokenId) || (activePlayerId && tok.owner_player_id === activePlayerId);
 
-      g.save();
-      if (tok.hidden && dm) g.globalAlpha = 0.48;
-
-      if (isActiveTurn) {
-        const pulse = 0.65 + 0.35 * Math.sin(now / 260);
-        g.beginPath();
-        g.arc(tx, ty, r + 8, 0, Math.PI * 2);
-        g.strokeStyle = `rgba(255,255,255,${pulse})`;
-        g.lineWidth = 4.5;
-        g.stroke();
-      }
-
-      g.beginPath();
-      g.arc(tx, ty + 3, r, 0, Math.PI * 2);
-      g.fillStyle = "rgba(0,0,0,0.45)";
-      g.fill();
-
-      let fill = tok.color || (tok.faction === "enemy" ? "#dc2626" : "#2563eb");
-      if (tok.faction === "enemy") fill = "#dc2626";
-      if (tok.faction === "ally") fill = "#2563eb";
-
-      g.beginPath();
-      g.arc(tx, ty, r, 0, Math.PI * 2);
-      g.fillStyle = fill;
-      g.fill();
-
-      // Subtle glossy top-left gradient overlay on tokens
-      const sheen = g.createLinearGradient(tx - r, ty - r, tx + r, ty + r);
-      sheen.addColorStop(0, "rgba(255,255,255,0.24)");
-      sheen.addColorStop(0.55, "rgba(255,255,255,0.02)");
-      sheen.addColorStop(1, "rgba(0,0,0,0.24)");
-      g.fillStyle = sheen;
-      g.fill();
-
-      g.lineWidth = isSelected ? 4 : isMine ? 3.5 : 2.5;
-      g.strokeStyle = isSelected ? "#ffffff" : tok.faction === "enemy" ? "#fca5a5" : "#bfdbfe";
-      g.stroke();
-
-      if (tok.faction === "player") {
-        g.beginPath();
-        g.arc(tx, ty, Math.max(4, r - 4), 0, Math.PI * 2);
-        g.strokeStyle = "#2563eb";
-        g.lineWidth = 2.5;
-        g.stroke();
-      }
-
-      if (tok.hp !== null && tok.hp !== undefined && tok.hp <= 0) {
-        g.strokeStyle = "rgba(0,0,0,0.65)";
-        g.lineWidth = 4;
-        g.beginPath();
-        g.moveTo(tx - r * 0.45, ty - r * 0.45);
-        g.lineTo(tx + r * 0.45, ty + r * 0.45);
-        g.moveTo(tx + r * 0.45, ty - r * 0.45);
-        g.lineTo(tx - r * 0.45, ty + r * 0.45);
-        g.stroke();
-      }
-
-      g.fillStyle = "#ffffff";
-      g.font = `400 ${Math.max(11, Math.min(34, Math.round(r * 0.65)))}px "Google Sans", "Plus Jakarta Sans", sans-serif`;
-      g.textAlign = "center";
-      g.textBaseline = "middle";
-      g.fillText(initials(tok.name), tx, ty);
-
-      // Name pill
-      const fontSize = Math.max(10.5, Math.round(12 / Math.max(0.7, this.zoom)));
-      g.font = `400 ${fontSize}px "Google Sans", "Plus Jakarta Sans", sans-serif`;
-      const labelText = isMine ? `${tok.name} (You)` : tok.hidden ? `${tok.name} (Hidden)` : tok.name;
-      const tw = g.measureText(labelText).width;
-      const pillW = tw + 12;
-      const pillH = fontSize + 6;
-      const pillY = ty + r + 5;
-
-      g.fillStyle = "rgba(17, 18, 22, 0.88)";
-      g.beginPath();
-      g.roundRect(tx - pillW / 2, pillY, pillW, pillH, 6);
-      g.fill();
-      g.fillStyle = isMine ? "#93c5fd" : "#f4f5f7";
-      g.fillText(labelText, tx, pillY + pillH / 2 + 0.5);
-
-      // HP Bar or Status (supports exact HP, percentage-only bar, status badge, or hidden)
-      const hasExactHp = tok.hp !== null && tok.hp !== undefined && tok.max_hp > 0;
-      const hasRatioBar = !hasExactHp && tok.hp_ratio !== null && tok.hp_ratio !== undefined;
-      if (hasExactHp || hasRatioBar) {
-        const barW = Math.max(34, r * 1.6);
-        const barH = 5.5;
-        const bx = tx - barW / 2;
-        const by = ty - r - 11;
-        const ratio = hasExactHp
-          ? Math.max(0, Math.min(1, tok.hp / tok.max_hp))
-          : Math.max(0, Math.min(1, Number(tok.hp_ratio)));
-        const tempRatio = hasExactHp
-          ? (tok.temp_hp > 0 ? Math.min(1, tok.temp_hp / tok.max_hp) : 0)
-          : Math.max(0, Math.min(1, Number(tok.temp_hp_ratio || 0)));
-        g.fillStyle = "rgba(0,0,0,0.75)";
-        g.fillRect(bx - 1, by - 1, barW + 2, barH + 2);
-        g.fillStyle = ratio > 0.5 ? "#22c55e" : ratio > 0.25 ? "#f59e0b" : "#ef4444";
-        g.fillRect(bx, by, barW * ratio, barH);
-        if (tempRatio > 0) {
-          g.fillStyle = "#3b82f6";
-          g.fillRect(bx, by, barW * tempRatio, 2.5);
-        }
-      } else if (tok.hp_status && tok.faction === "enemy") {
-        const stFont = Math.max(10, Math.round(11 / Math.max(0.75, this.zoom)));
-        g.font = `400 ${stFont}px "Google Sans", "Plus Jakarta Sans", sans-serif`;
-        const sw = g.measureText(tok.hp_status).width + 10;
-        g.fillStyle = "rgba(17, 18, 22, 0.86)";
-        g.beginPath();
-        g.roundRect(tx - sw / 2, ty - r - stFont - 8, sw, stFont + 5, 5);
-        g.fill();
-        g.fillStyle = tok.hp_status === "Critical" || tok.hp_status === "Defeated" ? "#fca5a5" : "#e4e4e7";
-        g.fillText(tok.hp_status, tx, ty - r - stFont / 2 - 5);
-      }
-
-      // DM Corner Drag Resize Handle
-      if (dm && isSelected) {
-        const hp = { x: tx + r * 0.78, y: ty + r * 0.78 };
-        g.globalAlpha = 1;
-        g.beginPath();
-        g.arc(hp.x, hp.y, Math.max(9, 10 / Math.max(0.7, this.zoom)), 0, Math.PI * 2);
-        g.fillStyle = "#f4f5f7";
-        g.fill();
-        g.strokeStyle = "#111216";
-        g.lineWidth = 2;
-        g.stroke();
-        g.fillStyle = "#111216";
-        g.font = '400 11px "Google Sans", "Plus Jakarta Sans", sans-serif';
-        g.fillText("⤢", hp.x, hp.y + 0.5);
-        if (this.resizingToken && this.resizingToken.tokenId === tok.id) {
-          g.fillStyle = "rgba(17,18,22,0.95)";
-          g.beginPath();
-          g.roundRect(hp.x + 14, hp.y - 12, 86, 24, 6);
-          g.fill();
-          g.fillStyle = "#fff";
-          g.font = '400 11.5px "Google Sans", "Plus Jakarta Sans", sans-serif';
-          g.fillText(drawSize.toUpperCase(), hp.x + 57, hp.y + 1);
-        }
-      }
-      g.restore();
+      drawSculptedToken(g, tok, tx, ty, r, {
+        now,
+        zoom: this.zoom,
+        dm,
+        isSelected,
+        isMine,
+        isActiveTurn,
+        resizingToken: this.resizingToken,
+        drawSize,
+      });
     }
 
-    // Pass 1: Under-Fog Markers & Annotations (obstructed by Fog of War!)
+    // Pass 1: Under-Fog Portals (Interaction Boxes / Doors), Markers & Annotations
+    this._drawPortalsLayer(g, false, dm, now);
     this._drawAnnotationsLayer(g, false, dm);
     this._drawMarkersLayer(g, false, dm);
 
-    // Freehand Fog of War Layer (procedurally textured dark grey!)
+    // Freehand Fog of War Layer (procedurally textured dark grey, independent per map & room!)
     if (map.fog_enabled) this._renderFogLayer(g, map, dm);
 
-    // Pass 2: Above-Fog Markers & Annotations (always visible even on top of Fog of War!)
+    // Pass 2: Above-Fog Portals, Markers & Annotations
+    this._drawPortalsLayer(g, true, dm, now);
     this._drawAnnotationsLayer(g, true, dm);
     this._drawMarkersLayer(g, true, dm);
+
+    // Live Crop-Room / Interaction Box Drawing Preview
+    if (dm && this.drawingPortalBox) {
+      const pb = this.drawingPortalBox;
+      const x = Math.min(pb.startX, pb.curX);
+      const y = Math.min(pb.startY, pb.curY);
+      const w = Math.abs(pb.curX - pb.startX);
+      const h = Math.abs(pb.curY - pb.startY);
+      const isCrop = pb.mode === "crop_room";
+      g.save();
+      g.fillStyle = isCrop ? "rgba(34, 197, 94, 0.16)" : "rgba(96, 165, 250, 0.18)";
+      g.fillRect(x, y, w, h);
+      g.strokeStyle = isCrop ? "#4ade80" : "#60a5fa";
+      g.lineWidth = 2.5 / this.zoom;
+      g.setLineDash([8 / this.zoom, 5 / this.zoom]);
+      g.strokeRect(x, y, w, h);
+      g.setLineDash([]);
+      const lbl = isCrop ? `Crop Room (${Math.round(w)}×${Math.round(h)})` : `Room Box (${Math.round(w)}×${Math.round(h)})`;
+      const fs = Math.max(11, Math.round(12 / Math.max(0.7, this.zoom)));
+      g.font = `400 ${fs}px "Google Sans", "Plus Jakarta Sans", sans-serif`;
+      const tw = g.measureText(lbl).width + 14;
+      g.fillStyle = "rgba(15, 17, 22, 0.9)";
+      g.beginPath();
+      g.roundRect(x + 6, y + 6, tw, fs + 8, 6);
+      g.fill();
+      g.fillStyle = isCrop ? "#86efac" : "#93c5fd";
+      g.textBaseline = "middle";
+      g.textAlign = "left";
+      g.fillText(lbl, x + 13, y + 6 + (fs + 8) / 2);
+      g.restore();
+    }
 
     // Live Annotation Drawing Preview
     if (this.drawingAnnotation) {
@@ -2285,6 +2891,355 @@ export class BattleMapController {
     g.roundRect(0, 0, map.width, map.height, 14);
     g.stroke();
     g.restore();
+
+    // Smooth subtle vignette fade during zoom-in / zoom-out room switch
+    if (this._transitionFade > 0.005) {
+      g.save();
+      g.fillStyle = isLight ? `rgba(244,245,248,${this._transitionFade})` : `rgba(12,13,17,${this._transitionFade})`;
+      g.fillRect(0, 0, rect.width, rect.height);
+      g.restore();
+    }
+  }
+
+  _drawDecorationsLayer(g, now, isDM) {
+    const decs = this.getMapDecorations();
+    for (const dec of decs) {
+      const dx = this.draggingDecoration && this.draggingDecoration.decorationId === dec.id ? this.draggingDecoration.curX : dec.x;
+      const dy = this.draggingDecoration && this.draggingDecoration.decorationId === dec.id ? this.draggingDecoration.curY : dec.y;
+      drawDecoration(g, dec, now, isDM, dx, dy);
+      if (isDM && this.selectedDecorationId === dec.id) {
+        g.save();
+        g.strokeStyle = "rgba(255,255,255,0.75)";
+        g.lineWidth = 1.5 / this.zoom;
+        g.setLineDash([4 / this.zoom, 3 / this.zoom]);
+        g.beginPath();
+        g.arc(dx, dy, 26 * Number(dec.scale || 1.0), 0, Math.PI * 2);
+        g.stroke();
+        g.restore();
+      }
+    }
+  }
+
+  _drawPortalsLayer(g, aboveFogPass, isDM, now) {
+    const portals = this.getMapPortals();
+    const state = this.ctx.getState();
+    const maps = state?.maps || [];
+    const hw = this.hoverWorld;
+
+    for (const prt of portals) {
+      if (Boolean(prt.above_fog) !== Boolean(aboveFogPass)) continue;
+      const target = prt.target_map_id ? maps.find((m) => m.id === prt.target_map_id) : null;
+
+      if (prt.kind === "room_box") {
+        const hovered = hw && hw.x >= prt.x && hw.x <= prt.x + prt.w && hw.y >= prt.y && hw.y <= prt.y + prt.h;
+        const col = prt.color || "#60a5fa";
+        g.save();
+        if (prt.hidden && isDM) g.globalAlpha = 0.5;
+        g.fillStyle = hovered ? "rgba(96, 165, 250, 0.22)" : "rgba(96, 165, 250, 0.09)";
+        g.beginPath();
+        g.roundRect(prt.x, prt.y, prt.w, prt.h, 8);
+        g.fill();
+
+        g.strokeStyle = hovered ? "#ffffff" : col;
+        g.lineWidth = (hovered ? 2.8 : 1.9) / this.zoom;
+        g.setLineDash(target ? [] : [7 / this.zoom, 5 / this.zoom]);
+        g.stroke();
+        g.setLineDash([]);
+
+        // Corner L-brackets for sleek tactical room-box feel
+        const bl = Math.min(18, prt.w * 0.2, prt.h * 0.2);
+        g.strokeStyle = "#ffffff";
+        g.lineWidth = 2.4 / this.zoom;
+        g.beginPath();
+        g.moveTo(prt.x, prt.y + bl); g.lineTo(prt.x, prt.y); g.lineTo(prt.x + bl, prt.y);
+        g.moveTo(prt.x + prt.w - bl, prt.y); g.lineTo(prt.x + prt.w, prt.y); g.lineTo(prt.x + prt.w, prt.y + bl);
+        g.moveTo(prt.x, prt.y + prt.h - bl); g.lineTo(prt.x, prt.y + prt.h); g.lineTo(prt.x + bl, prt.y + prt.h);
+        g.moveTo(prt.x + prt.w - bl, prt.y + prt.h); g.lineTo(prt.x + prt.w, prt.y + prt.h); g.lineTo(prt.x + prt.w, prt.y + prt.h - bl);
+        g.stroke();
+
+        // Floating Room Box Label Badge
+        const fs = Math.max(11, Math.round(12 / Math.max(0.68, this.zoom)));
+        g.font = `400 ${fs}px "Google Sans", "Plus Jakarta Sans", sans-serif`;
+        const sub = hovered ? " · Double-Click to Enter" : target ? " ↗" : isDM ? " (Unlinked)" : "";
+        const lbl = `${prt.label || target?.name || "Room"}${sub}`;
+        const tw = g.measureText(lbl).width + 16;
+        const th = fs + 8;
+        const lx = prt.x + prt.w / 2;
+        const ly = prt.y + prt.h / 2;
+        g.fillStyle = "rgba(14, 16, 22, 0.88)";
+        g.beginPath();
+        g.roundRect(lx - tw / 2, ly - th / 2, tw, th, 7);
+        g.fill();
+        g.strokeStyle = hovered ? "#ffffff" : col;
+        g.lineWidth = 1.2 / this.zoom;
+        g.stroke();
+        g.fillStyle = "#f4f5f7";
+        g.textAlign = "center";
+        g.textBaseline = "middle";
+        g.fillText(lbl, lx, ly + 0.5);
+        g.restore();
+      } else {
+        // Point Door or Hidden Door
+        const px = this.draggingPortal && this.draggingPortal.portalId === prt.id ? this.draggingPortal.curX : prt.x;
+        const py = this.draggingPortal && this.draggingPortal.portalId === prt.id ? this.draggingPortal.curY : prt.y;
+        const isHiddenDoor = prt.kind === "hidden_door";
+        const hovered = hw && Math.hypot(hw.x - px, hw.y - py) <= Math.max(22, 24 / Math.max(0.6, this.zoom));
+        const r = 17;
+
+        g.save();
+        if (prt.hidden && isDM) g.globalAlpha = 0.5;
+
+        // Subtle shimmer ring on unopened hidden door clue
+        if (isHiddenDoor && !prt.opened) {
+          const pulse = 0.35 + 0.3 * Math.sin(now / 360);
+          g.beginPath();
+          g.arc(px, py, r + 5, 0, Math.PI * 2);
+          g.strokeStyle = `rgba(192, 132, 252, ${pulse})`;
+          g.lineWidth = 2.2;
+          g.setLineDash([4, 3]);
+          g.stroke();
+          g.setLineDash([]);
+        }
+
+        // Badge body
+        g.fillStyle = "rgba(0,0,0,0.45)";
+        g.beginPath();
+        g.arc(px, py + 2.5, r, 0, Math.PI * 2);
+        g.fill();
+
+        const fillCol = isHiddenDoor ? (prt.opened ? "#7e22ce" : "#4c1d95") : prt.locked ? "#991b1b" : "#b45309";
+        g.beginPath();
+        g.arc(px, py, r, 0, Math.PI * 2);
+        g.fillStyle = fillCol;
+        g.fill();
+        g.strokeStyle = hovered ? "#ffffff" : isHiddenDoor ? "#d8b4fe" : "#fde68a";
+        g.lineWidth = hovered ? 2.8 : 2;
+        if (isHiddenDoor && !prt.opened) g.setLineDash([4, 3]);
+        g.stroke();
+        g.setLineDash([]);
+
+        // Door / Secret glyph
+        g.fillStyle = "#ffffff";
+        g.font = '400 13px "Google Sans", "Plus Jakarta Sans", sans-serif';
+        g.textAlign = "center";
+        g.textBaseline = "middle";
+        g.fillText(isHiddenDoor ? (prt.opened ? "◈" : "?") : prt.locked ? "🔒" : "🚪", px, py + 0.5);
+
+        // Label pill
+        const fs = Math.max(10.5, Math.round(11.5 / Math.max(0.72, this.zoom)));
+        g.font = `400 ${fs}px "Google Sans", "Plus Jakarta Sans", sans-serif`;
+        const lbl = isDM && isHiddenDoor
+          ? `Secret: ${prt.label}${prt.opened ? " (Open)" : " (Closed)"}`
+          : prt.label || (isHiddenDoor ? "Suspicious Wall (?)" : "Door");
+        const lw = g.measureText(lbl).width + 12;
+        const lh = fs + 6;
+        g.fillStyle = "rgba(15, 16, 21, 0.9)";
+        g.beginPath();
+        g.roundRect(px - lw / 2, py + r + 4, lw, lh, 6);
+        g.fill();
+        g.strokeStyle = isHiddenDoor ? "rgba(216,180,254,0.55)" : "rgba(253,230,138,0.45)";
+        g.lineWidth = 1;
+        g.stroke();
+        g.fillStyle = "#f4f5f7";
+        g.fillText(lbl, px, py + r + 4 + lh / 2 + 0.5);
+        g.restore();
+      }
+    }
+  }
+
+  // --- Crop Room & Portal Link Modals ---
+
+  openCropRoomModal(sourceMap, x, y, w, h, existingPortalId = null) {
+    this.ctx.openModal(
+      "Crop Room from Big Map",
+      `<form id="crop-room-form" class="form-stack">
+        <div style="font-size:12px; color:var(--text-secondary);">
+          Cropping region <span class="mono">${Math.round(w)}×${Math.round(h)} px</span> from <span>${esc(sourceMap.name)}</span> into a standalone linked Room map with its own independent Fog of War.
+        </div>
+        <div>
+          <label class="field-label">New Room Name</label>
+          <input id="cr-name" class="input" style="width:100%;" placeholder="e.g. Throne Room, Tavern Cellar, Guard Post" required autofocus />
+        </div>
+        <div class="form-row">
+          <div>
+            <label class="field-label">Room Grid Size (px)</label>
+            <input id="cr-grid" class="input mono" type="number" min="20" max="200" value="${Number(sourceMap.grid_size || 64)}" style="width:100%;" />
+          </div>
+          <div style="display:flex; align-items:flex-end; padding-bottom:6px;">
+            <label class="switch"><input id="cr-fog" type="checkbox" /><span>Start with Room Fog On</span></label>
+          </div>
+        </div>
+        <label class="switch">
+          <input id="cr-enter" type="checkbox" checked />
+          <span>Zoom smoothly into the new Room immediately after cropping</span>
+        </label>
+        <div style="display:flex; justify-content:flex-end; gap:8px;">
+          <button type="button" class="btn" id="modal-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btn-crop-submit">Crop &amp; Create Room</button>
+        </div>
+      </form>`,
+      (root) => {
+        root.querySelector("#modal-cancel").addEventListener("click", () => this.ctx.closeModal());
+        root.querySelector("#crop-room-form").addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const btn = root.querySelector("#btn-crop-submit");
+          if (btn) { btn.disabled = true; btn.textContent = "Cropping..."; }
+          const name = root.querySelector("#cr-name").value.trim() || "Cropped Room";
+          const grid_size = Number(root.querySelector("#cr-grid").value || 64);
+          const fog_enabled = root.querySelector("#cr-fog").checked;
+          const enterNow = root.querySelector("#cr-enter").checked;
+          try {
+            const res = await fetch("/api/maps/crop-room", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-DM-Token": this.ctx.getAuth().token,
+              },
+              body: JSON.stringify({
+                source_map_id: sourceMap.id,
+                name,
+                x, y, w, h,
+                grid_size,
+                fog_enabled,
+                portal_id: existingPortalId,
+                create_portal: !existingPortalId,
+                activate: false,
+              }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.detail || "Could not crop room");
+            this.ctx.closeModal();
+            this.ctx.showToast(`Created linked room "${data.room.name}"! Double-click its box anytime to zoom in.`, "success");
+            if (enterNow && data.room?.id) {
+              setTimeout(() => {
+                this.animateZoomToMap(data.room.id, {
+                  direction: "in",
+                  focusRect: { x, y, w, h },
+                  syncServer: this.dmSyncParty,
+                });
+              }, 120);
+            }
+          } catch (err) {
+            this.ctx.showToast(err.message, "error");
+            if (btn) { btn.disabled = false; btn.textContent = "Crop & Create Room"; }
+          }
+        });
+      }
+    );
+  }
+
+  openAddPortalModal(kind = "room_box", x = 200, y = 200, w = 180, h = 140) {
+    this._openPortalFormModal(null, this.getActiveMap(), kind, x, y, w, h);
+  }
+
+  openEditPortalModal(portal, map = null) {
+    this._openPortalFormModal(portal, map || this.getActiveMap(), portal.kind, portal.x, portal.y, portal.w, portal.h);
+  }
+
+  _openPortalFormModal(existing, map, kind, x, y, w, h) {
+    const state = this.ctx.getState();
+    if (!map || !state) return;
+    const otherMaps = (state.maps || []).filter((m) => m.id !== map.id);
+    const rooms = otherMaps.filter((m) => m.map_kind === "room");
+    const worlds = otherMaps.filter((m) => m.map_kind !== "room");
+    const curTarget = existing?.target_map_id || "";
+
+    const targetOpts = [
+      `<option value="">— Link later (or crop room) —</option>`,
+      ...(rooms.length ? [`<optgroup label="Rooms">${rooms.map((r) => `<option value="${esc(r.id)}" ${curTarget === r.id ? "selected" : ""}>${esc(r.name)}</option>`).join("")}</optgroup>`] : []),
+      ...(worlds.length ? [`<optgroup label="Whole Maps">${worlds.map((m) => `<option value="${esc(m.id)}" ${curTarget === m.id ? "selected" : ""}>${esc(m.name)}</option>`).join("")}</optgroup>`] : []),
+    ].join("");
+
+    const isBox = kind === "room_box";
+    const isHiddenDoor = kind === "hidden_door";
+    const title = existing
+      ? `Edit ${isHiddenDoor ? "Hidden Door" : isBox ? "Room Interaction Box" : "Linked Door"}`
+      : isHiddenDoor
+      ? "Place Hidden Door (Requires DM Approval)"
+      : isBox
+      ? "Link Room Interaction Box"
+      : "Place Linked Door";
+
+    this.ctx.openModal(
+      title,
+      `<form id="portal-form" class="form-stack">
+        <div class="form-row">
+          <div>
+            <label class="field-label">Label / Name</label>
+            <input id="pf-label" class="input" style="width:100%;" placeholder="${isHiddenDoor ? "e.g. Secret Bookcase Passage" : isBox ? "e.g. Guard Barracks" : "e.g. Oak Door to Kitchen"}" value="${esc(existing?.label || "")}" required autofocus />
+          </div>
+          <div>
+            <label class="field-label">Portal Type</label>
+            <select id="pf-kind" class="select" style="width:100%;">
+              <option value="room_box" ${kind === "room_box" ? "selected" : ""}>Interaction Box (Double-Click Room)</option>
+              <option value="door" ${kind === "door" ? "selected" : ""}>Standard Linked Door</option>
+              <option value="hidden_door" ${kind === "hidden_door" ? "selected" : ""}>Hidden Door (Ask DM to Open)</option>
+            </select>
+          </div>
+        </div>
+        <div>
+          <label class="field-label">Destination Room / Map</label>
+          <select id="pf-target" class="select" style="width:100%;">${targetOpts}</select>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:7px;">
+          <label class="switch">
+            <input id="pf-locked" type="checkbox" ${existing?.locked ? "checked" : ""} />
+            <span>Locked (players must ask DM to unlock)</span>
+          </label>
+          <label class="switch">
+            <input id="pf-clue" type="checkbox" ${(existing ? existing.clue_visible : true) ? "checked" : ""} />
+            <span>Show subtle clue ("Suspicious Wall ?") to players before opening hidden door</span>
+          </label>
+          <label class="switch">
+            <input id="pf-above-fog" type="checkbox" ${existing?.above_fog ? "checked" : ""} />
+            <span>Show above Fog of War (unchecked = hidden until fog is cleared)</span>
+          </label>
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:4px; flex-wrap:wrap;">
+          ${!existing && isBox ? `<button type="button" class="btn btn-sm" id="btn-pf-crop-instead">Crop This Box into New Room Instead</button>` : `<span></span>`}
+          <div style="display:flex; gap:8px;">
+            <button type="button" class="btn" id="modal-cancel">Cancel</button>
+            <button type="submit" class="btn btn-primary">${existing ? "Save Link" : "Place"}</button>
+          </div>
+        </div>
+      </form>`,
+      (root) => {
+        root.querySelector("#modal-cancel").addEventListener("click", () => this.ctx.closeModal());
+        root.querySelector("#btn-pf-crop-instead")?.addEventListener("click", () => {
+          this.openCropRoomModal(map, x, y, w, h);
+        });
+        root.querySelector("#portal-form").addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const selKind = root.querySelector("#pf-kind").value;
+          const targetId = root.querySelector("#pf-target").value || null;
+          const targetMap = otherMaps.find((m) => m.id === targetId);
+          const payload = {
+            map_id: map.id,
+            kind: selKind,
+            label: root.querySelector("#pf-label").value.trim() || targetMap?.name || (selKind === "hidden_door" ? "Hidden Door" : "Room"),
+            target_map_id: targetId,
+            locked: root.querySelector("#pf-locked").checked,
+            clue_visible: root.querySelector("#pf-clue").checked,
+            above_fog: root.querySelector("#pf-above-fog").checked,
+          };
+          if (existing) {
+            await this.ctx.sendAction("update_map_portal", { ...payload, portal_id: existing.id });
+          } else {
+            await this.ctx.sendAction("add_map_portal", {
+              ...payload,
+              x: Math.round(x),
+              y: Math.round(y),
+              w: Math.round(w),
+              h: Math.round(h),
+              opened: selKind !== "hidden_door",
+              discovered: selKind !== "hidden_door",
+            });
+          }
+          this.ctx.closeModal();
+          this.ctx.showToast(existing ? "Portal link updated." : "Room link / door placed!", "success");
+        });
+      }
+    );
   }
 
   _markerGlyph(icon) {
