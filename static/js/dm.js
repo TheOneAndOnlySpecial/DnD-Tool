@@ -1,0 +1,345 @@
+/** DM Player Management & Campaign Settings Side-Panel Controller */
+
+import { copyText, esc, initials } from "./utils.js";
+
+export class DMControlsController {
+  constructor(ctx) {
+    this.ctx = ctx;
+  }
+
+  // --- PLAYER MANAGEMENT TAB ---
+  renderPlayersPanel(container) {
+    const state = this.ctx.getState();
+    if (!state || state.viewer?.role !== "dm" || !container) return;
+
+    const settings = state.settings || {};
+    const players = state.players || [];
+    const approvals = state.approvals || [];
+    const tokens = (state.tokens || []).filter((t) => t.map_id === state.active_map_id);
+
+    const approvalsHtml = approvals.length
+      ? approvals
+          .map(
+            (req) => `
+          <div class="item-card" style="border-color:var(--warning);">
+            <div class="item-top">
+              <div>
+                <span class="badge badge-warning">Exception</span>
+                <strong style="margin-left:5px;">${esc(req.player_name)}</strong>
+                <div style="margin-top:4px;">${esc(req.summary)}</div>
+              </div>
+              <div class="item-actions">
+                <button class="btn btn-success btn-xs" data-dm-apr-ok="${esc(req.id)}" type="button">Approve</button>
+                <button class="btn btn-danger-ghost btn-xs" data-dm-apr-no="${esc(req.id)}" type="button">Deny</button>
+              </div>
+            </div>
+          </div>`
+          )
+          .join("")
+      : `<div style="color:var(--text-muted); font-size:12px;">No pending approval requests.</div>`;
+
+    const playerCards = players.length
+      ? players
+          .map((p) => {
+            const perms = p.permissions || {};
+            const extraCount = (perms.controlled_token_ids || []).length;
+            const ptok = tokens.find((t) => t.owner_player_id === p.id);
+            const s = p.sheet || {};
+            return `
+              <div class="item-card">
+                <div class="item-top" style="margin-bottom:4px;">
+                  <div style="display:flex; align-items:center; gap:8px;">
+                    <span class="dot ${p.connected ? "dot-online" : "dot-offline"}"></span>
+                    <div class="seat-avatar" style="width:26px; height:26px; font-size:10.5px; background:${esc(p.color)};">${esc(initials(s.character_name || p.name))}</div>
+                    <div>
+                      <strong>${esc(s.character_name || p.name)}</strong>
+                      <div style="font-size:11px; color:var(--text-muted);">${esc(p.name)} · Lvl ${s.level ?? 1} ${esc(s.class_name || "")} · ${s.hp ?? 0}/${s.max_hp ?? 1} HP</div>
+                    </div>
+                  </div>
+                  <div class="item-actions">
+                    ${ptok ? `<button class="btn btn-xs" data-loc-tok="${esc(ptok.id)}" type="button">Locate</button>` : ""}
+                    <button class="btn btn-primary btn-xs" data-open-psheet="${esc(p.id)}" type="button">Sheet</button>
+                    <button class="btn btn-xs" data-delegate-pid="${esc(p.id)}" type="button">Tokens${extraCount ? ` (${extraCount})` : ""}</button>
+                    <button class="btn btn-danger-ghost btn-xs" data-remove-pid="${esc(p.id)}" type="button">✕</button>
+                  </div>
+                </div>
+                <div style="display:grid; grid-template-columns:1fr 1fr; gap:5px 10px; font-size:12px; color:var(--text-secondary);">
+                  <label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input type="checkbox" data-perm-pid="${esc(p.id)}" data-perm-key="can_move_own_token" ${perms.can_move_own_token !== false ? "checked" : ""} /> Move own token</label>
+                  <label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input type="checkbox" data-perm-pid="${esc(p.id)}" data-perm-key="can_move_other_tokens" ${perms.can_move_other_tokens ? "checked" : ""} /> Move allies/others</label>
+                  <label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input type="checkbox" data-perm-pid="${esc(p.id)}" data-perm-key="can_edit_sheet" ${perms.can_edit_sheet !== false ? "checked" : ""} /> Edit sheet</label>
+                  <label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input type="checkbox" data-perm-pid="${esc(p.id)}" data-perm-key="can_view_other_sheets" ${perms.can_view_other_sheets !== false ? "checked" : ""} /> View others</label>
+                  <label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input type="checkbox" data-perm-pid="${esc(p.id)}" data-perm-key="can_add_to_shared" ${perms.can_add_to_shared !== false ? "checked" : ""} /> Put in Bag</label>
+                  <label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input type="checkbox" data-perm-pid="${esc(p.id)}" data-perm-key="can_take_from_shared" ${perms.can_take_from_shared !== false ? "checked" : ""} /> Take from Bag</label>
+                </div>
+              </div>`;
+          })
+          .join("")
+      : `<div style="color:var(--text-muted); font-size:12.5px;">No players seated yet. Click "+ Add Seat" or load Default Test Data in Settings.</div>`;
+
+    container.innerHTML = `
+      <div class="panel-card">
+        <div class="panel-card-header">
+          <h3>Pending Approvals</h3>
+          <span class="count-pill">${approvals.length}</span>
+        </div>
+        ${approvalsHtml}
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-card-header">
+          <h3>Party Seats &amp; Permissions (${players.length}/${settings.max_players || 10})</h3>
+          <button id="btn-dm-add-seat" class="btn btn-primary btn-xs" type="button">+ Add Seat</button>
+        </div>
+        ${playerCards}
+      </div>
+    `;
+
+    container.querySelectorAll("[data-dm-apr-ok]").forEach((b) => b.addEventListener("click", () => this.ctx.sendAction("resolve_approval", { request_id: b.dataset.dmAprOk, approved: true })));
+    container.querySelectorAll("[data-dm-apr-no]").forEach((b) => b.addEventListener("click", () => this.ctx.sendAction("resolve_approval", { request_id: b.dataset.dmAprNo, approved: false })));
+    container.querySelector("#btn-dm-add-seat")?.addEventListener("click", () => this.ctx.openAddPlayerModal());
+    container.querySelectorAll("[data-loc-tok]").forEach((b) => b.addEventListener("click", () => this.ctx.mapCtrl.focusOnToken(b.dataset.locTok)));
+    container.querySelectorAll("[data-open-psheet]").forEach((b) => b.addEventListener("click", () => this.ctx.openPanel("sheet", { playerId: b.dataset.openPsheet })));
+    container.querySelectorAll("[data-perm-pid]").forEach((el) => {
+      el.addEventListener("change", () => this.ctx.sendAction("update_player_permissions", { player_id: el.dataset.permPid, permissions: { [el.dataset.permKey]: el.checked } }));
+    });
+    container.querySelectorAll("[data-delegate-pid]").forEach((b) => b.addEventListener("click", () => this.openDelegateTokensModal(b.dataset.delegatePid)));
+    container.querySelectorAll("[data-remove-pid]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const pid = b.dataset.removePid;
+        const p = players.find((x) => x.id === pid);
+        if (!p) return;
+        this.ctx.openModal(
+          "Remove Player Seat?",
+          `<p style="color:var(--text-secondary); margin-top:0;">Remove <strong>${esc(p.sheet?.character_name || p.name)}</strong> from the active table?</p>
+           <div style="display:flex; justify-content:flex-end; gap:8px;">
+             <button type="button" class="btn" id="modal-cancel">Cancel</button>
+             <button type="button" class="btn btn-enemy" id="btn-confirm-rm">Remove</button>
+           </div>`,
+          (root) => {
+            root.querySelector("#modal-cancel").addEventListener("click", () => this.ctx.closeModal());
+            root.querySelector("#btn-confirm-rm").addEventListener("click", async () => {
+              await this.ctx.sendAction("remove_player", { player_id: pid });
+              this.ctx.closeModal();
+            });
+          }
+        );
+      });
+    });
+  }
+
+  // --- SETTINGS TAB ---
+  renderSettingsPanel(container) {
+    const state = this.ctx.getState();
+    if (!state || state.viewer?.role !== "dm" || !container) return;
+
+    const settings = state.settings || {};
+    const lobby = this.ctx.getLobbyInfo() || {};
+    const joinUrl = lobby.join_url || window.location.origin;
+
+    container.innerHTML = `
+      <div class="panel-card">
+        <div class="panel-card-header"><h3>Visibility &amp; Table Rules</h3></div>
+
+        <div class="setting-row">
+          <div><strong>Show Battle Map to Players</strong><div class="setting-desc">Hide map for an intermission screen.</div></div>
+          <label class="switch"><input type="checkbox" data-setting-bool="map_visible_to_players" ${settings.map_visible_to_players ? "checked" : ""} /></label>
+        </div>
+        <div class="setting-row">
+          <div><strong>Freeze All Player Movement</strong><div class="setting-desc">Lock player tokens during narration.</div></div>
+          <label class="switch"><input type="checkbox" data-setting-bool="freeze_all_tokens" ${settings.freeze_all_tokens ? "checked" : ""} /></label>
+        </div>
+        <div class="setting-row">
+          <div><strong>Initiative &amp; Turn Tracker</strong><div class="setting-desc">Toggle floating turn order bar.</div></div>
+          <label class="switch"><input type="checkbox" data-setting-bool="initiative_enabled" ${settings.initiative_enabled ? "checked" : ""} /></label>
+        </div>
+        <div class="setting-row">
+          <div><strong>Active Player Can Click "Next Turn"</strong><div class="setting-desc">Allow active player to finish their turn.</div></div>
+          <label class="switch"><input type="checkbox" data-setting-bool="allow_active_player_next_turn" ${settings.allow_active_player_next_turn !== false ? "checked" : ""} /></label>
+        </div>
+        <div class="setting-row">
+          <div><strong>Show Enemy Names</strong><div class="setting-desc">Mask as "Unknown Foe" when off.</div></div>
+          <label class="switch"><input type="checkbox" data-setting-bool="show_enemy_names" ${settings.show_enemy_names !== false ? "checked" : ""} /></label>
+        </div>
+        <div class="setting-row">
+          <div><strong>Enemy Health Display</strong><div class="setting-desc">What players see on red markers.</div></div>
+          <select id="dm-enemy-hp-mode" class="select select-sm">
+            <option value="hidden" ${settings.enemy_hp_visibility === "hidden" ? "selected" : ""}>Hidden</option>
+            <option value="status" ${settings.enemy_hp_visibility === "status" ? "selected" : ""}>Status Only</option>
+            <option value="exact" ${settings.enemy_hp_visibility === "exact" ? "selected" : ""}>Exact HP Bar</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <div><strong>Players View Teammates' Sheets</strong><div class="setting-desc">Read-only party stats access.</div></div>
+          <label class="switch"><input type="checkbox" data-setting-bool="allow_players_view_other_sheets" ${settings.allow_players_view_other_sheets !== false ? "checked" : ""} /></label>
+        </div>
+        <div class="setting-row">
+          <div><strong>Allow Player Item Trading</strong><div class="setting-desc">Pass items directly between players.</div></div>
+          <label class="switch"><input type="checkbox" data-setting-bool="allow_player_trading" ${settings.allow_player_trading !== false ? "checked" : ""} /></label>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-card-header"><h3>Wi-Fi Hosting &amp; Session</h3></div>
+        <div class="form-stack">
+          <div>
+            <label class="field-label">Local Wi-Fi URL (Up to ${settings.max_players || 10} Players)</label>
+            <div style="display:flex; gap:6px;">
+              <input class="input input-sm mono" readonly value="${esc(joinUrl)}" style="flex:1;" />
+              <button id="btn-dm-copy-url" class="btn btn-primary btn-xs" type="button">Copy</button>
+            </div>
+          </div>
+          <div>
+            <label class="field-label">Campaign Title</label>
+            <div style="display:flex; gap:6px;">
+              <input id="dm-camp-name" class="input input-sm" style="flex:1;" value="${esc(settings.campaign_name || "")}" />
+              <button id="btn-dm-save-name" class="btn btn-xs" type="button">Save</button>
+            </div>
+          </div>
+          <div class="form-row">
+            <div>
+              <label class="field-label">DM PIN</label>
+              <div style="display:flex; gap:5px;">
+                <input id="dm-pin-edit" class="input input-sm mono" style="width:100%;" value="${esc(settings.dm_pin || "1234")}" />
+                <button id="btn-dm-save-pin" class="btn btn-xs" type="button">Set</button>
+              </div>
+            </div>
+            <div>
+              <label class="field-label">Max Players</label>
+              <div style="display:flex; gap:5px;">
+                <input id="dm-max-players" class="input input-sm mono" type="number" min="1" max="20" style="width:100%;" value="${settings.max_players || 10}" />
+                <button id="btn-dm-save-maxp" class="btn btn-xs" type="button">Set</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-card-header"><h3>Test Data &amp; Campaign Backups</h3></div>
+        <div style="display:flex; gap:7px; flex-wrap:wrap; margin-bottom:10px;">
+          <button id="btn-dm-fill-test" class="btn btn-primary btn-xs" type="button">Fill with Default Test Data</button>
+          <button id="btn-dm-reset-empty" class="btn btn-danger-ghost btn-xs" type="button">Reset to Empty Table</button>
+        </div>
+        <div style="display:flex; gap:7px; flex-wrap:wrap; padding-top:8px; border-top:1px solid var(--border);">
+          <button id="btn-dm-export-camp" class="btn btn-xs" type="button">Export Backup (.json)</button>
+          <label class="btn btn-xs" style="cursor:pointer;">
+            Import Backup (.json)
+            <input id="input-dm-import-camp" type="file" accept=".json" class="hidden" />
+          </label>
+        </div>
+      </div>
+    `;
+
+    container.querySelectorAll("[data-setting-bool]").forEach((el) => {
+      el.addEventListener("change", () => this.ctx.sendAction("update_settings", { [el.dataset.settingBool]: el.checked }));
+    });
+    container.querySelector("#dm-enemy-hp-mode")?.addEventListener("change", (e) => this.ctx.sendAction("update_settings", { enemy_hp_visibility: e.target.value }));
+    container.querySelector("#btn-dm-copy-url")?.addEventListener("click", () => { copyText(joinUrl); this.ctx.showToast("Wi-Fi URL copied!", "success"); });
+    container.querySelector("#btn-dm-save-name")?.addEventListener("click", () => { this.ctx.sendAction("update_settings", { campaign_name: container.querySelector("#dm-camp-name").value.trim() || "Tabletop Campaign" }); this.ctx.showToast("Saved title.", "success"); });
+    container.querySelector("#btn-dm-save-pin")?.addEventListener("click", () => { this.ctx.sendAction("update_settings", { dm_pin: container.querySelector("#dm-pin-edit").value.trim() || "1234" }); this.ctx.showToast("DM PIN updated.", "success"); });
+    container.querySelector("#btn-dm-save-maxp")?.addEventListener("click", () => {
+      const val = Math.max(1, Math.min(20, Number(container.querySelector("#dm-max-players").value) || 10));
+      this.ctx.sendAction("update_settings", { max_players: val });
+      this.ctx.showToast(`Max players set to ${val}.`, "success");
+    });
+
+    container.querySelector("#btn-dm-fill-test")?.addEventListener("click", async () => {
+      const res = await this.ctx.sendAction("populate_test_data");
+      if (res?.ok) this.ctx.showToast("Populated demo party, enemies, chests, Bag of Holding & Initiative!", "success");
+    });
+    container.querySelector("#btn-dm-reset-empty")?.addEventListener("click", () => {
+      this.ctx.openModal(
+        "Reset Campaign?",
+        `<p style="color:var(--text-secondary); margin-top:0;">Clears active players &amp; custom tokens back to a clean starter table (Saved Characters stay safe).</p>
+         <div style="display:flex; justify-content:flex-end; gap:8px;">
+           <button type="button" class="btn" id="modal-cancel">Cancel</button>
+           <button type="button" class="btn btn-enemy" id="btn-confirm-reset">Reset</button>
+         </div>`,
+        (root) => {
+          root.querySelector("#modal-cancel").addEventListener("click", () => this.ctx.closeModal());
+          root.querySelector("#btn-confirm-reset").addEventListener("click", async () => {
+            await this.ctx.sendAction("reset_campaign");
+            this.ctx.closeModal();
+            this.ctx.showToast("Campaign reset.", "info");
+          });
+        }
+      );
+    });
+
+    container.querySelector("#btn-dm-export-camp")?.addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/campaign/export", { headers: { "X-DM-Token": this.ctx.getAuth().token } });
+        if (!res.ok) throw new Error("Export failed");
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "dnd-campaign-backup.json";
+        a.click();
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        this.ctx.showToast(err.message, "error");
+      }
+    });
+
+    container.querySelector("#input-dm-import-camp")?.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const res = await fetch("/api/campaign/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-DM-Token": this.ctx.getAuth().token },
+          body: await file.text(),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Import failed");
+        this.ctx.showToast("Campaign backup imported!", "success");
+      } catch (err) {
+        this.ctx.showToast(err.message, "error");
+      }
+    });
+  }
+
+  openDelegateTokensModal(playerId) {
+    const state = this.ctx.getState();
+    const player = (state.players || []).find((p) => p.id === playerId);
+    if (!player) return;
+
+    const currentSet = new Set(player.permissions?.controlled_token_ids || []);
+    const activeTokens = (state.tokens || []).filter((t) => t.map_id === state.active_map_id && t.owner_player_id !== playerId);
+
+    const listHtml = activeTokens.length
+      ? activeTokens
+          .map(
+            (t) => `
+          <label class="setting-row" style="cursor:pointer;">
+            <div style="display:flex; align-items:center; gap:8px;">
+              <span class="badge ${t.faction === "enemy" ? "badge-enemy" : "badge-ally"}">${esc(t.faction)}</span>
+              <strong>${esc(t.name)}</strong>
+              <span style="font-size:11.5px; color:var(--text-muted);">(${esc(t.size)})</span>
+            </div>
+            <input type="checkbox" data-del-tok="${esc(t.id)}" ${currentSet.has(t.id) ? "checked" : ""} />
+          </label>`
+          )
+          .join("")
+      : `<div style="color:var(--text-muted); padding:8px 0;">No other tokens on the active map.</div>`;
+
+    this.ctx.openModal(
+      `Extra Token Control — ${player.sheet?.character_name || player.name}`,
+      `<p style="color:var(--text-secondary); margin-top:0; font-size:12.5px;">Allow this player to move extra allies, pets, or absent party members.</p>
+       <div style="max-height:260px; overflow-y:auto;">${listHtml}</div>
+       <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px;">
+         <button type="button" class="btn" id="modal-cancel">Cancel</button>
+         <button type="button" class="btn btn-primary" id="btn-save-delegate">Save</button>
+       </div>`,
+      (root) => {
+        root.querySelector("#modal-cancel").addEventListener("click", () => this.ctx.closeModal());
+        root.querySelector("#btn-save-delegate").addEventListener("click", async () => {
+          const ids = Array.from(root.querySelectorAll("[data-del-tok]:checked")).map((el) => el.dataset.delTok);
+          await this.ctx.sendAction("update_player_permissions", { player_id: playerId, permissions: { controlled_token_ids: ids } });
+          this.ctx.closeModal();
+        });
+      }
+    );
+  }
+}

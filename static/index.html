@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Locally hosted LAN D&D tabletop with map builder, room builder, PDF character import, Bag of Holding drag-and-drop, and frosted-glass dark/light themes." />
+  <title>Tabletop LAN — Local D&amp;D Map &amp; Campaign Studio</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpolygon points='32,4 58,19 58,45 32,60 6,45 6,19' fill='%2318191d' stroke='%23f4f5f7' stroke-width='4'/%3E%3Ctext x='32' y='40' text-anchor='middle' fill='%23f4f5f7' font-family='sans-serif' font-size='22'%3E20%3C/text%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400&family=Plus+Jakarta+Sans:wght@400&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/styles.css" />
+</head>
+<body>
+
+  <!-- =========================================================
+       LOBBY / JOIN SCREEN
+       ========================================================= -->
+  <section id="lobby-view">
+    <div class="lobby-theme-corner">
+      <button id="btn-lobby-theme" class="btn btn-sm btn-pill" type="button">Light Mode</button>
+    </div>
+
+    <div class="lobby-header">
+      <h1 id="lobby-campaign-title">Tabletop Campaign</h1>
+      <p>Locally hosted on the DM's laptop over Wi-Fi. No installs, no downloads — open and play.</p>
+      <div class="lobby-lan-bar">
+        <span>Wi-Fi URL:</span>
+        <strong id="lobby-join-url" class="mono">http://localhost:8000</strong>
+        <button id="btn-copy-lobby-url" class="btn btn-xs btn-pill" type="button">Copy</button>
+        <span id="lobby-seats-count" class="badge">0 / 10 Players</span>
+      </div>
+    </div>
+
+    <!-- 1-Click Test / Demo Data & Quick PDF Import Strip -->
+    <div class="lobby-demo-banner">
+      <div>
+        <strong>Quick Start &amp; Character PDF Import</strong>
+        <div style="font-size:12.5px; color:var(--text-secondary);">
+          Load 4 demo heroes, enemies, chests &amp; Bag of Holding — or import a D&amp;D 5e PDF character sheet directly.
+        </div>
+      </div>
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <label class="btn btn-sm" style="cursor:pointer;">
+          Import Character PDF
+          <input id="lobby-import-pdf-input" type="file" accept=".pdf" class="hidden" />
+        </label>
+        <button id="btn-lobby-fill-demo" class="btn btn-primary btn-sm" type="button">Fill with Default Test Data</button>
+      </div>
+    </div>
+
+    <div class="lobby-grid">
+      <!-- Player Join Card -->
+      <div class="lobby-card">
+        <h2>Join as a Player</h2>
+        <p class="card-sub">Pick an existing seat or create a new character (up to 10 players).</p>
+
+        <div id="lobby-seat-section" class="hidden">
+          <label class="field-label">Existing Party Seats</label>
+          <div id="lobby-seat-list" class="seat-list"></div>
+          <div class="lobby-divider">or create a new player seat</div>
+        </div>
+
+        <form id="player-join-form" class="form-stack">
+          <div class="form-row">
+            <div>
+              <label class="field-label" for="join-player-name">Your Name</label>
+              <input id="join-player-name" class="input" style="width:100%" placeholder="e.g. Alex" required />
+            </div>
+            <div>
+              <label class="field-label" for="join-char-name">Character Name</label>
+              <input id="join-char-name" class="input" style="width:100%" placeholder="e.g. Rudeus" />
+            </div>
+          </div>
+
+          <div>
+            <label class="field-label" for="join-saved-char">Load Saved / PDF-Imported Character</label>
+            <select id="join-saved-char" class="select" style="width:100%">
+              <option value="">Start with a fresh character sheet</option>
+            </select>
+          </div>
+
+          <button id="btn-join-player" class="btn btn-primary" type="submit" style="width:100%; padding:10px;">
+            Join Table as Player
+          </button>
+        </form>
+      </div>
+
+      <!-- DM Host Card -->
+      <div class="lobby-card">
+        <h2>Dungeon Master</h2>
+        <p class="card-sub">Enter the DM PIN shown in your terminal to manage maps, rooms, enemies, loot, and player permissions.</p>
+
+        <form id="dm-login-form" class="form-stack">
+          <div>
+            <label class="field-label" for="dm-pin-input">DM Passcode (PIN)</label>
+            <input id="dm-pin-input" class="input mono" type="password" style="width:100%; font-size:17px; letter-spacing:0.15em;" placeholder="1234" required />
+          </div>
+          <button id="btn-join-dm" class="btn btn-primary" type="submit" style="width:100%; padding:10px;">
+            Enter DM View
+          </button>
+        </form>
+
+        <div style="margin-top:16px; padding-top:12px; border-top:1px solid var(--border); color:var(--text-secondary); font-size:12px;">
+          <strong style="color:var(--text-primary);">LMB / RMB &amp; Drag-and-Drop:</strong>
+          <ul style="margin:6px 0 0 16px; padding:0; display:flex; flex-direction:column; gap:3px;">
+            <li><strong>Left-Click (LMB)</strong>: Move tokens, click your hero to edit stats, double-click to ping.</li>
+            <li><strong>Right-Click (RMB)</strong>: Quick context menu on tokens, chests, room zones, or map.</li>
+            <li><strong>Drag &amp; Drop</strong>: Drag items into Bag of Holding, or drag Enemies onto the map.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- =========================================================
+       MAIN EDGE-TO-EDGE WORKSPACE SHELL
+       ========================================================= -->
+  <div id="app-view" class="hidden">
+    <!-- Docked Edge-to-Edge Side Toolbar (Primary Utility Bar) -->
+    <aside id="side-toolbar" class="side-toolbar" aria-label="Workspace toolbar">
+      <!-- Top Brand / Expand Toggle -->
+      <div class="toolbar-top">
+        <button id="btn-toggle-rail" class="rail-btn" data-tooltip="Expand Toolbar" type="button">
+          <svg class="ico" viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
+          <span class="rail-label" id="rail-identity-label">Toolbar</span>
+        </button>
+      </div>
+
+      <!-- Primary Scrollable Toolbar Items -->
+      <nav class="toolbar-nav">
+        <button class="rail-btn active" data-panel="none" data-tooltip="Battle Map" type="button">
+          <svg class="ico" viewBox="0 0 24 24"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>
+          <span class="rail-label">Battle Map</span>
+        </button>
+
+        <div class="rail-divider"></div>
+
+        <button class="rail-btn" data-panel="sheet" data-tooltip="Character Sheet" type="button">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+          <span class="rail-label">Character</span>
+        </button>
+        <button class="rail-btn" data-panel="spells" data-tooltip="Spells &amp; Slots" type="button">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M12 2l2.4 7.4L22 12l-7.6 2.6L12 22l-2.4-7.4L2 12l7.6-2.6z"/></svg>
+          <span class="rail-label">Spells</span>
+        </button>
+        <button class="rail-btn" data-panel="inventory" data-tooltip="Bag of Holding" type="button">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
+          <span class="rail-label">Bag of Holding</span>
+        </button>
+        <button class="rail-btn" data-panel="personal-inv" data-tooltip="Personal Inventory" type="button">
+          <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M8 7V5a4 4 0 0 1 8 0v2"/></svg>
+          <span class="rail-label">Personal Inv</span>
+        </button>
+        <button class="rail-btn" data-panel="messages" data-tooltip="DM Secret Messages" type="button">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span class="rail-label">Messages</span>
+          <span id="rail-msg-badge" class="rail-badge rail-badge-grad hidden">0</span>
+        </button>
+        <button class="rail-btn" data-panel="dice" data-tooltip="Dice &amp; Physical Rolls" type="button">
+          <svg class="ico" viewBox="0 0 24 24"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/><line x1="12" y1="22" x2="12" y2="12"/><line x1="22" y1="8.5" x2="12" y2="12"/><line x1="2" y1="8.5" x2="12" y2="12"/></svg>
+          <span class="rail-label">Dice &amp; Rolls</span>
+        </button>
+
+        <!-- DM-Only Creation & Control Suite -->
+        <div class="rail-divider" id="rail-dm-divider"></div>
+
+        <div id="rail-dm-section" class="toolbar-group">
+          <button class="rail-btn" data-panel="upgrades" data-tooltip="Presaved Upgrades &amp; Push" type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M12 19V5"/><polyline points="5 12 12 5 19 12"/><line x1="5" y1="21" x2="19" y2="21"/></svg>
+            <span class="rail-label">Upgrades</span>
+          </button>
+          <button class="rail-btn" data-panel="map-builder" data-tooltip="Map Builder &amp; Rooms" type="button">
+            <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+            <span class="rail-label">Map Builder</span>
+          </button>
+          <button class="rail-btn" data-panel="room-builder" data-tooltip="Saved Room Builder" type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+            <span class="rail-label">Room Builder</span>
+          </button>
+          <button class="rail-btn" data-panel="enemies" data-tooltip="Enemy Maker &amp; Bestiary" type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M12 2c-4 0-7 3-7 7 0 2.8 1.5 5 3.5 6.2V19a1 1 0 0 0 1 1h5a1 1 0 0 0 1-1v-3.8C17.5 14 19 11.8 19 9c0-4-3-7-7-7z"/><circle cx="9.5" cy="9.5" r="1"/><circle cx="14.5" cy="9.5" r="1"/></svg>
+            <span class="rail-label">Enemies</span>
+          </button>
+          <button class="rail-btn" data-panel="items" data-tooltip="Item Maker &amp; Library" type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+            <span class="rail-label">Items</span>
+          </button>
+          <button class="rail-btn" data-panel="players" data-tooltip="Player Management" type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            <span class="rail-label">Players</span>
+            <span id="rail-approval-badge" class="rail-badge hidden">0</span>
+          </button>
+        </div>
+
+        <!-- DM Live Table Toggles (Moved from Topbar to Toolbar) -->
+        <div class="rail-divider" id="rail-dm-toggles-divider"></div>
+
+        <div id="rail-dm-toggles" class="toolbar-group">
+          <button id="btn-top-fog" class="rail-btn btn-toggle hidden" data-tooltip="Toggle Fog of War" type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M3 15h18M5 11h14M7 19h10M4 7h12"/></svg>
+            <span class="rail-label">Fog of War</span>
+          </button>
+          <button id="btn-top-init" class="rail-btn btn-toggle hidden" data-tooltip="Toggle Initiative Tracker" type="button">
+            <svg class="ico" viewBox="0 0 24 24"><polyline points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            <span class="rail-label">Initiative</span>
+          </button>
+          <button id="btn-preview-player" class="rail-btn hidden" data-tooltip="Preview Player View" type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            <span class="rail-label">Player Preview</span>
+          </button>
+        </div>
+      </nav>
+
+      <!-- Pinned Toolbar Utility Footer -->
+      <div class="toolbar-footer">
+        <button id="rail-btn-settings" class="rail-btn hidden" data-panel="settings" data-tooltip="Campaign Settings" type="button">
+          <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span class="rail-label">Settings</span>
+        </button>
+        <button id="btn-theme-toggle" class="rail-btn" data-tooltip="Switch Dark / Light" type="button">
+          <svg id="theme-icon-sun" class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+          <svg id="theme-icon-moon" class="ico hidden" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <span class="rail-label" id="theme-toggle-label">Light Mode</span>
+        </button>
+        <button id="btn-leave-seat" class="rail-btn" data-tooltip="Leave Table" type="button">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          <span class="rail-label">Leave Table</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Full-Bleed Main Area (Zero outer padding/borders) -->
+    <div class="workspace-main">
+      <!-- Slim Status Strip (DM only; hidden in Player view for 100% edge-to-edge full-screen space) -->
+      <header id="dm-status-bar" class="topbar">
+        <div class="topbar-left">
+          <span class="brand-title" id="top-campaign-name">Tabletop Campaign</span>
+          <span id="top-role-badge" class="badge badge-accent">DM</span>
+          <span id="top-map-name" class="topbar-meta"></span>
+        </div>
+        <div class="topbar-right">
+          <span id="top-online-count" class="topbar-meta"></span>
+          <button id="btn-top-approvals" class="btn btn-xs hidden" type="button" title="Pending player approvals">
+            Approvals <span id="top-approval-count" class="badge badge-warning">0</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- DM Preview Banner -->
+      <div id="preview-banner" class="preview-banner hidden">
+        <div>
+          Player Preview — Viewing as <span id="preview-player-name">Player</span> (unopened rooms, secret threads, and locks active).
+        </div>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <select id="preview-player-select" class="select select-sm"></select>
+          <button id="btn-exit-preview" class="btn btn-primary btn-xs" type="button">Exit Preview</button>
+        </div>
+      </div>
+
+      <!-- DM Live Approval Request Bar -->
+      <div id="dm-approval-bar" class="approval-bar hidden"></div>
+
+      <!-- Full-Bleed Map Workspace Stage -->
+      <main class="workspace-stage">
+        <div id="map-viewport" class="map-viewport">
+          <canvas id="map-canvas"></canvas>
+
+          <div id="map-hidden-overlay" class="map-hidden-overlay hidden">
+            <div class="map-hidden-card">
+              <h2 style="margin-bottom:8px;">Scene Hidden by Dungeon Master</h2>
+              <p style="color:var(--text-secondary); margin:0;">
+                You can still open your Character Sheet, Spells, Inventory, Messages, or Dice from the toolbar while the DM prepares the next room.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Edge-Docked Initiative Bar -->
+        <div id="initiative-bar" class="floating-init-bar hidden"></div>
+
+        <!-- Floating Fog / Zone Draw Bar -->
+        <div id="fog-subbar" class="floating-fog-bar hidden"></div>
+
+        <!-- Compact Edge Zoom Pill -->
+        <div class="floating-zoom-bar">
+          <button id="btn-map-zoom-out" class="btn btn-ghost btn-xs btn-pill" type="button" title="Zoom out">−</button>
+          <button id="btn-map-fit" class="btn btn-ghost btn-xs btn-pill" type="button" title="Fit map">Fit</button>
+          <button id="btn-map-zoom-in" class="btn btn-ghost btn-xs btn-pill" type="button" title="Zoom in">+</button>
+        </div>
+
+        <div id="map-hint-pill" class="map-hint-pill">
+          LMB: Move / Click Hero · RMB: Quick Menu · Scroll: Zoom · Double-Click: Ping
+        </div>
+
+        <!-- Bottom Quick Token Bar -->
+        <div id="token-quickbar" class="token-quickbar hidden"></div>
+
+        <!-- Flush Edge-to-Edge Hideable Right Side Panel -->
+        <aside id="side-panel" class="side-panel" aria-label="Inspector side panel">
+          <div class="side-panel-header">
+            <div class="side-panel-title" id="side-panel-title">Inspector</div>
+            <div style="display:flex; align-items:center; gap:5px;">
+              <button id="btn-side-panel-expand" class="btn btn-ghost btn-xs" type="button">Wide</button>
+              <button id="btn-side-panel-close" class="btn btn-ghost btn-xs" type="button">✕ Hide</button>
+            </div>
+          </div>
+          <div id="side-panel-body" class="side-panel-body"></div>
+        </aside>
+      </main>
+    </div>
+  </div>
+
+  <!-- RMB Context Menu Popup -->
+  <div id="ctx-menu" class="ctx-menu hidden"></div>
+
+  <!-- Generic Modal Container -->
+  <div id="modal-root" class="modal-backdrop hidden"></div>
+
+  <!-- Toast Notifications -->
+  <div id="toast-stack" class="toast-stack"></div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

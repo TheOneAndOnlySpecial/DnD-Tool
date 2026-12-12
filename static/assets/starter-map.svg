@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" width="1600" height="1000">
+  <defs>
+    <radialGradient id="grassGrad" cx="55%" cy="50%" r="75%">
+      <stop offset="0%" stop-color="#3f4d36"/>
+      <stop offset="100%" stop-color="#283223"/>
+    </radialGradient>
+    <linearGradient id="woodFloor" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#5c4028"/>
+      <stop offset="100%" stop-color="#48311e"/>
+    </linearGradient>
+    <pattern id="planks" width="80" height="24" patternUnits="userSpaceOnUse">
+      <rect width="80" height="24" fill="#523822"/>
+      <path d="M0 0 H80 M0 12 H80 M40 0 V12 M15 12 V24" stroke="#3c2817" stroke-width="1.5" opacity="0.65"/>
+    </pattern>
+    <pattern id="cobble" width="48" height="48" patternUnits="userSpaceOnUse">
+      <rect width="48" height="48" fill="#5e574c"/>
+      <rect x="2" y="2" width="20" height="20" rx="5" fill="#6b6357" stroke="#474139" stroke-width="1.5"/>
+      <rect x="25" y="4" width="20" height="18" rx="5" fill="#655d52" stroke="#474139" stroke-width="1.5"/>
+      <rect x="5" y="25" width="22" height="20" rx="5" fill="#645c50" stroke="#474139" stroke-width="1.5"/>
+      <rect x="29" y="26" width="17" height="19" rx="5" fill="#70685b" stroke="#474139" stroke-width="1.5"/>
+    </pattern>
+    <radialGradient id="fireGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.55"/>
+      <stop offset="55%" stop-color="#ea580c" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#ea580c" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="dropShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+
+  <!-- Base Terrain -->
+  <rect width="1600" height="1000" fill="url(#grassGrad)"/>
+
+  <!-- Dirt Crossroads -->
+  <path d="M 880 0 C 920 260, 960 360, 1000 500 C 1040 660, 980 820, 960 1000 L 1160 1000 C 1180 820, 1220 640, 1180 480 C 1150 350, 1110 220, 1080 0 Z" fill="#6f5b43" opacity="0.88"/>
+  <path d="M 680 460 Q 1080 430 1600 520 L 1600 680 Q 1080 590 680 620 Z" fill="#6f5b43" opacity="0.88"/>
+
+  <!-- Cobblestone Courtyard -->
+  <rect x="640" y="220" width="420" height="560" rx="28" fill="url(#cobble)" stroke="#3d372f" stroke-width="4" opacity="0.92"/>
+
+  <!-- Tavern Interior (Left) -->
+  <g filter="url(#dropShadow)">
+    <rect x="120" y="140" width="560" height="720" rx="6" fill="url(#planks)" stroke="#2b211a" stroke-width="18"/>
+    <!-- Stone Fireplace -->
+    <rect x="130" y="400" width="52" height="190" rx="4" fill="#4f4a45" stroke="#2c2824" stroke-width="4"/>
+    <ellipse cx="164" cy="495" rx="95" ry="95" fill="url(#fireGlow)"/>
+    <circle cx="162" cy="495" r="22" fill="#f97316" opacity="0.85"/>
+    <circle cx="162" cy="495" r="11" fill="#fde047" opacity="0.9"/>
+
+    <!-- Bar Counter -->
+    <path d="M 240 200 L 580 200 L 580 255 L 295 255 L 295 340 L 240 340 Z" fill="#6e4726" stroke="#2e1d0f" stroke-width="4"/>
+    <!-- Bar Stools -->
+    <circle cx="320" cy="285" r="14" fill="#875a33" stroke="#2e1d0f" stroke-width="3"/>
+    <circle cx="380" cy="285" r="14" fill="#875a33" stroke="#2e1d0f" stroke-width="3"/>
+    <circle cx="440" cy="285" r="14" fill="#875a33" stroke="#2e1d0f" stroke-width="3"/>
+    <circle cx="500" cy="285" r="14" fill="#875a33" stroke="#2e1d0f" stroke-width="3"/>
+
+    <!-- Tables -->
+    <rect x="290" y="420" width="130" height="72" rx="6" fill="#7a512e" stroke="#2e1d0f" stroke-width="4"/>
+    <rect x="490" y="420" width="110" height="72" rx="6" fill="#7a512e" stroke="#2e1d0f" stroke-width="4"/>
+    <circle cx="340" cy="645" r="46" fill="#7a512e" stroke="#2e1d0f" stroke-width="4"/>
+    <rect x="470" y="610" width="130" height="72" rx="6" fill="#7a512e" stroke="#2e1d0f" stroke-width="4"/>
+
+    <!-- Tavern Rug -->
+    <rect x="275" y="725" width="290" height="90" rx="4" fill="#7c2d2d" stroke="#b08949" stroke-width="3" opacity="0.88"/>
+    <rect x="287" y="737" width="266" height="66" rx="2" fill="none" stroke="#d4aa62" stroke-width="1.5" stroke-dasharray="6 4"/>
+
+    <!-- Double Doors to Courtyard -->
+    <rect x="668" y="455" width="22" height="110" fill="#8b5a2b" stroke="#26180d" stroke-width="3"/>
+    <!-- Back Door -->
+    <rect x="355" y="128" width="90" height="22" fill="#8b5a2b" stroke="#26180d" stroke-width="3"/>
+  </g>
+
+  <!-- Courtyard Stone Well -->
+  <g filter="url(#dropShadow)">
+    <circle cx="880" cy="490" r="52" fill="#7b746a" stroke="#36322d" stroke-width="5"/>
+    <circle cx="880" cy="490" r="34" fill="#1e3a4c" stroke="#4a453e" stroke-width="4"/>
+    <rect x="822" y="484" width="116" height="12" rx="3" fill="#6b4423" stroke="#2d1c0e" stroke-width="2"/>
+  </g>
+
+  <!-- Supply Cart & Crates (South Courtyard) -->
+  <g filter="url(#dropShadow)">
+    <rect x="740" y="680" width="150" height="76" rx="6" fill="#734c29" stroke="#2e1d0f" stroke-width="4"/>
+    <line x1="740" y1="705" x2="890" y2="705" stroke="#422a15" stroke-width="3"/>
+    <line x1="740" y1="731" x2="890" y2="731" stroke="#422a15" stroke-width="3"/>
+    <rect x="705" y="690" width="32" height="54" rx="3" fill="#8c6239" stroke="#2e1d0f" stroke-width="3"/>
+    <circle cx="940" cy="705" r="22" fill="#845a34" stroke="#2e1d0f" stroke-width="3"/>
+    <circle cx="980" cy="730" r="18" fill="#78512d" stroke="#2e1d0f" stroke-width="3"/>
+  </g>
+
+  <!-- Campfire (East Clearing) -->
+  <g>
+    <ellipse cx="1320" cy="340" rx="115" ry="115" fill="url(#fireGlow)"/>
+    <circle cx="1320" cy="340" r="34" fill="#57534e" stroke="#292524" stroke-width="3" stroke-dasharray="14 6"/>
+    <circle cx="1320" cy="340" r="18" fill="#ea580c"/>
+    <circle cx="1320" cy="340" r="9" fill="#facc15"/>
+    <!-- Fallen Log Seating -->
+    <rect x="1235" y="265" width="110" height="26" rx="12" transform="rotate(-18 1290 278)" fill="#5c3d24" stroke="#29190d" stroke-width="3"/>
+    <rect x="1365" y="375" width="110" height="26" rx="12" transform="rotate(25 1420 388)" fill="#5c3d24" stroke="#29190d" stroke-width="3"/>
+  </g>
+
+  <!-- Trees / Pines around perimeter -->
+  <g filter="url(#dropShadow)" opacity="0.94">
+    <circle cx="1440" cy="150" r="76" fill="#233d27" stroke="#162919" stroke-width="4"/>
+    <circle cx="1430" cy="142" r="52" fill="#2e5033"/>
+    <circle cx="1510" cy="240" r="60" fill="#203824" stroke="#162919" stroke-width="4"/>
+
+    <circle cx="1380" cy="820" r="82" fill="#233d27" stroke="#162919" stroke-width="4"/>
+    <circle cx="1370" cy="810" r="54" fill="#2f5234"/>
+    <circle cx="1495" cy="760" r="64" fill="#1e3422" stroke="#162919" stroke-width="4"/>
+
+    <circle cx="760" cy="95" r="62" fill="#243f28" stroke="#162919" stroke-width="4"/>
+    <circle cx="752" cy="88" r="40" fill="#315436"/>
+
+    <circle cx="1220" cy="110" r="56" fill="#243f28" stroke="#162919" stroke-width="4"/>
+    <circle cx="180" cy="930" r="58" fill="#223b26" stroke="#162919" stroke-width="4"/>
+    <circle cx="620" cy="935" r="54" fill="#223b26" stroke="#162919" stroke-width="4"/>
+  </g>
+
+  <!-- Subtle Compass Rose Watermark -->
+  <g transform="translate(1510, 915)" opacity="0.55">
+    <circle cx="0" cy="0" r="42" fill="none" stroke="#e5d5b5" stroke-width="2"/>
+    <polygon points="0,-36 7,-7 0,-12 -7,-7" fill="#e5d5b5"/>
+    <polygon points="0,36 7,7 0,12 -7,7" fill="#9c8f78"/>
+    <polygon points="-36,0 -7,-7 -12,0 -7,7" fill="#9c8f78"/>
+    <polygon points="36,0 7,-7 12,0 7,7" fill="#9c8f78"/>
+    <text x="0" y="-45" text-anchor="middle" fill="#e5d5b5" font-family="Georgia, serif" font-size="14" font-weight="bold">N</text>
+  </g>
+</svg>

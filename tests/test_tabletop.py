@@ -1,0 +1,494 @@
+"""End-to-end integration tests for the Local LAN D&D Tabletop server."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import websocket
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+TEST_PORT = 8765
+BASE_URL = f"http://127.0.0.1:{TEST_PORT}"
+WS_URL = f"ws://127.0.0.1:{TEST_PORT}/ws"
+
+
+def http_json(method: str, path: str, body: dict | None = None, headers: dict | None = None) -> tuple[int, dict]:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(BASE_URL + path, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8")
+        try:
+            return err.code, json.loads(raw)
+        except Exception:
+            return err.code, {"detail": raw}
+
+
+def ws_recv_until(ws: websocket.WebSocket, msg_type: str, msg_id: str | None = None) -> dict:
+    for _ in range(30):
+        raw = ws.recv()
+        msg = json.loads(raw)
+        if msg.get("type") == msg_type:
+            if msg_id is None or msg.get("id") == msg_id:
+                return msg
+    raise AssertionError(f"Did not receive message type={msg_type} id={msg_id}")
+
+
+def ws_call(ws: websocket.WebSocket, msg_id: str, action: str, payload: dict) -> tuple[dict, dict | None]:
+    ws.send(json.dumps({"id": msg_id, "action": action, "payload": payload}))
+    latest_state = None
+    for _ in range(40):
+        msg = json.loads(ws.recv())
+        if msg.get("type") == "state":
+            latest_state = msg["data"]
+        elif msg.get("type") == "ack" and msg.get("id") == msg_id:
+            return msg, latest_state
+    raise AssertionError(f"Did not receive ack for {msg_id}")
+
+
+class TabletopEndToEndTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmpdir = tempfile.TemporaryDirectory()
+        wrapper = (
+            "import os, pathlib; "
+            "import server.main as sm; "
+            f"sm.manager = sm.CampaignManager(pathlib.Path({cls._tmpdir.name!r}) / 'test.db', dm_pin='4242'); "
+            "import uvicorn; "
+            f"uvicorn.run(sm.app, host='127.0.0.1', port={TEST_PORT}, ws='wsproto', log_level='error')"
+        )
+        cls.proc = subprocess.Popen(
+            [sys.executable, "-c", wrapper],
+            cwd=str(PROJECT_DIR),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        for _ in range(40):
+            try:
+                status, _ = http_json("GET", "/api/lobby")
+                if status == 200:
+                    return
+            except Exception:
+                time.sleep(0.15)
+        raise RuntimeError("Test server failed to start")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+        cls._tmpdir.cleanup()
+
+    def test_full_campaign_workflow(self) -> None:
+        # 1. DM Auth
+        status, _ = http_json("POST", "/api/auth/dm", {"pin": "0000"})
+        self.assertEqual(status, 401)
+
+        status, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        self.assertEqual(status, 200)
+        dm_tok = dm_auth["token"]
+
+        # 2. Join 2 players
+        status, p1 = http_json("POST", "/api/auth/player", {"name": "Alice", "character_name": "Lyra"})
+        self.assertEqual(status, 200)
+        status, p2 = http_json("POST", "/api/auth/player", {"name": "Bob", "character_name": "Bram"})
+        self.assertEqual(status, 200)
+
+        # 3. Connect WebSockets for DM and Player 1
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_tok}", timeout=5)
+        ws_p1 = websocket.create_connection(
+            f"{WS_URL}?role=player&player_id={p1['player_id']}&token={p1['token']}", timeout=5
+        )
+
+        try:
+            dm_state = ws_recv_until(ws_dm, "state")["data"]
+            p1_state = ws_recv_until(ws_p1, "state")["data"]
+
+            # Server-side visibility filtering: hidden enemy (tok_ogre_1) visible to DM, stripped for Player 1
+            dm_tok_ids = {t["id"] for t in dm_state["tokens"]}
+            p1_tok_ids = {t["id"] for t in p1_state["tokens"]}
+            self.assertIn("tok_ogre_1", dm_tok_ids)
+            self.assertNotIn("tok_ogre_1", p1_tok_ids)
+            self.assertNotIn("dm_pin", p1_state["settings"])
+
+            # 4. Token movement permissions & DM Approval flow
+            p1_tok = next(t for t in p1_state["tokens"] if t.get("owner_player_id") == p1["player_id"])
+            p2_tok = next(t for t in p1_state["tokens"] if t.get("owner_player_id") == p2["player_id"])
+
+            # Player 1 CAN move own token
+            ack, _ = ws_call(ws_p1, "m1", "move_token", {"token_id": p1_tok["id"], "x": 360, "y": 440})
+            self.assertTrue(ack["ok"])
+
+            # Player 1 CANNOT move Player 2's token — returns can_request_approval
+            ack, _ = ws_call(ws_p1, "m2", "move_token", {"token_id": p2_tok["id"], "x": 600, "y": 600})
+            self.assertFalse(ack["ok"])
+            self.assertTrue(ack.get("can_request_approval"))
+
+            # Player 1 submits DM approval request
+            ack_req, _ = ws_call(ws_p1, "m3", "request_approval", ack["approval_hint"])
+            self.assertTrue(ack_req["ok"])
+            req_id = ack_req["request"]["id"]
+
+            # DM approves the request -> Player 2's token moves to (600, 600)!
+            ack_apr, st_after = ws_call(ws_dm, "d1", "resolve_approval", {"request_id": req_id, "approved": True})
+            self.assertTrue(ack_apr["ok"])
+            moved_p2 = next(t for t in st_after["tokens"] if t["id"] == p2_tok["id"])
+            self.assertEqual(moved_p2["x"], 600.0)
+
+            # 5. DM resizes enemy token & toggles Fog of War
+            ack, _ = ws_call(ws_dm, "d2", "update_token", {"token_id": "tok_goblin_1", "size": "huge"})
+            self.assertTrue(ack["ok"])
+            ack, st_fog = ws_call(ws_dm, "d3", "update_map", {"map_id": "map_starter", "fog_enabled": True})
+            self.assertTrue(ack["ok"])
+            self.assertTrue(st_fog["maps"][0]["fog_enabled"])
+
+            # 6. Character Sheet: HP >= 0 clamp, Bonus/Temp HP absorbs damage first, HP > Max asks DM approval
+            ack, _ = ws_call(ws_p1, "m4", "quick_hp", {"mode": "temp", "amount": 5})
+            self.assertTrue(ack["ok"])
+            ack, st_hp = ws_call(ws_p1, "m5", "quick_hp", {"mode": "damage", "amount": 8})
+            self.assertTrue(ack["ok"])
+            me_p1 = next(p for p in st_hp["players"] if p["id"] == p1["player_id"])
+            self.assertEqual(me_p1["sheet"]["temp_hp"], 0)
+            self.assertEqual(me_p1["sheet"]["hp"], 17)  # 20 + 5 temp - 8 dmg = 17
+
+            # Massive damage clamps at 0
+            ack, st_zero = ws_call(ws_p1, "m6", "quick_hp", {"mode": "damage", "amount": 999})
+            self.assertTrue(ack["ok"])
+            me_p1 = next(p for p in st_zero["players"] if p["id"] == p1["player_id"])
+            self.assertEqual(me_p1["sheet"]["hp"], 0)
+
+            # Setting HP above Max HP prompts DM approval for players
+            bad_sheet = dict(me_p1["sheet"])
+            bad_sheet["hp"] = 50
+            ack_over, _ = ws_call(ws_p1, "m7", "update_sheet", {"player_id": p1["player_id"], "sheet": bad_sheet})
+            self.assertFalse(ack_over["ok"])
+            self.assertTrue(ack_over.get("can_request_approval"))
+
+            # 7. Saved Characters Library
+            ack_save, _ = ws_call(ws_p1, "m8", "save_character", {"player_id": p1["player_id"]})
+            self.assertTrue(ack_save["ok"])
+            saved_id = ack_save["saved"]["id"]
+            status, exported = http_json("GET", f"/api/characters/{saved_id}/export")
+            self.assertEqual(status, 200)
+            self.assertEqual(exported["character"]["character_name"], "Lyra")
+
+            # 8. Bag of Holding: DM adds item -> gives to Player 1 -> Player 1 puts it back in Bag of Holding
+            ack_item, _ = ws_call(
+                ws_dm,
+                "d4",
+                "add_item",
+                {"target_type": "shared", "target_id": "bag_of_holding", "item": {"name": "Sunblade", "qty": 1, "weight": 3}},
+            )
+            self.assertTrue(ack_item["ok"])
+            sword_id = ack_item["item"]["id"]
+
+            ack, _ = ws_call(
+                ws_dm,
+                "d5",
+                "transfer_item",
+                {"from_type": "shared", "from_id": "bag_of_holding", "to_type": "player", "to_id": p1["player_id"], "item_id": sword_id},
+            )
+            self.assertTrue(ack["ok"])
+
+            # Player 1 puts Sunblade back into Bag of Holding
+            ack, st_bag = ws_call(
+                ws_p1,
+                "m9",
+                "transfer_item",
+                {"from_type": "player", "from_id": p1["player_id"], "to_type": "shared", "to_id": "bag_of_holding", "item_id": sword_id},
+            )
+            self.assertTrue(ack["ok"])
+            bag_items = st_bag["shared_inventories"][0]["items"]
+            self.assertTrue(any(i["name"] == "Sunblade" for i in bag_items))
+
+            # 9. Toggleable Initiative Tracker (Digital + Physical Roll + Next Turn)
+            ack, _ = ws_call(ws_dm, "d6", "initiative_toggle", {"enabled": True})
+            self.assertTrue(ack["ok"])
+            ack, _ = ws_call(ws_p1, "m10", "initiative_submit", {"source": "physical", "value": 19})
+            self.assertTrue(ack["ok"])
+            ack, _ = ws_call(ws_dm, "d7", "initiative_submit", {"token_id": "tok_goblin_1", "source": "physical", "value": 12})
+            self.assertTrue(ack["ok"])
+            ack, st_init = ws_call(ws_dm, "d8", "initiative_next", {})
+            self.assertTrue(ack["ok"])
+            self.assertEqual(st_init["initiative"]["active_index"], 1)
+
+            # 10. Capacity limit (10 players max)
+            for i in range(3, 11):
+                st_code, _ = http_json("POST", "/api/auth/player", {"name": f"Player {i}"})
+                self.assertEqual(st_code, 200)
+            st_code, err = http_json("POST", "/api/auth/player", {"name": "Player 11"})
+            self.assertEqual(st_code, 400)
+            self.assertIn("full", err["detail"].lower())
+
+        finally:
+            ws_dm.close()
+            ws_p1.close()
+
+    def test_pdf_import_rooms_zones_chests_and_libraries(self) -> None:
+        # 1. Test real PDF character sheet import using attached Rudeus Lvl 4.pdf
+        pdf_path = Path("/home/antigravity/upload/Rudeus Lvl 4.pdf")
+        if pdf_path.exists():
+            boundary = "----TabletopTestBoundary"
+            pdf_bytes = pdf_path.read_bytes()
+            body = (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="file"; filename="Rudeus Lvl 4.pdf"\r\n'
+                f"Content-Type: application/pdf\r\n\r\n"
+            ).encode("utf-8") + pdf_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            req = urllib.request.Request(BASE_URL + "/api/characters/import-pdf", data=body, method="POST")
+            req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                self.assertEqual(resp.status, 200)
+                parsed = json.loads(resp.read().decode("utf-8"))
+                sheet = parsed["saved"]["sheet"]
+                self.assertEqual(sheet["character_name"], "Rudeus")
+                self.assertEqual(sheet["level"], 4)
+                self.assertEqual(sheet["max_hp"], 36)
+                self.assertEqual(sheet["ac"], 21)
+                self.assertEqual(sheet["abilities"]["str"]["score"], 18)
+                self.assertEqual(sheet["abilities"]["cha"]["score"], 19)
+                self.assertEqual(sheet["spellcasting"]["slots"]["1"]["max"], 3)
+                self.assertEqual(len(sheet["inventory"]), 18)
+
+        # 2. Authenticate DM and test Room Exploration Zones, Room Builder, Chests, Enemies & Items
+        status, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        self.assertEqual(status, 200)
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_auth['token']}", timeout=5)
+        try:
+            ws_recv_until(ws_dm, "state")
+
+            # Reset to clean state and populate demo data
+            ack, st_demo = ws_call(ws_dm, "t1", "populate_test_data", {})
+            self.assertTrue(ack["ok"])
+            self.assertEqual(len(st_demo["players"]), 4)
+
+            # Switch to Dungeon map (which has exploration_mode=True & 3 pre-assigned zones)
+            ack, st_dung = ws_call(ws_dm, "t2", "select_map", {"map_id": "map_dungeon"})
+            self.assertTrue(ack["ok"])
+
+            # Connect as Player Lyra and verify chest in unrevealed North Sanctum is hidden!
+            lyra_id = "plr_demo_lyra"
+            status, p_auth = http_json("POST", "/api/auth/player", {"player_id": lyra_id})
+            self.assertEqual(status, 200)
+            ws_p = websocket.create_connection(
+                f"{WS_URL}?role=player&player_id={lyra_id}&token={p_auth['token']}", timeout=5
+            )
+            try:
+                p_st = ws_recv_until(ws_p, "state")["data"]
+                self.assertEqual(len(p_st["chests"]), 0)  # North Sanctum chest is hidden!
+
+                # DM opens North Sanctum room in 1 click -> chest becomes visible to player!
+                ack, _ = ws_call(ws_dm, "t3", "update_map_zone", {"map_id": "map_dungeon", "zone_id": "zn_north", "revealed": True})
+                self.assertTrue(ack["ok"])
+                p_st2 = ws_recv_until(ws_p, "state")["data"]
+                self.assertEqual(len(p_st2["chests"]), 1)
+
+                # DM creates custom enemy & spawns it
+                ack_e, _ = ws_call(ws_dm, "t4", "save_enemy_template", {"name": "Shadow Drake", "size": "large", "hp": 95, "ac": 16})
+                self.assertTrue(ack_e["ok"])
+                ack_sp, _ = ws_call(ws_dm, "t5", "spawn_enemy_template", {"template_id": ack_e["template"]["id"], "x": 400, "y": 400})
+                self.assertTrue(ack_sp["ok"])
+
+                # DM creates custom item & sends to Bag of Holding
+                ack_i, _ = ws_call(ws_dm, "t6", "save_item_template", {"name": "Frostbrand", "weight": 4.0, "category": "Weapon", "rarity": "Very Rare"})
+                self.assertTrue(ack_i["ok"])
+                ack_si, _ = ws_call(ws_dm, "t7", "spawn_item_template", {"template_id": ack_i["template"]["id"], "target_type": "shared", "target_id": "bag_of_holding"})
+                self.assertTrue(ack_si["ok"])
+
+                # DM loads a Saved Room preset -> pre-placed enemies & chests load immediately!
+                ack_lr, st_room = ws_call(ws_dm, "t8", "load_room", {"room_id": "room_bridge_ambush"})
+                self.assertTrue(ack_lr["ok"])
+                loaded_mid = ack_lr["map_id"]
+                room_chests = [c for c in st_room["chests"] if c["map_id"] == loaded_mid]
+                self.assertEqual(len(room_chests), 2)
+
+                # Loot unlocked chest -> Bag of Holding
+                unlocked = next(c for c in room_chests if not c["locked"])
+                ack_lt, _ = ws_call(ws_dm, "t9", "loot_chest", {"chest_id": unlocked["id"], "to_type": "shared", "to_id": "bag_of_holding"})
+                self.assertTrue(ack_lt["ok"])
+            finally:
+                ws_p.close()
+        finally:
+            ws_dm.close()
+
+    def test_presaved_upgrades_and_dm_secret_messages(self):
+        """Test DM presaved player upgrades (non-destructive inventory add + stat overwrite) and DM-initiated secret messaging/groups."""
+        http_json("POST", "/api/demo/populate", {})
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        _, lobby = http_json("GET", "/api/lobby")
+        p1_id = lobby["players"][0]["id"]  # Lyra
+        p2_id = lobby["players"][1]["id"]  # Bram
+        _, p1_auth = http_json("POST", "/api/auth/player", {"player_id": p1_id})
+        _, p2_auth = http_json("POST", "/api/auth/player", {"player_id": p2_id})
+
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_auth['token']}", timeout=5)
+        ws_p1 = websocket.create_connection(
+            f"{WS_URL}?role=player&player_id={p1_id}&token={p1_auth['token']}", timeout=5
+        )
+        ws_p2 = websocket.create_connection(
+            f"{WS_URL}?role=player&player_id={p2_id}&token={p2_auth['token']}", timeout=5
+        )
+        try:
+            dm_st = ws_recv_until(ws_dm, "state")["data"]
+            ws_recv_until(ws_p1, "state")
+            ws_recv_until(ws_p2, "state")
+
+            p1_before = next(p for p in dm_st["players"] if p["id"] == p1_id)
+            orig_inv_names = [it["name"] for it in p1_before["sheet"]["inventory"]]
+            orig_gp = p1_before["sheet"]["currency"]["gp"]
+
+            # 1. Player cannot create or push presaved upgrades
+            ack_forb, _ = ws_call(ws_p1, "u0", "save_presaved_update", {"title": "Cheat Buff", "stat_overrides": {"ac": 30}})
+            self.assertFalse(ack_forb["ok"])
+
+            # 2. DM creates a presaved upgrade that overwrites Level, Max HP, AC, Temp HP, INT & adds items/gold/spell
+            ack_save, _ = ws_call(
+                ws_dm,
+                "u1",
+                "save_presaved_update",
+                {
+                    "title": "Archmage Boon",
+                    "description": "Overwrites key stats and adds rare loot safely.",
+                    "stat_overrides": {
+                        "level": 7,
+                        "max_hp": 58,
+                        "temp_hp": 14,
+                        "ac": 18,
+                        "abilities": {"int": 20},
+                    },
+                    "heal_to_max": True,
+                    "xp_add": 500,
+                    "add_items": [
+                        {"name": "Ring of Spell Storing", "qty": 1, "weight": 0.1, "category": "Wondrous", "rarity": "Rare"},
+                        {"name": "Potion of Healing", "qty": 2, "weight": 0.5, "category": "Consumable", "rarity": "Common"},
+                    ],
+                    "add_currency": {"gp": 75},
+                    "add_spells": [{"name": "Wall of Force", "level": 5, "prepared": True, "notes": "Invisible dome"}],
+                    "append_notes": "Received Archmage Boon.",
+                },
+            )
+            self.assertTrue(ack_save["ok"])
+            upg_id = ack_save["presaved_update"]["id"]
+
+            # 3. DM pushes upgrade to Player 1 -> verifies stats overwritten while existing inventory is PRESERVED & ADDED to!
+            ack_push, st_after = ws_call(ws_dm, "u2", "push_presaved_update", {"update_id": upg_id, "player_ids": [p1_id]})
+            self.assertTrue(ack_push["ok"])
+            p1_after = next(p for p in st_after["players"] if p["id"] == p1_id)
+            sh = p1_after["sheet"]
+            self.assertEqual(sh["level"], 7)
+            self.assertEqual(sh["max_hp"], 58)
+            self.assertEqual(sh["hp"], 58)
+            self.assertEqual(sh["temp_hp"], 14)
+            self.assertEqual(sh["ac"], 18)
+            self.assertEqual(sh["abilities"]["int"]["score"], 20)
+            self.assertEqual(sh["currency"]["gp"], orig_gp + 75)
+
+            after_inv_names = [it["name"] for it in sh["inventory"]]
+            for existing_name in orig_inv_names:
+                self.assertIn(existing_name, after_inv_names)  # Existing gear was NOT overwritten!
+            self.assertIn("Ring of Spell Storing", after_inv_names)
+            self.assertIn("Potion of Healing", after_inv_names)
+            spell_names = [s["name"] for s in sh["spellcasting"]["spells"]]
+            self.assertIn("Wall of Force", spell_names)
+            self.assertIn("Received Archmage Boon.", sh["notes"])
+
+            # 4. DM-initiated Direct Messages & Secret Groups
+            # Player CANNOT initiate a thread
+            ack_p_init, _ = ws_call(ws_p1, "m0", "create_dm_thread", {"kind": "dm", "member_player_ids": [p2_id]})
+            self.assertFalse(ack_p_init["ok"])
+
+            # DM creates a one-way 1-on-1 whisper to Player 1 (dm_only)
+            ack_w, _ = ws_call(
+                ws_dm,
+                "m1",
+                "create_dm_thread",
+                {
+                    "kind": "dm",
+                    "title": "Secret Clue for Lyra",
+                    "member_player_ids": [p1_id],
+                    "reply_mode": "dm_only",
+                    "initial_message": "You notice a hidden keyhole in the pillar.",
+                },
+            )
+            self.assertTrue(ack_w["ok"])
+            whisper_id = ack_w["thread"]["id"]
+
+            # Player 1 cannot reply in dm_only whisper
+            ack_no_rep, _ = ws_call(ws_p1, "m2", "send_dm_message", {"thread_id": whisper_id, "text": "Trying to reply"})
+            self.assertFalse(ack_no_rep["ok"])
+
+            # DM creates a secret group with Player 1 & Player 2 where ONLY Player 1 can reply!
+            ack_g, _ = ws_call(
+                ws_dm,
+                "m3",
+                "create_dm_thread",
+                {
+                    "kind": "group",
+                    "title": "Vanguard Scouts",
+                    "member_player_ids": [p1_id, p2_id],
+                    "reply_mode": "selected",
+                    "reply_allowed_player_ids": [p1_id],
+                    "initial_message": "Only Lyra can report back.",
+                },
+            )
+            self.assertTrue(ack_g["ok"])
+            grp_id = ack_g["thread"]["id"]
+
+            # Player 2 sees the secret group (with can_reply=False) and does NOT see Player 1's private whisper!
+            # Drain to latest state on ws_p2
+            p2_st = None
+            for _ in range(8):
+                ws_p2.settimeout(0.4)
+                try:
+                    frame = json.loads(ws_p2.recv())
+                    if frame.get("type") == "state":
+                        p2_st = frame["data"]
+                except Exception:
+                    break
+            ws_p2.settimeout(5)
+            self.assertIsNotNone(p2_st)
+            p2_thr_ids = [t["id"] for t in p2_st["dm_threads"]]
+            self.assertNotIn(whisper_id, p2_thr_ids)
+            self.assertIn(grp_id, p2_thr_ids)
+            p2_grp = next(t for t in p2_st["dm_threads"] if t["id"] == grp_id)
+            self.assertFalse(p2_grp["can_reply"])
+
+            # Player 2 blocked from replying, Player 1 allowed!
+            ack_p2_rep, _ = ws_call(ws_p2, "m4", "send_dm_message", {"thread_id": grp_id, "text": "I want to talk"})
+            self.assertFalse(ack_p2_rep["ok"])
+            ack_p1_rep, _ = ws_call(ws_p1, "m5", "send_dm_message", {"thread_id": grp_id, "text": "Path is clear!"})
+            self.assertTrue(ack_p1_rep["ok"])
+
+            # DM removes Player 2 and closes the thread -> Player 1 can no longer reply
+            ack_rm, _ = ws_call(ws_dm, "m6", "remove_thread_member", {"thread_id": grp_id, "player_id": p2_id})
+            self.assertTrue(ack_rm["ok"])
+            self.assertNotIn(p2_id, ack_rm["thread"]["member_player_ids"])
+
+            ack_cls, _ = ws_call(ws_dm, "m7", "update_dm_thread", {"thread_id": grp_id, "closed": True})
+            self.assertTrue(ack_cls["ok"])
+            ack_closed_rep, _ = ws_call(ws_p1, "m8", "send_dm_message", {"thread_id": grp_id, "text": "Still here?"})
+            self.assertFalse(ack_closed_rep["ok"])
+        finally:
+            ws_p1.close()
+            ws_p2.close()
+            ws_dm.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

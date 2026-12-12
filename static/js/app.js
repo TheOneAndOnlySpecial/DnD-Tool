@@ -1,0 +1,960 @@
+/** Main Tabletop Application Controller:
+ *  - Docked Edge-to-Edge Side Toolbar (Primary Utility Bar)
+ *  - Full-Bleed Edge-to-Edge Player UI + Slim DM Status Strip
+ *  - Presaved Player Upgrades, DM Secret Messages & Groups, Map/Room Builders, PDF Import
+ */
+
+import { BuildersController } from "./builders.js";
+import { DMControlsController } from "./dm.js";
+import { InventoryController } from "./inventory.js";
+import { BattleMapController } from "./map.js";
+import { MessagesController } from "./messages.js";
+import { CharacterSheetController } from "./sheet.js";
+import { UpgradesController } from "./upgrades.js";
+import { copyText, esc, initials } from "./utils.js";
+
+const SESSION_KEY = "dnd_tabletop_session_v1";
+const THEME_KEY = "dnd_tabletop_theme_v1";
+
+const PANEL_TITLES = {
+  sheet: "Character Sheet",
+  spells: "Spells & Spell Slots",
+  inventory: "Bag of Holding",
+  "personal-inv": "Personal Inventory",
+  messages: "Secret Messages",
+  dice: "Dice & Physical Rolls",
+  upgrades: "Presaved Player Upgrades",
+  players: "Player Management",
+  "map-builder": "Map Builder & Rooms",
+  "room-builder": "Saved Room Builder",
+  enemies: "Enemy Maker & Bestiary",
+  items: "Custom Item Library",
+  settings: "Campaign Settings",
+};
+
+class TabletopApp {
+  constructor() {
+    this.auth = null;
+    this.state = null;
+    this.lobbyInfo = null;
+    this.ws = null;
+    this.reconnectTimer = null;
+    this.pendingAcks = new Map();
+    this.msgCounter = 1;
+
+    this.activePanel = null;
+    this.sidePanelWide = false;
+    this.railExpanded = false;
+
+    const ctx = {
+      getState: () => this.state,
+      getAuth: () => this.auth,
+      getLobbyInfo: () => this.lobbyInfo,
+      sendAction: (action, payload) => this.sendAction(action, payload),
+      openModal: (title, html, onMount) => this.openModal(title, html, onMount),
+      closeModal: () => this.closeModal(),
+      showToast: (msg, level, actionBtn) => this.showToast(msg, level, actionBtn),
+      openPanel: (panelName, opts) => this.openPanel(panelName, opts),
+      closePanel: () => this.closePanel(),
+      openAddPlayerModal: () => this.openAddPlayerModal(),
+      mapCtrl: null,
+    };
+
+    this.mapCtrl = new BattleMapController(ctx);
+    ctx.mapCtrl = this.mapCtrl;
+    this.sheetCtrl = new CharacterSheetController(ctx);
+    this.invCtrl = new InventoryController(ctx);
+    this.dmCtrl = new DMControlsController(ctx);
+    this.buildersCtrl = new BuildersController(ctx);
+    this.upgradesCtrl = new UpgradesController(ctx);
+    this.messagesCtrl = new MessagesController(ctx);
+
+    this._initTheme();
+    this._bindGlobalUI();
+    this._boot();
+  }
+
+  // --- Theme ---
+
+  _initTheme() {
+    this.applyTheme(localStorage.getItem(THEME_KEY) || "dark");
+  }
+
+  applyTheme(theme) {
+    const next = theme === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    localStorage.setItem(THEME_KEY, next);
+    const sun = document.getElementById("theme-icon-sun");
+    const moon = document.getElementById("theme-icon-moon");
+    const lobbyBtn = document.getElementById("btn-lobby-theme");
+    const railLbl = document.getElementById("theme-toggle-label");
+    if (sun && moon) {
+      sun.classList.toggle("hidden", next === "light");
+      moon.classList.toggle("hidden", next === "dark");
+    }
+    if (lobbyBtn) {
+      lobbyBtn.textContent = next === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode";
+    }
+    if (railLbl) {
+      railLbl.textContent = next === "dark" ? "Light Mode" : "Dark Mode";
+    }
+  }
+
+  toggleTheme() {
+    const cur = document.documentElement.getAttribute("data-theme") || "dark";
+    this.applyTheme(cur === "dark" ? "light" : "dark");
+  }
+
+  // --- Boot & Global Listeners ---
+
+  async _boot() {
+    await this.refreshLobby();
+    const raw = sessionStorage.getItem(SESSION_KEY);
+    if (raw) {
+      try {
+        const saved = JSON.parse(raw);
+        if (saved && saved.role && saved.token) {
+          this.auth = saved;
+          this.enterAppView();
+          this.connectWebSocket();
+          return;
+        }
+      } catch {
+        sessionStorage.removeItem(SESSION_KEY);
+      }
+    }
+    this.showLobbyView();
+  }
+
+  _bindGlobalUI() {
+    document.getElementById("btn-theme-toggle")?.addEventListener("click", () => this.toggleTheme());
+    document.getElementById("btn-lobby-theme")?.addEventListener("click", () => this.toggleTheme());
+
+    document.getElementById("btn-copy-lobby-url")?.addEventListener("click", () => {
+      copyText(this.lobbyInfo?.join_url || window.location.origin);
+      this.showToast("Wi-Fi URL copied!", "success");
+    });
+
+    // Lobby 1-Click Test Data
+    document.getElementById("btn-lobby-fill-demo")?.addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/demo/populate", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Failed to populate demo data");
+        await this.refreshLobby();
+        this.showToast("Demo table ready! Pick any hero below or enter DM View (PIN 1234).", "success");
+      } catch (err) {
+        this.showToast(err.message, "error");
+      }
+    });
+
+    // Lobby Direct PDF Character Sheet Import!
+    document.getElementById("lobby-import-pdf-input")?.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const fd = new FormData();
+      fd.append("file", file);
+      try {
+        const res = await fetch("/api/characters/import-pdf", { method: "POST", body: fd });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "PDF import failed");
+        await this.refreshLobby();
+        const saved = data.saved;
+        const sel = document.getElementById("join-saved-char");
+        const nameIn = document.getElementById("join-player-name");
+        const charIn = document.getElementById("join-char-name");
+        if (sel) sel.value = saved.id;
+        if (charIn) charIn.value = saved.name;
+        if (nameIn && !nameIn.value && saved.owner_name) nameIn.value = saved.owner_name;
+        this.showToast(`Imported "${saved.name}" (Lvl ${saved.level} ${saved.class_name}) from PDF! Click Join Table.`, "success");
+      } catch (err) {
+        this.showToast(err.message, "error");
+      } finally {
+        e.target.value = "";
+      }
+    });
+
+    // Lobby Join Player
+    document.getElementById("player-join-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = document.getElementById("join-player-name").value.trim();
+      const charName = document.getElementById("join-char-name").value.trim();
+      const savedId = document.getElementById("join-saved-char").value || null;
+      await this.joinAsPlayer({ name, character_name: charName || name, saved_character_id: savedId });
+    });
+
+    // Lobby DM Login
+    document.getElementById("dm-login-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const pin = document.getElementById("dm-pin-input").value.trim();
+      try {
+        const res = await fetch("/api/auth/dm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pin }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Invalid DM PIN");
+        this.auth = { role: "dm", token: data.token };
+        sessionStorage.setItem(SESSION_KEY, JSON.stringify(this.auth));
+        this.enterAppView();
+        this.connectWebSocket();
+      } catch (err) {
+        this.showToast(err.message, "error");
+      }
+    });
+
+    // Collapsible Side Toolbar
+    const toggleRail = () => {
+      this.railExpanded = !this.railExpanded;
+      document.getElementById("app-view")?.classList.toggle("rail-expanded", this.railExpanded);
+      const tBtn = document.getElementById("btn-toggle-rail");
+      if (tBtn) tBtn.setAttribute("data-tooltip", this.railExpanded ? "Collapse Toolbar" : "Expand Toolbar");
+      setTimeout(() => this.mapCtrl.resizeCanvas(), 240);
+    };
+    document.getElementById("btn-toggle-rail")?.addEventListener("click", toggleRail);
+
+    document.querySelectorAll(".rail-btn[data-panel]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.panel;
+        if (target === "none" || this.activePanel === target) this.closePanel();
+        else this.openPanel(target);
+      });
+    });
+
+    // Side panel controls
+    document.getElementById("btn-side-panel-close")?.addEventListener("click", () => this.closePanel());
+    document.getElementById("btn-side-panel-expand")?.addEventListener("click", () => {
+      this.sidePanelWide = !this.sidePanelWide;
+      document.getElementById("side-panel")?.classList.toggle("wide", this.sidePanelWide);
+      document.querySelector(".workspace-stage")?.classList.toggle("panel-wide", this.sidePanelWide);
+      const btn = document.getElementById("btn-side-panel-expand");
+      if (btn) btn.textContent = this.sidePanelWide ? "Compact" : "Wide";
+    });
+
+    // Quick DM Toolbar Toggles
+    document.getElementById("btn-top-approvals")?.addEventListener("click", () => this.openPanel("players"));
+    document.getElementById("btn-top-fog")?.addEventListener("click", () => {
+      const map = this.mapCtrl.getActiveMap();
+      if (!map) return;
+      const next = !map.fog_enabled;
+      this.mapCtrl.setFogTool(next ? "reveal" : "off");
+      this.sendAction("update_map", { map_id: map.id, fog_enabled: next });
+    });
+    document.getElementById("btn-top-init")?.addEventListener("click", () => {
+      const en = Boolean(this.state?.settings?.initiative_enabled);
+      this.sendAction("initiative_toggle", { enabled: !en });
+    });
+
+    // DM Preview
+    document.getElementById("btn-preview-player")?.addEventListener("click", () => {
+      const players = this.state?.players || [];
+      this.sendAction("set_preview_mode", { player_id: players[0]?.id || "__guest__" });
+    });
+    document.getElementById("btn-exit-preview")?.addEventListener("click", () => this.sendAction("set_preview_mode", { player_id: null }));
+    document.getElementById("preview-player-select")?.addEventListener("change", (e) => this.sendAction("set_preview_mode", { player_id: e.target.value }));
+
+    // Leave
+    document.getElementById("btn-leave-seat")?.addEventListener("click", () => {
+      sessionStorage.removeItem(SESSION_KEY);
+      this.auth = null;
+      this.state = null;
+      this.mapCtrl.selectedTokenId = null;
+      this.mapCtrl.renderQuickbar();
+      this.closePanel();
+      if (this.ws) {
+        this.ws.onclose = null;
+        this.ws.close();
+        this.ws = null;
+      }
+      this.showLobbyView();
+      this.refreshLobby();
+    });
+
+    document.getElementById("modal-root")?.addEventListener("click", (e) => {
+      if (e.target.id === "modal-root") this.closeModal();
+    });
+  }
+
+  // --- Side Panel ---
+
+  openPanel(panelName, opts = {}) {
+    const isDM = this.state?.viewer?.role === "dm";
+    const dmOnly = new Set(["upgrades", "players", "map-builder", "room-builder", "enemies", "items", "settings"]);
+    if (dmOnly.has(panelName) && !isDM) return;
+
+    if (panelName === "sheet") {
+      if (opts.playerId) this.sheetCtrl.setTargetPlayer(opts.playerId);
+      if (opts.subtab) this.sheetCtrl.setSubtab(opts.subtab);
+    } else if (panelName === "spells") {
+      if (opts.playerId) this.sheetCtrl.setTargetPlayer(opts.playerId);
+      this.sheetCtrl.setSubtab("spells");
+    } else if (panelName === "inventory") {
+      this.invCtrl.setFocusMode("bag");
+    } else if (panelName === "personal-inv") {
+      this.invCtrl.setFocusMode("personal");
+    } else if (panelName === "messages") {
+      this.messagesCtrl.markAllSeen(this.state);
+      this._syncMessageBadge();
+    }
+
+    this.activePanel = panelName;
+    document.getElementById("side-panel")?.classList.add("open");
+    document.querySelector(".workspace-stage")?.classList.add("panel-open");
+    const titleEl = document.getElementById("side-panel-title");
+    if (titleEl) titleEl.textContent = PANEL_TITLES[panelName] || "Inspector";
+    this._syncNavActive();
+    this.renderSidePanel();
+  }
+
+  closePanel() {
+    this.activePanel = null;
+    document.getElementById("side-panel")?.classList.remove("open");
+    document.querySelector(".workspace-stage")?.classList.remove("panel-open");
+    this._syncNavActive();
+  }
+
+  _syncNavActive() {
+    const active = this.activePanel || "none";
+    document.querySelectorAll(".rail-btn[data-panel]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.panel === active);
+    });
+  }
+
+  // --- Lobby ---
+
+  async refreshLobby() {
+    try {
+      const res = await fetch("/api/lobby");
+      if (!res.ok) return;
+      this.lobbyInfo = await res.json();
+      this.renderLobby();
+    } catch {
+      // ignore
+    }
+  }
+
+  renderLobby() {
+    const info = this.lobbyInfo;
+    if (!info) return;
+
+    document.getElementById("lobby-campaign-title").textContent = info.campaign_name || "Tabletop Campaign";
+    document.getElementById("lobby-join-url").textContent = info.join_url;
+    document.getElementById("lobby-seats-count").textContent = `${info.players.length} / ${info.max_players} Players`;
+
+    const seatSection = document.getElementById("lobby-seat-section");
+    const seatList = document.getElementById("lobby-seat-list");
+    if (info.players.length > 0) {
+      seatSection.classList.remove("hidden");
+      seatList.innerHTML = info.players
+        .map(
+          (p) => `
+          <button type="button" class="seat-btn" data-rejoin-pid="${esc(p.id)}">
+            <div class="seat-avatar" style="background:${esc(p.color)};">${esc(initials(p.character_name))}</div>
+            <div style="min-width:0; flex:1;">
+              <div style="font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(p.character_name)}</div>
+              <div style="font-size:11.5px; color:var(--text-muted); display:flex; align-items:center; gap:5px;">
+                <span class="dot ${p.connected ? "dot-online" : "dot-offline"}"></span>
+                <span>${esc(p.name)} · Lvl ${p.level}</span>
+              </div>
+            </div>
+          </button>`
+        )
+        .join("");
+      seatList.querySelectorAll("[data-rejoin-pid]").forEach((btn) => {
+        btn.addEventListener("click", () => this.joinAsPlayer({ player_id: btn.dataset.rejoinPid }));
+      });
+    } else {
+      seatSection.classList.add("hidden");
+    }
+
+    const savedSel = document.getElementById("join-saved-char");
+    if (savedSel) {
+      const curVal = savedSel.value;
+      savedSel.innerHTML =
+        `<option value="">Start with a fresh character sheet</option>` +
+        (info.saved_characters || []).map((c) => `<option value="${esc(c.id)}">${esc(c.name)} (Lvl ${c.level} ${esc(c.class_name || "Adventurer")})</option>`).join("");
+      savedSel.value = curVal;
+    }
+  }
+
+  async joinAsPlayer(body) {
+    try {
+      const res = await fetch("/api/auth/player", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Unable to join table");
+      this.auth = { role: "player", player_id: data.player_id, token: data.token };
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify(this.auth));
+      this.enterAppView();
+      this.connectWebSocket();
+    } catch (err) {
+      this.showToast(err.message, "error");
+    }
+  }
+
+  showLobbyView() {
+    document.getElementById("lobby-view").classList.remove("hidden");
+    document.getElementById("app-view").classList.add("hidden");
+  }
+
+  enterAppView() {
+    document.getElementById("lobby-view").classList.add("hidden");
+    document.getElementById("app-view").classList.remove("hidden");
+    requestAnimationFrame(() => {
+      this.mapCtrl.resizeCanvas();
+      this.mapCtrl.fitToScreen();
+    });
+  }
+
+  // --- WebSocket ---
+
+  connectWebSocket() {
+    if (!this.auth) return;
+    if (this.ws) {
+      this.ws.onclose = null;
+      this.ws.close();
+    }
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const params = new URLSearchParams({
+      role: this.auth.role,
+      token: this.auth.token,
+      player_id: this.auth.player_id || "",
+    });
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws?${params.toString()}`);
+    this.ws = ws;
+
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "state") {
+          this.state = msg.data;
+          this.renderAll();
+        } else if (msg.type === "map_ping") {
+          this.mapCtrl.addPing(msg);
+        } else if (msg.type === "toast") {
+          this.showToast(msg.message, msg.level || "info");
+        } else if (msg.type === "ack") {
+          const resolver = this.pendingAcks.get(msg.id);
+          if (resolver) {
+            this.pendingAcks.delete(msg.id);
+            resolver(msg);
+          }
+          if (!msg.ok && msg.error) {
+            if (msg.can_request_approval && msg.approval_hint) {
+              this.showToast(msg.error, "warning", {
+                label: "Ask DM for Approval",
+                onClick: () => {
+                  this.sendAction("request_approval", msg.approval_hint);
+                  this.showToast("Request sent to DM!", "info");
+                },
+              });
+            } else {
+              this.showToast(msg.error, "error");
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    ws.onclose = (ev) => {
+      if (ev.code === 4401) {
+        sessionStorage.removeItem(SESSION_KEY);
+        this.auth = null;
+        this.closePanel();
+        this.showLobbyView();
+        this.refreshLobby();
+        this.showToast("Session reset — please select your seat again.", "warning");
+        return;
+      }
+      if (this.auth) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = setTimeout(() => this.connectWebSocket(), 1500);
+      }
+    };
+  }
+
+  sendAction(action, payload = {}) {
+    return new Promise((resolve) => {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        this.showToast("Reconnecting to host laptop...", "warning");
+        resolve({ ok: false, error: "Not connected" });
+        return;
+      }
+      const id = `m_${this.msgCounter++}`;
+      this.pendingAcks.set(id, resolve);
+      this.ws.send(JSON.stringify({ id, action, payload }));
+      setTimeout(() => {
+        if (this.pendingAcks.has(id)) {
+          this.pendingAcks.delete(id);
+          resolve({ ok: true });
+        }
+      }, 4000);
+    });
+  }
+
+  // --- Render Everything ---
+
+  renderAll() {
+    if (!this.state) return;
+    const viewer = this.state.viewer || {};
+    const isDM = viewer.role === "dm";
+    const isPreview = !!viewer.is_preview;
+    const activeMap = this.mapCtrl.getActiveMap();
+
+    // Role classes control full-bleed edge-to-edge Player UI (hiding DM status strip)
+    document.body.classList.toggle("role-dm", isDM);
+    document.body.classList.toggle("role-player", !isDM);
+
+    const campName = this.state.settings?.campaign_name || "Tabletop Campaign";
+    const topNameEl = document.getElementById("top-campaign-name");
+    if (topNameEl) topNameEl.textContent = campName;
+
+    const me = (this.state.players || []).find((p) => p.id === viewer.player_id);
+    const idLabel = document.getElementById("rail-identity-label");
+    if (idLabel) {
+      idLabel.textContent = isDM ? "DM Toolbar" : me ? me.sheet?.character_name || me.name : "Player";
+    }
+
+    const roleBadge = document.getElementById("top-role-badge");
+    if (roleBadge) {
+      if (isDM) {
+        roleBadge.className = "badge badge-accent";
+        roleBadge.textContent = "DM";
+      } else {
+        roleBadge.className = "badge badge-ally";
+        roleBadge.textContent = me ? me.sheet?.character_name || me.name : "Player";
+      }
+    }
+
+    const mapNameEl = document.getElementById("top-map-name");
+    if (mapNameEl) {
+      mapNameEl.textContent = activeMap ? `· ${activeMap.name}` : "";
+    }
+
+    const onlineEl = document.getElementById("top-online-count");
+    if (onlineEl) {
+      const players = this.state.players || [];
+      const connected = players.filter((p) => p.connected).length;
+      onlineEl.textContent = `${connected}/${players.length} online`;
+    }
+
+    // DM-only visibility inside Side Toolbar
+    document.getElementById("rail-dm-section")?.classList.toggle("hidden", !isDM);
+    document.getElementById("rail-dm-divider")?.classList.toggle("hidden", !isDM);
+    document.getElementById("rail-dm-toggles")?.classList.toggle("hidden", !isDM);
+    document.getElementById("rail-dm-toggles-divider")?.classList.toggle("hidden", !isDM);
+    document.getElementById("rail-btn-settings")?.classList.toggle("hidden", !isDM);
+    document.getElementById("btn-preview-player")?.classList.toggle("hidden", !isDM);
+    const fogBtn = document.getElementById("btn-top-fog");
+    const initBtn = document.getElementById("btn-top-init");
+    if (fogBtn) {
+      fogBtn.classList.toggle("hidden", !isDM);
+      fogBtn.classList.toggle("active", Boolean(activeMap?.fog_enabled));
+    }
+    if (initBtn) {
+      initBtn.classList.toggle("hidden", !isDM);
+      initBtn.classList.toggle("active", Boolean(this.state.settings?.initiative_enabled));
+    }
+
+    // Close DM-only panel if entering player preview
+    const dmOnly = new Set(["upgrades", "players", "map-builder", "room-builder", "enemies", "items", "settings"]);
+    if (!isDM && dmOnly.has(this.activePanel)) this.closePanel();
+
+    // Preview banner
+    const previewBanner = document.getElementById("preview-banner");
+    previewBanner?.classList.toggle("hidden", !isPreview);
+    if (isPreview) {
+      const sel = document.getElementById("preview-player-select");
+      const players = this.state.players || [];
+      if (sel) {
+        sel.innerHTML = players.length
+          ? players.map((p) => `<option value="${esc(p.id)}" ${p.id === viewer.player_id ? "selected" : ""}>Preview as ${esc(p.sheet?.character_name || p.name)}</option>`).join("")
+          : `<option value="__guest__">Guest Player View</option>`;
+      }
+      const curP = players.find((p) => p.id === viewer.player_id);
+      const pNameEl = document.getElementById("preview-player-name");
+      if (pNameEl) pNameEl.textContent = curP ? curP.sheet?.character_name || curP.name : "Player";
+    }
+
+    // Approvals badges
+    const approvals = this.state.approvals || [];
+    document.getElementById("btn-top-approvals")?.classList.toggle("hidden", !isDM || approvals.length === 0);
+    const topApr = document.getElementById("top-approval-count");
+    if (topApr) topApr.textContent = String(approvals.length);
+    const railApr = document.getElementById("rail-approval-badge");
+    if (railApr) {
+      railApr.classList.toggle("hidden", !isDM || approvals.length === 0);
+      railApr.textContent = String(approvals.length);
+    }
+
+    // Secret Messages unread badge
+    if (this.activePanel === "messages") {
+      this.messagesCtrl.markAllSeen(this.state);
+    }
+    this._syncMessageBadge();
+
+    this.renderApprovalBar();
+    this.renderInitiativeBar();
+    this.mapCtrl.syncUI();
+    this.renderSidePanel();
+  }
+
+  _syncMessageBadge() {
+    const badge = document.getElementById("rail-msg-badge");
+    if (!badge || !this.state) return;
+    const unread = this.messagesCtrl.getUnreadCount(this.state);
+    badge.classList.toggle("hidden", unread <= 0);
+    badge.textContent = String(unread);
+  }
+
+  renderSidePanel() {
+    if (!this.activePanel || !this.state) return;
+    const body = document.getElementById("side-panel-body");
+    if (!body) return;
+
+    if (this.activePanel === "sheet" || this.activePanel === "spells") {
+      this.sheetCtrl.render(body);
+    } else if (this.activePanel === "inventory" || this.activePanel === "personal-inv") {
+      this.invCtrl.render(body);
+    } else if (this.activePanel === "messages") {
+      const prevInput = body.querySelector("#dm-msg-input");
+      const draftVal = prevInput ? prevInput.value : "";
+      const hadFocus = prevInput && document.activeElement === prevInput;
+      this.messagesCtrl.renderInto(body);
+      if (draftVal || hadFocus) {
+        const nextInput = body.querySelector("#dm-msg-input");
+        if (nextInput) {
+          nextInput.value = draftVal;
+          if (hadFocus) nextInput.focus();
+        }
+      }
+    } else if (this.activePanel === "upgrades") {
+      const active = document.activeElement;
+      if (active && body.contains(active) && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName) && this.upgradesCtrl.showForm) {
+        return;
+      }
+      this.upgradesCtrl.renderInto(body);
+    } else if (this.activePanel === "dice") {
+      this.renderDicePanel(body);
+    } else if (this.activePanel === "players") {
+      this.dmCtrl.renderPlayersPanel(body);
+    } else if (this.activePanel === "settings") {
+      this.dmCtrl.renderSettingsPanel(body);
+    } else if (this.activePanel === "map-builder") {
+      this.buildersCtrl.renderMapBuilder(body);
+    } else if (this.activePanel === "room-builder") {
+      this.buildersCtrl.renderRoomBuilder(body);
+    } else if (this.activePanel === "enemies") {
+      this.buildersCtrl.renderEnemiesPanel(body);
+    } else if (this.activePanel === "items") {
+      this.buildersCtrl.renderItemsPanel(body);
+    }
+  }
+
+  renderDicePanel(container) {
+    const active = document.activeElement;
+    if (active && container.contains(active) && active.tagName === "INPUT") {
+      const logEl = container.querySelector("#dice-roll-log");
+      if (logEl) logEl.innerHTML = this._renderRollLogHtml();
+      return;
+    }
+
+    const isDM = this.state?.viewer?.role === "dm";
+    container.innerHTML = `
+      <div class="panel-card">
+        <label class="field-label">Roll Digital Dice</label>
+        <div class="die-buttons" style="margin-bottom:8px;">
+          ${["1d4", "1d6", "1d8", "1d10", "1d12", "1d20", "1d100", "2d6"].map((d) => `<button type="button" class="btn btn-sm mono" data-quick-die="${d}">${d.replace(/^1/, "")}</button>`).join("")}
+        </div>
+        <form id="digital-roll-form" class="form-stack" style="gap:8px;">
+          <div style="display:flex; gap:6px;">
+            <input id="dice-expr" class="input input-sm mono" style="flex:1;" value="1d20" placeholder="1d20+5 or 1d20 adv" />
+            <button class="btn btn-primary btn-sm" type="submit">Roll</button>
+          </div>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <input id="dice-label" class="input input-sm" style="flex:1;" placeholder="Label (e.g. Smite)" />
+            <button type="button" class="btn btn-xs" id="btn-roll-adv">Adv</button>
+            <button type="button" class="btn btn-xs" id="btn-roll-dis">Dis</button>
+          </div>
+          ${isDM ? `<label class="switch" style="font-size:12px;"><input id="dice-secret-dm" type="checkbox" /><span>Secret DM Roll</span></label>` : ""}
+        </form>
+      </div>
+
+      <div class="panel-card">
+        <label class="field-label">Log Physical Dice Roll</label>
+        <form id="physical-roll-form" class="form-stack" style="gap:8px;">
+          <div style="display:flex; gap:6px;">
+            <input id="phys-val" class="input input-sm mono" type="number" style="width:84px;" placeholder="Total" required />
+            <input id="phys-label" class="input input-sm" style="flex:1;" placeholder="Check (e.g. Perception)" />
+          </div>
+          <button class="btn btn-sm" type="submit" style="width:100%;">Share Physical Roll</button>
+        </form>
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-card-header"><h3>Recent Table Rolls</h3></div>
+        <div id="dice-roll-log" style="display:flex; flex-direction:column; gap:6px;">${this._renderRollLogHtml()}</div>
+      </div>
+    `;
+
+    const isSecret = () => Boolean(container.querySelector("#dice-secret-dm")?.checked);
+    const getLabel = () => container.querySelector("#dice-label")?.value.trim() || "Dice Roll";
+
+    container.querySelectorAll("[data-quick-die]").forEach((btn) => btn.addEventListener("click", () => this.sendAction("roll_dice", { source: "digital", expression: btn.dataset.quickDie, label: getLabel(), secret_dm: isSecret() })));
+    container.querySelector("#btn-roll-adv")?.addEventListener("click", () => this.sendAction("roll_dice", { source: "digital", expression: "1d20 adv", label: `${getLabel()} (Adv)`, secret_dm: isSecret() }));
+    container.querySelector("#btn-roll-dis")?.addEventListener("click", () => this.sendAction("roll_dice", { source: "digital", expression: "1d20 dis", label: `${getLabel()} (Dis)`, secret_dm: isSecret() }));
+    container.querySelector("#digital-roll-form")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      this.sendAction("roll_dice", { source: "digital", expression: container.querySelector("#dice-expr").value.trim() || "1d20", label: getLabel(), secret_dm: isSecret() });
+    });
+    container.querySelector("#physical-roll-form")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const val = container.querySelector("#phys-val").value;
+      if (val === "") return;
+      this.sendAction("roll_dice", { source: "physical", value: Number(val), label: container.querySelector("#phys-label").value.trim() || "Physical Roll", expression: "Physical Dice", secret_dm: isSecret() });
+      container.querySelector("#phys-val").value = "";
+    });
+  }
+
+  _renderRollLogHtml() {
+    const rolls = [...(this.state?.rolls || [])].reverse();
+    if (!rolls.length) return `<div style="color:var(--text-muted); font-size:12px;">No rolls yet.</div>`;
+    return rolls
+      .map(
+        (r) => `
+        <div class="roll-log-item">
+          <div style="min-width:0;">
+            <div style="font-weight:600; font-size:12.5px;">
+              ${esc(r.actor_name)} <span style="color:var(--text-muted); font-weight:400;">· ${esc(r.label)}</span>
+              ${r.secret_dm ? `<span class="badge">Secret</span>` : ""}
+              ${r.source === "physical" ? `<span class="badge">Physical</span>` : ""}
+            </div>
+            <div class="mono" style="font-size:11px; color:var(--text-secondary);">${esc(r.expression)} · ${esc(r.details)}</div>
+          </div>
+          <div class="roll-result-big">${r.result}</div>
+        </div>`
+      )
+      .join("");
+  }
+
+  renderApprovalBar() {
+    const bar = document.getElementById("dm-approval-bar");
+    const isDM = this.state?.viewer?.role === "dm";
+    const approvals = this.state?.approvals || [];
+
+    if (!isDM || approvals.length === 0) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+
+    bar.classList.remove("hidden");
+    const req = approvals[0];
+    bar.innerHTML = `
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <span class="badge badge-warning">DM Approval${approvals.length > 1 ? ` (${approvals.length})` : ""}</span>
+        <strong>${esc(req.player_name)}:</strong>
+        <span>${esc(req.summary)}</span>
+      </div>
+      <div style="display:flex; align-items:center; gap:6px;">
+        <button id="bar-apr-yes" class="btn btn-success btn-xs" type="button">Approve</button>
+        <button id="bar-apr-no" class="btn btn-danger-ghost btn-xs" type="button">Deny</button>
+      </div>
+    `;
+    bar.querySelector("#bar-apr-yes")?.addEventListener("click", () => this.sendAction("resolve_approval", { request_id: req.id, approved: true }));
+    bar.querySelector("#bar-apr-no")?.addEventListener("click", () => this.sendAction("resolve_approval", { request_id: req.id, approved: false }));
+  }
+
+  renderInitiativeBar() {
+    const bar = document.getElementById("initiative-bar");
+    const settings = this.state?.settings || {};
+    if (!settings.initiative_enabled) {
+      bar.classList.add("hidden");
+      return;
+    }
+
+    bar.classList.remove("hidden");
+    const isDM = this.state.viewer?.role === "dm";
+    const myPid = this.state.viewer?.player_id;
+    const init = this.state.initiative || { round: 1, active_index: 0, entries: [] };
+    const entries = init.entries || [];
+
+    let activeEntryId = init.active_entry_id || null;
+    if (!activeEntryId && entries.length > 0) activeEntryId = entries[init.active_index % entries.length]?.id || null;
+    const activeEntry = entries.find((e) => e.id === activeEntryId) || null;
+    const isMyTurn = !isDM && activeEntry && activeEntry.player_id === myPid;
+    const canNext = isDM || (isMyTurn && settings.allow_active_player_next_turn !== false);
+
+    const chipsHtml = entries.length
+      ? entries
+          .map((e) => {
+            const isActive = e.id === activeEntryId;
+            return `
+              <div class="init-chip faction-${esc(e.faction || "player")} ${isActive ? "active-turn" : ""}" title="${esc(e.note || "")}">
+                <span class="init-val">${e.value}</span>
+                <span>${esc(e.name)}</span>
+                ${isActive ? `<span style="font-size:10px; opacity:0.85;">${!isDM && e.player_id === myPid ? "YOUR TURN" : "TURN"}</span>` : ""}
+                ${isDM ? `<button type="button" class="btn btn-ghost btn-xs" style="padding:0 3px; color:inherit;" data-init-rm="${esc(e.id)}">✕</button>` : ""}
+              </div>`;
+          })
+          .join("")
+      : `<span style="color:var(--text-muted); font-size:12px;">No initiative yet — click Roll / Enter or Auto-Roll.</span>`;
+
+    bar.innerHTML = `
+      <span class="badge badge-accent">Rd ${init.round || 1}</span>
+      <div class="init-list">${chipsHtml}</div>
+      <div style="display:flex; align-items:center; gap:5px; flex-shrink:0;">
+        <button id="btn-init-submit" class="btn btn-xs" type="button">${isDM ? "+ Init" : "My Init"}</button>
+        ${isDM ? `<button id="btn-init-roll-all" class="btn btn-xs" type="button">Auto-Roll</button>` : ""}
+        ${isDM ? `<button id="btn-init-prev" class="btn btn-xs" type="button">◀</button>` : ""}
+        ${canNext ? `<button id="btn-init-next" class="btn btn-primary btn-xs" type="button">${isMyTurn ? "End Turn →" : "Next →"}</button>` : ""}
+        ${isDM ? `<button id="btn-init-clear" class="btn btn-ghost btn-xs" type="button">Clear</button>` : ""}
+      </div>
+    `;
+
+    bar.querySelector("#btn-init-next")?.addEventListener("click", () => this.sendAction("initiative_next"));
+    bar.querySelector("#btn-init-prev")?.addEventListener("click", () => this.sendAction("initiative_prev"));
+    bar.querySelector("#btn-init-roll-all")?.addEventListener("click", () => this.sendAction("initiative_roll_all_tokens"));
+    bar.querySelector("#btn-init-clear")?.addEventListener("click", () => this.sendAction("initiative_clear"));
+    bar.querySelectorAll("[data-init-rm]").forEach((btn) => btn.addEventListener("click", () => this.sendAction("initiative_remove", { entry_id: btn.dataset.initRm })));
+    bar.querySelector("#btn-init-submit")?.addEventListener("click", () => this.openInitiativeModal(isDM));
+  }
+
+  openInitiativeModal(isDM) {
+    const state = this.state;
+    const me = !isDM ? (state.players || []).find((p) => p.id === state.viewer?.player_id) : null;
+    const myBonus = Number(me?.sheet?.initiative_bonus || 0);
+    const tokenOpts = isDM
+      ? [`<option value="">Custom Name...</option>`]
+          .concat((state.tokens || []).filter((t) => t.map_id === state.active_map_id).map((t) => `<option value="${esc(t.id)}">${esc(t.name)} (${esc(t.faction)})</option>`))
+          .join("")
+      : "";
+
+    this.openModal(
+      isDM ? "Add / Roll Initiative" : "Roll or Enter Initiative",
+      `<div class="form-stack">
+        ${
+          isDM
+            ? `<div class="form-row">
+                <div><label class="field-label">Map Token</label><select id="ini-tok-sel" class="select" style="width:100%">${tokenOpts}</select></div>
+                <div><label class="field-label">Or Name</label><input id="ini-name" class="input" style="width:100%" placeholder="Goblin Boss" /></div>
+              </div>
+              <div class="form-row">
+                <div><label class="field-label">Faction</label><select id="ini-faction" class="select" style="width:100%"><option value="enemy">Enemy (Red)</option><option value="ally">Ally (Blue)</option><option value="player">Player</option></select></div>
+                <div><label class="field-label">Init Bonus</label><input id="ini-bonus" class="input mono" type="number" value="0" style="width:100%" /></div>
+              </div>`
+            : `<p style="margin:0; color:var(--text-secondary);">Roll digitally (1d20 ${myBonus >= 0 ? `+${myBonus}` : myBonus}) or type your physical dice total.</p>`
+        }
+        <div class="form-row" style="margin-top:4px;">
+          <div class="panel-card" style="display:flex; flex-direction:column; gap:8px;">
+            <strong>Roll on Website</strong>
+            <div style="font-size:12px; color:var(--text-muted);">Automatic 1d20 + bonus.</div>
+            <button id="btn-ini-digital" class="btn btn-primary btn-sm" type="button" style="margin-top:auto;">Roll Digital d20</button>
+          </div>
+          <div class="panel-card" style="display:flex; flex-direction:column; gap:8px;">
+            <strong>Physical Dice Total</strong>
+            <input id="ini-phys-val" class="input input-sm mono" type="number" placeholder="e.g. 17" style="width:100%;" />
+            <button id="btn-ini-physical" class="btn btn-sm" type="button">Use Physical Roll</button>
+          </div>
+        </div>
+      </div>`,
+      (root) => {
+        const buildBase = () => (!isDM ? {} : { token_id: root.querySelector("#ini-tok-sel").value || null, name: root.querySelector("#ini-name").value.trim(), faction: root.querySelector("#ini-faction").value, bonus: Number(root.querySelector("#ini-bonus").value || 0) });
+        root.querySelector("#btn-ini-digital").addEventListener("click", async () => {
+          const res = await this.sendAction("initiative_submit", { ...buildBase(), source: "digital" });
+          if (res?.ok) this.closeModal();
+        });
+        root.querySelector("#btn-ini-physical").addEventListener("click", async () => {
+          const raw = root.querySelector("#ini-phys-val").value;
+          if (raw === "") return this.showToast("Enter your physical roll total first.", "warning");
+          const res = await this.sendAction("initiative_submit", { ...buildBase(), source: "physical", value: Number(raw) });
+          if (res?.ok) this.closeModal();
+        });
+      }
+    );
+  }
+
+  openAddPlayerModal() {
+    const saved = this.state?.saved_characters || [];
+    const savedOpts = `<option value="">Fresh Character Sheet</option>` + saved.map((c) => `<option value="${esc(c.id)}">${esc(c.name)} (Lvl ${c.level} ${esc(c.class_name)})</option>`).join("");
+    this.openModal(
+      "Add Player Seat",
+      `<form id="dm-add-player-form" class="form-stack">
+        <div class="form-row">
+          <div><label class="field-label">Player Name</label><input id="ap-name" class="input" style="width:100%" placeholder="e.g. Jordan" required autofocus /></div>
+          <div><label class="field-label">Character Name</label><input id="ap-char" class="input" style="width:100%" placeholder="e.g. Rudeus" /></div>
+        </div>
+        <div><label class="field-label">Load Saved / PDF Character (Optional)</label><select id="ap-saved" class="select" style="width:100%">${savedOpts}</select></div>
+        <div style="display:flex; justify-content:flex-end; gap:8px;">
+          <button type="button" class="btn" id="modal-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary">Add Seat</button>
+        </div>
+      </form>`,
+      (root) => {
+        root.querySelector("#modal-cancel").addEventListener("click", () => this.closeModal());
+        root.querySelector("#dm-add-player-form").addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const name = root.querySelector("#ap-name").value.trim();
+          const charName = root.querySelector("#ap-char").value.trim();
+          const savedId = root.querySelector("#ap-saved").value || null;
+          await this.sendAction("dm_add_player", { name, character_name: charName || name, saved_character_id: savedId });
+          this.closeModal();
+        });
+      }
+    );
+  }
+
+  openModal(title, bodyHtml, onMount) {
+    const root = document.getElementById("modal-root");
+    root.innerHTML = `<div class="modal-card"><div class="modal-header"><h3>${esc(title)}</h3><button type="button" class="btn btn-ghost btn-xs" id="modal-x">✕</button></div><div class="modal-body">${bodyHtml}</div></div>`;
+    root.classList.remove("hidden");
+    root.querySelector("#modal-x")?.addEventListener("click", () => this.closeModal());
+    if (onMount) onMount(root);
+  }
+
+  closeModal() {
+    const root = document.getElementById("modal-root");
+    root.classList.add("hidden");
+    root.innerHTML = "";
+  }
+
+  showToast(message, level = "info", actionBtn = null) {
+    const stack = document.getElementById("toast-stack");
+    if (!stack) return;
+    const el = document.createElement("div");
+    el.className = `toast level-${level}`;
+    el.innerHTML = `<div>${esc(message)}</div>`;
+
+    if (actionBtn) {
+      const btnRow = document.createElement("div");
+      btnRow.style.display = "flex";
+      btnRow.style.gap = "8px";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-primary btn-xs";
+      btn.textContent = actionBtn.label;
+      btn.addEventListener("click", () => { actionBtn.onClick(); el.remove(); });
+      const dismiss = document.createElement("button");
+      dismiss.type = "button";
+      dismiss.className = "btn btn-ghost btn-xs";
+      dismiss.textContent = "Dismiss";
+      dismiss.addEventListener("click", () => el.remove());
+      btnRow.appendChild(btn);
+      btnRow.appendChild(dismiss);
+      el.appendChild(btnRow);
+    }
+
+    stack.appendChild(el);
+    setTimeout(() => el.remove(), actionBtn ? 9000 : 4200);
+  }
+}
+
+window.addEventListener("DOMContentLoaded", () => {
+  window.__dndApp = new TabletopApp();
+});
