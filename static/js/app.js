@@ -5,8 +5,10 @@
  */
 
 import { BuildersController } from "./builders.js";
+import { DictionaryController } from "./dictionary.js";
 import { DMControlsController } from "./dm.js";
 import { EnemyTrackerController } from "./enemies.js";
+import { FogStudioController } from "./fog.js";
 import { InventoryController } from "./inventory.js";
 import { BattleMapController } from "./map.js";
 import { MessagesController } from "./messages.js";
@@ -16,6 +18,7 @@ import { UpgradesController } from "./upgrades.js";
 import { copyText, esc, initials } from "./utils.js";
 
 const SESSION_KEY = "dnd_tabletop_session_v1";
+const POPOUT_AUTH_KEY = "dnd_tabletop_popout_auth_v1";
 const THEME_KEY = "dnd_tabletop_theme_v1";
 
 const PANEL_TITLES = {
@@ -31,6 +34,8 @@ const PANEL_TITLES = {
   "room-builder": "Saved Room Builder",
   enemies: "Enemy Tracker & 5e Bestiary",
   items: "Custom Item Library",
+  dictionary: "DnD Dictionary",
+  fog: "Fog of War & Overlays",
   settings: "Campaign Settings",
 };
 
@@ -44,6 +49,19 @@ class TabletopApp {
     this.reconnectTimer = null;
     this.pendingAcks = new Map();
     this.msgCounter = 1;
+
+    // Pop-Out Second-Screen Map detection
+    const urlParams = new URLSearchParams(window.location.search);
+    this.isPopout = urlParams.get("popout") === "1";
+    this.popoutView = urlParams.get("view") === "dm" ? "dm" : "player";
+    this.popoutChannel = null;
+    try {
+      if ("BroadcastChannel" in window) {
+        this.popoutChannel = new BroadcastChannel("dnd_tabletop_popout");
+      }
+    } catch {
+      this.popoutChannel = null;
+    }
 
     this.activePanel = null;
     this.sidePanelWide = false;
@@ -75,11 +93,93 @@ class TabletopApp {
     this.enemyCtrl = new EnemyTrackerController(ctx);
     this.upgradesCtrl = new UpgradesController(ctx);
     this.messagesCtrl = new MessagesController(ctx);
+    this.fogCtrl = new FogStudioController(ctx);
+    this.dictCtrl = new DictionaryController(ctx);
 
     this._initTheme();
     initDelayedHelpTooltips();
     this._bindGlobalUI();
+    this._initPopoutBridge();
     this._boot();
+  }
+
+  // --- Pop-Out Second-Screen Map ---
+
+  _initPopoutBridge() {
+    if (this.isPopout) {
+      document.body.classList.add("popout-mode");
+      document.getElementById("popout-hud")?.classList.remove("hidden");
+      document.title = "Battle Map Display — DnD Tabletop";
+      this._syncPopoutHudButtons();
+
+      document.getElementById("popout-view-player")?.addEventListener("click", () => this.setPopoutViewMode("player", true));
+      document.getElementById("popout-view-dm")?.addEventListener("click", () => this.setPopoutViewMode("dm", true));
+      document.getElementById("popout-btn-fit")?.addEventListener("click", () => this.mapCtrl.fitToScreen());
+      document.getElementById("popout-btn-fullscreen")?.addEventListener("click", () => {
+        if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
+        else document.exitFullscreen?.().catch(() => {});
+      });
+    }
+
+    if (this.popoutChannel) {
+      this.popoutChannel.onmessage = (ev) => {
+        const msg = ev.data || {};
+        if (msg.type === "set_popout_view" && (msg.view === "player" || msg.view === "dm")) {
+          if (this.isPopout) {
+            this.setPopoutViewMode(msg.view, false);
+          } else {
+            this.popoutView = msg.view;
+            const sel = document.getElementById("top-popout-view-mode");
+            if (sel) sel.value = msg.view;
+          }
+        }
+      };
+    }
+  }
+
+  _syncPopoutHudButtons() {
+    const isPl = this.popoutView === "player";
+    document.getElementById("popout-view-player")?.classList.toggle("active", isPl);
+    document.getElementById("popout-view-dm")?.classList.toggle("active", !isPl);
+    const badge = document.getElementById("popout-mode-badge");
+    if (badge) badge.textContent = isPl ? "Player View" : "DM View";
+  }
+
+  setPopoutViewMode(mode, notifyMain = false) {
+    this.popoutView = mode === "dm" ? "dm" : "player";
+    this._syncPopoutHudButtons();
+    if (this.isPopout && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.sendAction("set_preview_mode", {
+        player_id: this.popoutView === "player" ? "__table_display__" : null,
+      });
+    }
+    if (notifyMain && this.popoutChannel) {
+      this.popoutChannel.postMessage({ type: "set_popout_view", view: this.popoutView });
+    }
+  }
+
+  openPopoutMap() {
+    if (!this.auth || this.auth.role !== "dm") {
+      this.showToast("Log in as Dungeon Master to open a Pop-Out Battle Map.", "warning");
+      return;
+    }
+    window.__dndTabletopAuth = this.auth;
+    try {
+      localStorage.setItem(POPOUT_AUTH_KEY, JSON.stringify(this.auth));
+    } catch {
+      // ignore storage quota
+    }
+    const sel = document.getElementById("top-popout-view-mode");
+    const mode = sel?.value === "dm" ? "dm" : "player";
+    this.popoutView = mode;
+    const url = `/?popout=1&view=${encodeURIComponent(mode)}`;
+    const win = window.open(url, "dnd_tabletop_popout_map", "popup=yes,width=1280,height=800,resizable=yes");
+    if (!win) {
+      this.showToast("Popup blocked by browser — allow popups for this site to drag the map to another screen.", "warning");
+      return;
+    }
+    win.focus();
+    this.showToast(`Opened Pop-Out Battle Map (${mode === "player" ? "Player View" : "DM View"}) — drag it onto your second screen!`, "success");
   }
 
   // --- Theme ---
@@ -120,6 +220,9 @@ class TabletopApp {
       const res = await fetch("/api/srd/compendium");
       if (res.ok) {
         this.compendium = await res.json();
+        if (this.activePanel === "dictionary") {
+          this.renderSidePanel(true);
+        }
       }
     } catch {
       // ignore
@@ -129,12 +232,41 @@ class TabletopApp {
   async _boot() {
     this._loadCompendium();
     await this.refreshLobby();
+
+    if (this.isPopout) {
+      let popAuth = null;
+      try {
+        if (window.opener && window.opener.__dndTabletopAuth) {
+          popAuth = window.opener.__dndTabletopAuth;
+        }
+      } catch {
+        // ignore cross-window access issues
+      }
+      if (!popAuth) {
+        const rawLocal = localStorage.getItem(POPOUT_AUTH_KEY) || sessionStorage.getItem(SESSION_KEY);
+        if (rawLocal) {
+          try {
+            popAuth = JSON.parse(rawLocal);
+          } catch {
+            popAuth = null;
+          }
+        }
+      }
+      if (popAuth && popAuth.role === "dm" && popAuth.token) {
+        this.auth = popAuth;
+        this.enterAppView();
+        this.connectWebSocket();
+        return;
+      }
+    }
+
     const raw = sessionStorage.getItem(SESSION_KEY);
     if (raw) {
       try {
         const saved = JSON.parse(raw);
         if (saved && saved.role && saved.token) {
           this.auth = saved;
+          if (saved.role === "dm") window.__dndTabletopAuth = saved;
           this.enterAppView();
           this.connectWebSocket();
           return;
@@ -216,6 +348,7 @@ class TabletopApp {
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "Invalid DM PIN");
         this.auth = { role: "dm", token: data.token };
+        window.__dndTabletopAuth = this.auth;
         sessionStorage.setItem(SESSION_KEY, JSON.stringify(this.auth));
         this.enterAppView();
         this.connectWebSocket();
@@ -252,18 +385,19 @@ class TabletopApp {
       if (btn) btn.textContent = this.sidePanelWide ? "Compact" : "Wide";
     });
 
-    // Quick DM Toolbar Toggles
+    // Quick DM Toolbar & Pop-Out Controls
     document.getElementById("btn-top-approvals")?.addEventListener("click", () => this.openPanel("players"));
-    document.getElementById("btn-top-fog")?.addEventListener("click", () => {
-      const map = this.mapCtrl.getActiveMap();
-      if (!map) return;
-      const next = !map.fog_enabled;
-      this.mapCtrl.setFogTool(next ? "reveal" : "off");
-      this.sendAction("update_map", { map_id: map.id, fog_enabled: next });
-    });
     document.getElementById("btn-top-init")?.addEventListener("click", () => {
       const en = Boolean(this.state?.settings?.initiative_enabled);
       this.sendAction("initiative_toggle", { enabled: !en });
+    });
+    document.getElementById("btn-popout-map")?.addEventListener("click", () => this.openPopoutMap());
+    document.getElementById("btn-top-popout")?.addEventListener("click", () => this.openPopoutMap());
+    document.getElementById("top-popout-view-mode")?.addEventListener("change", (e) => {
+      this.popoutView = e.target.value === "dm" ? "dm" : "player";
+      if (this.popoutChannel) {
+        this.popoutChannel.postMessage({ type: "set_popout_view", view: this.popoutView });
+      }
     });
 
     // DM Preview
@@ -277,6 +411,8 @@ class TabletopApp {
     // Leave
     document.getElementById("btn-leave-seat")?.addEventListener("click", () => {
       sessionStorage.removeItem(SESSION_KEY);
+      localStorage.removeItem(POPOUT_AUTH_KEY);
+      window.__dndTabletopAuth = null;
       this.auth = null;
       this.state = null;
       this.mapCtrl.selectedTokenId = null;
@@ -458,6 +594,12 @@ class TabletopApp {
     const ws = new WebSocket(`${proto}//${window.location.host}/ws?${params.toString()}`);
     this.ws = ws;
 
+    ws.onopen = () => {
+      if (this.isPopout && this.auth?.role === "dm" && this.popoutView === "player") {
+        this.sendAction("set_preview_mode", { player_id: "__table_display__" });
+      }
+    };
+
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
@@ -582,11 +724,17 @@ class TabletopApp {
     document.getElementById("rail-dm-toggles-divider")?.classList.toggle("hidden", !isDM);
     document.getElementById("rail-btn-settings")?.classList.toggle("hidden", !isDM);
     document.getElementById("btn-preview-player")?.classList.toggle("hidden", !isDM);
+    document.getElementById("btn-popout-map")?.classList.toggle("hidden", !isDM);
+    document.getElementById("top-popout-group")?.classList.toggle("hidden", !isDM);
     const fogBtn = document.getElementById("btn-top-fog");
+    const fogStatusBadge = document.getElementById("rail-fog-status-badge");
     const initBtn = document.getElementById("btn-top-init");
     if (fogBtn) {
       fogBtn.classList.toggle("hidden", !isDM);
-      fogBtn.classList.toggle("active", Boolean(activeMap?.fog_enabled));
+      fogBtn.classList.toggle("active", this.activePanel === "fog");
+    }
+    if (fogStatusBadge) {
+      fogStatusBadge.classList.toggle("hidden", !isDM || !Boolean(activeMap?.fog_enabled));
     }
     if (initBtn) {
       initBtn.classList.toggle("hidden", !isDM);
@@ -594,12 +742,12 @@ class TabletopApp {
     }
 
     // Close DM-only panel if entering player preview
-    const dmOnly = new Set(["upgrades", "players", "map-builder", "room-builder", "enemies", "items", "settings"]);
+    const dmOnly = new Set(["upgrades", "players", "map-builder", "room-builder", "enemies", "items", "dictionary", "fog", "settings"]);
     if (!isDM && dmOnly.has(this.activePanel)) this.closePanel();
 
-    // Preview banner
+    // Preview banner (never shown in Pop-Out Map mode)
     const previewBanner = document.getElementById("preview-banner");
-    previewBanner?.classList.toggle("hidden", !isPreview);
+    previewBanner?.classList.toggle("hidden", !isPreview || this.isPopout);
     if (isPreview) {
       const sel = document.getElementById("preview-player-select");
       const players = this.state.players || [];
@@ -682,6 +830,21 @@ class TabletopApp {
         });
       case "items":
         return base + JSON.stringify({ it: s.item_templates, p: (s.players || []).map((x) => [x.id, x.name]), sh: (s.shared_inventories || []).map((x) => [x.id, x.name]) });
+      case "fog": {
+        const am = (s.maps || []).find((m) => m.id === s.active_map_id);
+        return base + JSON.stringify({
+          aid: s.active_map_id,
+          fe: am?.fog_enabled,
+          ft: am?.fog_texture_opacity,
+          sc: (am?.fog_strokes || []).length,
+          rc: (am?.fog_redo || []).length,
+          mk: am?.markers || [],
+          an: am?.annotations || [],
+          zn: (am?.zones || []).map((z) => [z.id, z.name, z.revealed]),
+        });
+      }
+      case "dictionary":
+        return base + String((this.compendium?.monsters || []).length);
       default:
         return base + JSON.stringify(s);
     }
@@ -695,7 +858,7 @@ class TabletopApp {
     const sig = this._panelSliceSignature(this.activePanel);
     if (!force && sig === this._lastRenderSigs.panel) return;
 
-    // Never clobber an active form input while DM is typing in Upgrades or Enemy Maker
+    // Never clobber an active form input while DM is typing in Upgrades, Enemy Maker, or Dictionary
     const activeEl = document.activeElement;
     const isTypingInPanel =
       !force &&
@@ -706,7 +869,7 @@ class TabletopApp {
     if (this.activePanel === "upgrades" && isTypingInPanel && this.upgradesCtrl.showForm) {
       return;
     }
-    if (this.activePanel === "enemies" && isTypingInPanel) {
+    if ((this.activePanel === "enemies" || this.activePanel === "dictionary") && isTypingInPanel) {
       return;
     }
 
@@ -745,6 +908,10 @@ class TabletopApp {
       this.enemyCtrl.renderInto(body);
     } else if (this.activePanel === "items") {
       this.buildersCtrl.renderItemsPanel(body);
+    } else if (this.activePanel === "fog") {
+      this.fogCtrl.renderInto(body);
+    } else if (this.activePanel === "dictionary") {
+      this.dictCtrl.renderInto(body);
     }
 
     if (!force && prevScroll > 0) {

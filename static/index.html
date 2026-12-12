@@ -186,6 +186,10 @@
             <svg class="ico" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
             <span class="rail-label">Items</span>
           </button>
+          <button class="rail-btn" data-panel="dictionary" data-tooltip="DnD Dictionary" data-help="Open the offline 5e SRD Dictionary: full enemy stat cards (HP, AC, attacks), spells, conditions, combat rules, equipment, magic items, and classes." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="9" y1="7" x2="16" y2="7"/><line x1="9" y1="11" x2="15" y2="11"/></svg>
+            <span class="rail-label">DnD Dictionary</span>
+          </button>
           <button class="rail-btn" data-panel="players" data-tooltip="Player Management" data-help="Approve player exception requests, lock sheets, delegate extra tokens, and manage seated players." type="button">
             <svg class="ico" viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
             <span class="rail-label">Players</span>
@@ -193,17 +197,22 @@
           </button>
         </div>
 
-        <!-- DM Live Table Toggles (Moved from Topbar to Toolbar) -->
+        <!-- DM Live Table Tools & Pop-Out -->
         <div class="rail-divider" id="rail-dm-toggles-divider"></div>
 
         <div id="rail-dm-toggles" class="toolbar-group">
-          <button id="btn-top-fog" class="rail-btn btn-toggle hidden" data-tooltip="Toggle Fog of War" data-help="Turn Fog of War on or off for the active map. Brushstrokes sync to players cleanly when you release the mouse." type="button">
+          <button id="btn-top-fog" class="rail-btn hidden" data-panel="fog" data-tooltip="Fog of War &amp; Overlays" data-help="Open the Fog of War Studio to toggle Fog on/off, use Brush, Box, Polygon &amp; Circle tools, adjust noise texture, and manage Room Markers &amp; Annotations." type="button">
             <svg class="ico" viewBox="0 0 24 24"><path d="M3 15h18M5 11h14M7 19h10M4 7h12"/></svg>
             <span class="rail-label">Fog of War</span>
+            <span id="rail-fog-status-badge" class="rail-badge hidden">ON</span>
           </button>
           <button id="btn-top-init" class="rail-btn btn-toggle hidden" data-tooltip="Toggle Initiative Tracker" data-help="Show or hide the Initiative Turn Tracker bar at the top of the map for everyone." type="button">
             <svg class="ico" viewBox="0 0 24 24"><polyline points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
             <span class="rail-label">Initiative</span>
+          </button>
+          <button id="btn-popout-map" class="rail-btn hidden" data-tooltip="Pop Out Map (2nd Screen)" data-help="Open a clean movable popup battle map window to drag onto a second monitor or table TV, with a Player View / DM View toggle." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+            <span class="rail-label">Pop Out Map</span>
           </button>
           <button id="btn-preview-player" class="rail-btn hidden" data-tooltip="Preview Player View" data-help="Temporarily view the table exactly as a player sees it (hidden enemies, unopened rooms, and locks active)." type="button">
             <svg class="ico" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
@@ -240,6 +249,13 @@
           <span id="top-map-name" class="topbar-meta"></span>
         </div>
         <div class="topbar-right">
+          <div id="top-popout-group" style="display:flex; align-items:center; gap:4px;">
+            <select id="top-popout-view-mode" class="select select-sm" style="padding:2px 6px; font-size:11.5px;" data-help="Choose whether the Pop-Out Battle Map window shows the Player View (opaque fog, hidden enemies stripped) or DM View.">
+              <option value="player">Pop-Out: Player View</option>
+              <option value="dm">Pop-Out: DM View</option>
+            </select>
+            <button id="btn-top-popout" class="btn btn-xs" type="button" data-help="Launch the Battle Map in a movable popup window you can drag onto a second monitor or table TV.">Pop Out Map</button>
+          </div>
           <span id="top-online-count" class="topbar-meta"></span>
           <button id="btn-top-approvals" class="btn btn-xs hidden" type="button" data-help="Open Player Management to approve or deny pending player exception requests.">
             Approvals <span id="top-approval-count" class="badge badge-warning">0</span>
@@ -278,6 +294,15 @@
 
         <!-- Edge-Docked Initiative Bar -->
         <div id="initiative-bar" class="floating-init-bar hidden"></div>
+
+        <!-- Pop-Out Second-Screen Minimal HUD (Only visible inside Pop-Out Map window) -->
+        <div id="popout-hud" class="popout-hud hidden">
+          <span class="badge" id="popout-mode-badge">Player View</span>
+          <button id="popout-view-player" class="btn btn-xs btn-pill btn-toggle active" type="button" data-help="Reflect the Player View (opaque textured fog, hidden enemies &amp; notes concealed).">Player View</button>
+          <button id="popout-view-dm" class="btn btn-xs btn-pill btn-toggle" type="button" data-help="Reflect the DM View (semi-transparent fog, hidden enemies &amp; room outlines visible).">DM View</button>
+          <button id="popout-btn-fit" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Fit the map neatly to this screen.">Fit</button>
+          <button id="popout-btn-fullscreen" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Toggle fullscreen on this monitor or table TV.">Fullscreen</button>
+        </div>
 
         <!-- Floating Fog / Zone Draw Bar -->
         <div id="fog-subbar" class="floating-fog-bar hidden"></div>

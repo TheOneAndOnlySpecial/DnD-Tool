@@ -30,24 +30,37 @@ export class BattleMapController {
     this.fogBaseCtx = this.fogBaseCanvas.getContext("2d");
     this.zoneMaskCanvas = document.createElement("canvas");
     this.zoneMaskCtx = this.zoneMaskCanvas.getContext("2d");
+    this._fogNoiseTile = this._buildProceduralFogTexture();
+    this._fogPatternCache = { key: "", canvas: null };
 
     // Interaction state
     this.selectedTokenId = null;
     this.draggingToken = null;
     this.draggingChest = null;
+    this.draggingMarker = null;
+    this.draggingAnnotation = null;
     this.resizingToken = null;
     this.panning = null;
     this.rmbDown = null; // { clientX, clientY, worldX, worldY, moved }
     this.fogPainting = false;
-    this.fogTool = "off"; // "off" | "reveal" | "hide"
+    this.fogTool = "off"; // "off" | "reveal" | "hide" | "reveal_box" | "hide_box" | "reveal_poly" | "hide_poly" | "reveal_circle" | "hide_circle"
     this.fogBrushRadius = 85;
     this.fogBrushFeather = 35; // 0 = hard border, 100 = soft cloud fade
+    this.dmFogOpacity = 0.56;
+    this.localFogTextureOverride = null;
     this.lastFogStamp = null;
     this.pendingFogStroke = null; // Deferred local brushstroke synced on pointerup!
+    this.drawingFogBox = null; // { mode, startX, startY, curX, curY }
+    this.drawingFogCircle = null; // { mode, cx, cy, r }
+    this.fogPolyPoints = []; // [[x, y], ...]
     this._lastFogBaseSig = "";
     this._lastFogCanvasSig = "";
     this._lastFogBarSig = "";
     this._lastQuickbarSig = "";
+    this.annotationTool = "off"; // "off" | "text" | "freehand" | "arrow" | "box"
+    this.annotationAboveFog = false;
+    this.annotationColor = "#f8fafc";
+    this.drawingAnnotation = null;
     this.zoneDrawMode = false;
     this.drawingZone = null; // { startX, startY, curX, curY }
     this.hoverWorld = null;
@@ -55,6 +68,88 @@ export class BattleMapController {
 
     this._bindEvents();
     this._startLoop();
+  }
+
+  _buildProceduralFogTexture() {
+    // Seamless 256x256 procedural multi-octave cloud + fine grain noise tile
+    const size = 256;
+    const tile = document.createElement("canvas");
+    tile.width = size;
+    tile.height = size;
+    const ctx = tile.getContext("2d");
+
+    // Seeded PRNG so fog texture looks consistent & atmospheric across all laptops
+    let seed = 133742;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+
+    const makeOctaveGrid = (gridN) => {
+      const vals = new Float32Array(gridN * gridN);
+      for (let i = 0; i < vals.length; i++) vals[i] = rand();
+      return (u, v) => {
+        const x = ((u % 1) + 1) % 1 * gridN;
+        const y = ((v % 1) + 1) % 1 * gridN;
+        const x0 = Math.floor(x) % gridN;
+        const y0 = Math.floor(y) % gridN;
+        const x1 = (x0 + 1) % gridN;
+        const y1 = (y0 + 1) % gridN;
+        const fx = x - Math.floor(x);
+        const fy = y - Math.floor(y);
+        const sx = fx * fx * (3 - 2 * fx);
+        const sy = fy * fy * (3 - 2 * fy);
+        const n00 = vals[y0 * gridN + x0];
+        const n10 = vals[y0 * gridN + x1];
+        const n01 = vals[y1 * gridN + x0];
+        const n11 = vals[y1 * gridN + x1];
+        return (n00 * (1 - sx) + n10 * sx) * (1 - sy) + (n01 * (1 - sx) + n11 * sx) * sy;
+      };
+    };
+
+    const o1 = makeOctaveGrid(6);
+    const o2 = makeOctaveGrid(14);
+    const o3 = makeOctaveGrid(32);
+
+    const img = ctx.createImageData(size, size);
+    const d = img.data;
+    for (let y = 0; y < size; y++) {
+      const v = y / size;
+      for (let x = 0; x < size; x++) {
+        const u = x / size;
+        const fbm = o1(u, v) * 0.54 + o2(u, v) * 0.30 + o3(u, v) * 0.16;
+        const grain = (rand() - 0.5) * 0.14;
+        const n = Math.max(0, Math.min(1, fbm + grain));
+        // Dark slate grey palette centered around #343740 (52, 55, 64) with smoky variation
+        const delta = Math.round((n - 0.5) * 44);
+        const idx = (y * size + x) * 4;
+        d[idx] = Math.max(24, Math.min(96, 52 + delta));
+        d[idx + 1] = Math.max(26, Math.min(100, 55 + delta));
+        d[idx + 2] = Math.max(32, Math.min(112, 64 + Math.round(delta * 1.08)));
+        d[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    return tile;
+  }
+
+  _getFogFillStyle(ctx, textureOpacity = 0.65) {
+    const tex = Math.max(0, Math.min(1, Number(textureOpacity ?? 0.65)));
+    if (tex <= 0.02 || !this._fogNoiseTile) return "#343740";
+    const key = String(Math.round(tex * 50));
+    if (this._fogPatternCache.key !== key || !this._fogPatternCache.canvas) {
+      const c = document.createElement("canvas");
+      c.width = this._fogNoiseTile.width;
+      c.height = this._fogNoiseTile.height;
+      const g = c.getContext("2d");
+      g.fillStyle = "#343740";
+      g.fillRect(0, 0, c.width, c.height);
+      g.globalAlpha = tex;
+      g.drawImage(this._fogNoiseTile, 0, 0);
+      g.globalAlpha = 1;
+      this._fogPatternCache = { key, canvas: c };
+    }
+    return ctx.createPattern(this._fogPatternCache.canvas, "repeat") || "#343740";
   }
 
   _bindEvents() {
@@ -78,6 +173,14 @@ export class BattleMapController {
       if (e.key === "Escape") {
         this.hideContextMenu();
         if (this.zoneDrawMode) this.setZoneDrawMode(false);
+        if (this.fogPolyPoints.length) {
+          this.fogPolyPoints = [];
+          this._lastFogBarSig = "";
+          this.renderFogSubbar();
+        }
+        if (this.annotationTool !== "off") this.setAnnotationTool("off");
+      } else if (e.key === "Enter" && this.fogPolyPoints.length >= 3) {
+        this.commitFogPolygon();
       }
     });
 
@@ -170,20 +273,87 @@ export class BattleMapController {
     return (state.chests || []).filter((c) => c.map_id === map.id);
   }
 
+  getMapMarkers() {
+    const map = this.getActiveMap();
+    return map?.markers || [];
+  }
+
+  getMapAnnotations() {
+    const map = this.getActiveMap();
+    return map?.annotations || [];
+  }
+
   isDM() {
     return this.ctx.getState()?.viewer?.role === "dm";
   }
 
   setFogTool(mode) {
     this.fogTool = mode;
-    if (mode !== "off") this.zoneDrawMode = false;
+    this.fogPolyPoints = [];
+    this.drawingFogBox = null;
+    this.drawingFogCircle = null;
+    if (mode !== "off") {
+      this.zoneDrawMode = false;
+      this.annotationTool = "off";
+    }
+    this._lastFogBarSig = "";
     this.renderFogSubbar();
+  }
+
+  setAnnotationTool(mode) {
+    this.annotationTool = mode;
+    this.drawingAnnotation = null;
+    if (mode !== "off") {
+      this.fogTool = "off";
+      this.fogPolyPoints = [];
+      this.zoneDrawMode = false;
+    }
+    this._lastFogBarSig = "";
+    this.renderFogSubbar();
+  }
+
+  syncFogSlidersFromExternal() {
+    const sr = this.fogSubbar?.querySelector("#fog-brush-range");
+    const sl = this.fogSubbar?.querySelector("#fog-size-val");
+    const fr = this.fogSubbar?.querySelector("#fog-feather-range");
+    const fl = this.fogSubbar?.querySelector("#fog-feather-val");
+    if (sr) sr.value = String(this.fogBrushRadius);
+    if (sl) sl.textContent = String(this.fogBrushRadius);
+    if (fr) fr.value = String(this.fogBrushFeather);
+    if (fl) fl.textContent = `${this.fogBrushFeather}%`;
+  }
+
+  async commitFogPolygon() {
+    const map = this.getActiveMap();
+    if (!map || this.fogPolyPoints.length < 3) {
+      this.fogPolyPoints = [];
+      this._lastFogBarSig = "";
+      this.renderFogSubbar();
+      return;
+    }
+    const mode = this.fogTool === "hide_poly" ? "hide" : "reveal";
+    const pts = this.fogPolyPoints.slice();
+    this.fogPolyPoints = [];
+    this._lastFogBarSig = "";
+    this.renderFogSubbar();
+    await this.ctx.sendAction("fog_stroke", {
+      map_id: map.id,
+      op: "stroke",
+      mode,
+      shape: "polygon",
+      feather: this.fogBrushFeather,
+      points: pts,
+    });
   }
 
   setZoneDrawMode(enabled) {
     this.zoneDrawMode = Boolean(enabled);
-    if (this.zoneDrawMode) this.fogTool = "off";
+    if (this.zoneDrawMode) {
+      this.fogTool = "off";
+      this.annotationTool = "off";
+    }
     this.viewport.classList.toggle("zone-drawing", this.zoneDrawMode);
+    this._lastFogBarSig = "";
     this.renderFogSubbar();
   }
 
@@ -260,6 +430,34 @@ export class BattleMapController {
     return null;
   }
 
+  hitTestMarker(wx, wy) {
+    const markers = this.getMapMarkers();
+    for (let i = markers.length - 1; i >= 0; i--) {
+      const mk = markers[i];
+      if (Math.hypot(wx - mk.x, wy - mk.y) <= Math.max(18, 20 / Math.max(0.6, this.zoom))) return mk;
+    }
+    return null;
+  }
+
+  hitTestAnnotation(wx, wy) {
+    const anns = this.getMapAnnotations();
+    for (let i = anns.length - 1; i >= 0; i--) {
+      const a = anns[i];
+      if (a.kind === "text") {
+        const w = Math.max(60, (a.text || "").length * (a.font_size || 14) * 0.56 + 18);
+        const h = (a.font_size || 14) + 14;
+        if (wx >= a.x - w / 2 && wx <= a.x + w / 2 && wy >= a.y - h / 2 && wy <= a.y + h / 2) return a;
+      } else if (a.kind === "box") {
+        if (wx >= a.x && wx <= a.x + a.w && wy >= a.y && wy <= a.y + a.h) return a;
+      } else if (Array.isArray(a.points) && a.points.length) {
+        for (const pt of a.points) {
+          if (Math.hypot(wx - pt[0], wy - pt[1]) <= 16) return a;
+        }
+      }
+    }
+    return null;
+  }
+
   hitTestZone(wx, wy, map) {
     const zones = map?.zones || [];
     for (let i = zones.length - 1; i >= 0; i--) {
@@ -318,25 +516,114 @@ export class BattleMapController {
       return;
     }
 
-    // DM Fog of War Brush Mode (LMB drag — paints locally at 60fps, syncs on release!)
+    // DM Map Annotation Drawing Modes
+    if (this.isDM() && this.annotationTool !== "off") {
+      if (this.annotationTool === "text") {
+        this.openAddAnnotationModal(world.x, world.y);
+        return;
+      }
+      if (this.annotationTool === "freehand") {
+        this.drawingAnnotation = {
+          kind: "freehand",
+          points: [[Math.round(world.x), Math.round(world.y)]],
+          color: this.annotationColor,
+          above_fog: this.annotationAboveFog,
+        };
+        return;
+      }
+      if (this.annotationTool === "arrow") {
+        this.drawingAnnotation = {
+          kind: "arrow",
+          points: [[Math.round(world.x), Math.round(world.y)], [Math.round(world.x), Math.round(world.y)]],
+          color: this.annotationColor,
+          above_fog: this.annotationAboveFog,
+        };
+        return;
+      }
+      if (this.annotationTool === "box") {
+        this.drawingAnnotation = {
+          kind: "box",
+          startX: world.x,
+          startY: world.y,
+          curX: world.x,
+          curY: world.y,
+          color: this.annotationColor,
+          above_fog: this.annotationAboveFog,
+        };
+        return;
+      }
+    }
+
+    // DM Full Fog of War Tools (Brush, Box, Polygon, Circle)
     if (this.isDM() && map.fog_enabled && this.fogTool !== "off") {
-      this.fogPainting = true;
-      this.pendingFogStroke = {
-        map_id: map.id,
-        mode: this.fogTool,
-        shape: "path",
-        r: this.fogBrushRadius,
-        feather: this.fogBrushFeather,
-        points: [[Math.round(world.x), Math.round(world.y)]],
-      };
-      this.lastFogStamp = { x: world.x, y: world.y };
-      return;
+      if (this.fogTool === "reveal" || this.fogTool === "hide") {
+        this.fogPainting = true;
+        this.pendingFogStroke = {
+          map_id: map.id,
+          mode: this.fogTool,
+          shape: "path",
+          r: this.fogBrushRadius,
+          feather: this.fogBrushFeather,
+          points: [[Math.round(world.x), Math.round(world.y)]],
+        };
+        this.lastFogStamp = { x: world.x, y: world.y };
+        return;
+      }
+      if (this.fogTool === "reveal_box" || this.fogTool === "hide_box") {
+        this.drawingFogBox = {
+          mode: this.fogTool === "hide_box" ? "hide" : "reveal",
+          startX: world.x,
+          startY: world.y,
+          curX: world.x,
+          curY: world.y,
+        };
+        return;
+      }
+      if (this.fogTool === "reveal_circle" || this.fogTool === "hide_circle") {
+        this.drawingFogCircle = {
+          mode: this.fogTool === "hide_circle" ? "hide" : "reveal",
+          cx: world.x,
+          cy: world.y,
+          r: 12,
+        };
+        return;
+      }
+      if (this.fogTool === "reveal_poly" || this.fogTool === "hide_poly") {
+        // Click close to first vertex with 3+ points -> auto-close polygon!
+        if (this.fogPolyPoints.length >= 3) {
+          const [fx, fy] = this.fogPolyPoints[0];
+          if (Math.hypot(world.x - fx, world.y - fy) <= Math.max(16, 18 / this.zoom)) {
+            this.commitFogPolygon();
+            return;
+          }
+        }
+        this.fogPolyPoints.push([Math.round(world.x), Math.round(world.y)]);
+        this._lastFogBarSig = "";
+        this.renderFogSubbar();
+        return;
+      }
     }
 
     // DM Token Resize Handle
     const resizeTok = this.hitTestResizeHandle(world.x, world.y, map);
     if (resizeTok) {
       this.resizingToken = { tokenId: resizeTok.id, previewSize: resizeTok.size };
+      return;
+    }
+
+    // Hit Room Marker (LMB: DM drags or clicks for linked room quick actions; Player clicks to view label)
+    const hitMk = this.hitTestMarker(world.x, world.y);
+    if (hitMk) {
+      this.draggingMarker = {
+        markerId: hitMk.id,
+        offsetX: world.x - hitMk.x,
+        offsetY: world.y - hitMk.y,
+        startX: hitMk.x,
+        startY: hitMk.y,
+        curX: hitMk.x,
+        curY: hitMk.y,
+        moved: false,
+      };
       return;
     }
 
@@ -372,6 +659,24 @@ export class BattleMapController {
         moved: false,
       };
       return;
+    }
+
+    // Hit Text Annotation (DM can drag text annotations directly on canvas!)
+    if (this.isDM()) {
+      const hitAnn = this.hitTestAnnotation(world.x, world.y);
+      if (hitAnn && hitAnn.kind === "text") {
+        this.draggingAnnotation = {
+          annotationId: hitAnn.id,
+          offsetX: world.x - hitAnn.x,
+          offsetY: world.y - hitAnn.y,
+          startX: hitAnn.x,
+          startY: hitAnn.y,
+          curX: hitAnn.x,
+          curY: hitAnn.y,
+          moved: false,
+        };
+        return;
+      }
     }
 
     // Empty map LMB -> deselect & pan
@@ -415,7 +720,34 @@ export class BattleMapController {
       return;
     }
 
-    if (this.fogPainting && this.pendingFogStroke && this.isDM() && map.fog_enabled && this.fogTool !== "off") {
+    if (this.drawingFogBox) {
+      this.drawingFogBox.curX = Math.max(0, Math.min(map.width, world.x));
+      this.drawingFogBox.curY = Math.max(0, Math.min(map.height, world.y));
+      return;
+    }
+
+    if (this.drawingFogCircle) {
+      this.drawingFogCircle.r = Math.max(12, Math.min(600, Math.hypot(world.x - this.drawingFogCircle.cx, world.y - this.drawingFogCircle.cy)));
+      return;
+    }
+
+    if (this.drawingAnnotation) {
+      if (this.drawingAnnotation.kind === "freehand") {
+        const pts = this.drawingAnnotation.points;
+        const last = pts[pts.length - 1];
+        if (pts.length < 500 && Math.hypot(world.x - last[0], world.y - last[1]) >= 5) {
+          pts.push([Math.round(world.x), Math.round(world.y)]);
+        }
+      } else if (this.drawingAnnotation.kind === "arrow") {
+        this.drawingAnnotation.points[1] = [Math.round(world.x), Math.round(world.y)];
+      } else if (this.drawingAnnotation.kind === "box") {
+        this.drawingAnnotation.curX = world.x;
+        this.drawingAnnotation.curY = world.y;
+      }
+      return;
+    }
+
+    if (this.fogPainting && this.pendingFogStroke && this.isDM() && map.fog_enabled && (this.fogTool === "reveal" || this.fogTool === "hide")) {
       if (!this.lastFogStamp || Math.hypot(world.x - this.lastFogStamp.x, world.y - this.lastFogStamp.y) >= Math.max(12, this.fogBrushRadius * 0.28)) {
         this.lastFogStamp = { x: world.x, y: world.y };
         if (this.pendingFogStroke.points.length < 550) {
@@ -430,6 +762,28 @@ export class BattleMapController {
       if (tok) {
         this.resizingToken.previewSize = this.sizeFromRadius(Math.hypot(world.x - tok.x, world.y - tok.y), map);
       }
+      return;
+    }
+
+    if (this.draggingMarker && this.isDM()) {
+      const nx = Math.max(16, Math.min(map.width - 16, world.x - this.draggingMarker.offsetX));
+      const ny = Math.max(16, Math.min(map.height - 16, world.y - this.draggingMarker.offsetY));
+      if (Math.hypot(nx - this.draggingMarker.startX, ny - this.draggingMarker.startY) > 4) {
+        this.draggingMarker.moved = true;
+      }
+      this.draggingMarker.curX = nx;
+      this.draggingMarker.curY = ny;
+      return;
+    }
+
+    if (this.draggingAnnotation && this.isDM()) {
+      const nx = Math.max(20, Math.min(map.width - 20, world.x - this.draggingAnnotation.offsetX));
+      const ny = Math.max(20, Math.min(map.height - 20, world.y - this.draggingAnnotation.offsetY));
+      if (Math.hypot(nx - this.draggingAnnotation.startX, ny - this.draggingAnnotation.startY) > 4) {
+        this.draggingAnnotation.moved = true;
+      }
+      this.draggingAnnotation.curX = nx;
+      this.draggingAnnotation.curY = ny;
       return;
     }
 
@@ -475,6 +829,87 @@ export class BattleMapController {
       this.viewport.classList.remove("panning");
     }
 
+    if (this.drawingFogBox && map) {
+      const fb = this.drawingFogBox;
+      this.drawingFogBox = null;
+      const x = Math.round(Math.min(fb.startX, fb.curX));
+      const y = Math.round(Math.min(fb.startY, fb.curY));
+      const w = Math.round(Math.abs(fb.curX - fb.startX));
+      const h = Math.round(Math.abs(fb.curY - fb.startY));
+      if (w >= 10 && h >= 10) {
+        await this.ctx.sendAction("fog_stroke", {
+          map_id: map.id,
+          op: "stroke",
+          mode: fb.mode,
+          shape: "rect",
+          x,
+          y,
+          w,
+          h,
+          feather: this.fogBrushFeather,
+        });
+      }
+      return;
+    }
+
+    if (this.drawingFogCircle && map) {
+      const fc = this.drawingFogCircle;
+      this.drawingFogCircle = null;
+      if (fc.r >= 14) {
+        await this.ctx.sendAction("fog_stroke", {
+          map_id: map.id,
+          op: "stroke",
+          mode: fc.mode,
+          shape: "circle",
+          x: Math.round(fc.cx),
+          y: Math.round(fc.cy),
+          r: Math.round(fc.r),
+          feather: this.fogBrushFeather,
+        });
+      }
+      return;
+    }
+
+    if (this.drawingAnnotation && map) {
+      const da = this.drawingAnnotation;
+      this.drawingAnnotation = null;
+      if (da.kind === "freehand" && da.points.length >= 2) {
+        await this.ctx.sendAction("add_map_annotation", {
+          map_id: map.id,
+          kind: "freehand",
+          points: da.points,
+          color: da.color,
+          above_fog: da.above_fog,
+        });
+      } else if (da.kind === "arrow" && Math.hypot(da.points[1][0] - da.points[0][0], da.points[1][1] - da.points[0][1]) >= 14) {
+        await this.ctx.sendAction("add_map_annotation", {
+          map_id: map.id,
+          kind: "arrow",
+          points: da.points,
+          color: da.color,
+          above_fog: da.above_fog,
+        });
+      } else if (da.kind === "box") {
+        const x = Math.round(Math.min(da.startX, da.curX));
+        const y = Math.round(Math.min(da.startY, da.curY));
+        const w = Math.round(Math.abs(da.curX - da.startX));
+        const h = Math.round(Math.abs(da.curY - da.startY));
+        if (w >= 14 && h >= 14) {
+          await this.ctx.sendAction("add_map_annotation", {
+            map_id: map.id,
+            kind: "box",
+            x,
+            y,
+            w,
+            h,
+            color: da.color,
+            above_fog: da.above_fog,
+          });
+        }
+      }
+      return;
+    }
+
     if (this.fogPainting) {
       this.fogPainting = false;
       this.lastFogStamp = null;
@@ -511,6 +946,39 @@ export class BattleMapController {
       const { tokenId, previewSize } = this.resizingToken;
       this.resizingToken = null;
       await this.ctx.sendAction("update_token", { token_id: tokenId, size: previewSize });
+      return;
+    }
+
+    if (this.draggingMarker && map) {
+      const dm = this.draggingMarker;
+      this.draggingMarker = null;
+      const mk = this.getMapMarkers().find((m) => m.id === dm.markerId);
+      if (!dm.moved && mk) {
+        this.openMarkerQuickModal(mk);
+        return;
+      }
+      if (dm.moved && this.isDM()) {
+        await this.ctx.sendAction("update_map_marker", {
+          map_id: map.id,
+          marker_id: dm.markerId,
+          x: Math.round(dm.curX),
+          y: Math.round(dm.curY),
+        });
+      }
+      return;
+    }
+
+    if (this.draggingAnnotation && map) {
+      const da = this.draggingAnnotation;
+      this.draggingAnnotation = null;
+      if (da.moved && this.isDM()) {
+        await this.ctx.sendAction("update_map_annotation", {
+          map_id: map.id,
+          annotation_id: da.annotationId,
+          x: Math.round(da.curX),
+          y: Math.round(da.curY),
+        });
+      }
       return;
     }
 
@@ -584,7 +1052,12 @@ export class BattleMapController {
   _onDblClick(e) {
     const map = this.getActiveMap();
     if (!map || this.ctx.getState()?.map_hidden) return;
-    if (this.isDM() && ((map.fog_enabled && this.fogTool !== "off") || this.zoneDrawMode)) return;
+    // Double-click finishes an active Fog Polygon!
+    if (this.isDM() && map.fog_enabled && (this.fogTool === "reveal_poly" || this.fogTool === "hide_poly")) {
+      if (this.fogPolyPoints.length >= 3) this.commitFogPolygon();
+      return;
+    }
+    if (this.isDM() && ((map.fog_enabled && this.fogTool !== "off") || this.zoneDrawMode || this.annotationTool !== "off")) return;
     const world = this.screenToWorld(e.clientX, e.clientY);
     this.ctx.sendAction("map_ping", { x: world.x, y: world.y, map_id: map.id });
   }
@@ -641,6 +1114,29 @@ export class BattleMapController {
   _openContextMenu(clientX, clientY, wx, wy, map) {
     const dm = this.isDM();
     const state = this.ctx.getState();
+
+    // 0. Right-click on Room Marker
+    const mk = this.hitTestMarker(wx, wy);
+    if (mk) {
+      if (dm) {
+        const items = [
+          ...(mk.linked_room_id && mk.linked_room_type !== "none"
+            ? [{ label: mk.linked_room_type === "saved_room" ? `Load Room: ${mk.linked_room_name}` : `Toggle Room: ${mk.linked_room_name}`, hint: "Linked", onClick: () => this.triggerMarkerLinkedRoom(mk) }]
+            : []),
+          { label: mk.above_fog ? "Move Under Fog of War" : "Show Above Fog of War", hint: "Fog", onClick: () => this.ctx.sendAction("update_map_marker", { map_id: map.id, marker_id: mk.id, above_fog: !mk.above_fog }) },
+          { label: mk.hidden ? "Reveal Marker to Players" : "Make Marker DM-Only", onClick: () => this.ctx.sendAction("update_map_marker", { map_id: map.id, marker_id: mk.id, hidden: !mk.hidden }) },
+          { label: "Edit Marker", onClick: () => this.openEditMarkerModal(mk) },
+          "---",
+          { label: "Delete Marker", danger: true, onClick: () => this.ctx.sendAction("delete_map_marker", { map_id: map.id, marker_id: mk.id }) },
+        ];
+        this._showContextMenuAt(clientX, clientY, `Marker: ${mk.label}`, items);
+      } else {
+        this._showContextMenuAt(clientX, clientY, mk.label, [
+          { label: "Ping Marker", onClick: () => this.ctx.sendAction("map_ping", { x: mk.x, y: mk.y, map_id: map.id }) },
+        ]);
+      }
+      return;
+    }
 
     // 1. Right-click on Token
     const tok = this.hitTestToken(wx, wy, map);
@@ -704,6 +1200,18 @@ export class BattleMapController {
       return;
     }
 
+    // 2b. Right-click on Annotation (DM)
+    const ann = dm ? this.hitTestAnnotation(wx, wy) : null;
+    if (dm && ann) {
+      this._showContextMenuAt(clientX, clientY, ann.text ? `Note: ${ann.text.slice(0, 24)}` : `Annotation (${ann.kind})`, [
+        { label: ann.above_fog ? "Obstruct Under Fog of War" : "Always Show Over Fog of War", hint: "Fog", onClick: () => this.ctx.sendAction("update_map_annotation", { map_id: map.id, annotation_id: ann.id, above_fog: !ann.above_fog }) },
+        { label: ann.hidden ? "Reveal to Players" : "Make DM-Only", onClick: () => this.ctx.sendAction("update_map_annotation", { map_id: map.id, annotation_id: ann.id, hidden: !ann.hidden }) },
+        "---",
+        { label: "Delete Annotation", danger: true, onClick: () => this.ctx.sendAction("delete_map_annotation", { map_id: map.id, annotation_id: ann.id }) },
+      ]);
+      return;
+    }
+
     // 3. Right-click on Pre-Assigned Room Zone (DM)
     const zone = dm ? this.hitTestZone(wx, wy, map) : null;
     if (dm && zone) {
@@ -713,6 +1221,9 @@ export class BattleMapController {
           hint: "1-Click",
           onClick: () => this.ctx.sendAction("update_map_zone", { map_id: map.id, zone_id: zone.id, revealed: !zone.revealed }),
         },
+        "---",
+        { label: "Place Room Marker Linked Here", onClick: () => this.openAddMarkerModal(wx, wy, "zone", zone.id, zone.name) },
+        { label: "Add Map Annotation Here", onClick: () => this.openAddAnnotationModal(wx, wy) },
         "---",
         { label: "Add Red Enemy Here", onClick: () => this.openAddTokenModal("enemy", wx, wy) },
         { label: "Add Blue Ally Here", onClick: () => this.openAddTokenModal("ally", wx, wy) },
@@ -731,7 +1242,10 @@ export class BattleMapController {
         { label: "Add Blue Ally Here", onClick: () => this.openAddTokenModal("ally", wx, wy) },
         { label: "Place Treasure Chest Here", onClick: () => this.openAddChestModal(wx, wy) },
         "---",
+        { label: "Place Room-Linked Marker Here", onClick: () => this.openAddMarkerModal(wx, wy) },
+        { label: "Add Text Annotation Here", onClick: () => this.openAddAnnotationModal(wx, wy) },
         { label: "Draw Pre-Assigned Room Zone", onClick: () => this.setZoneDrawMode(true) },
+        "---",
         { label: "Ping Location", onClick: () => this.ctx.sendAction("map_ping", { x: wx, y: wy, map_id: map.id }) },
         { label: "Fit Map to Screen", onClick: () => this.fitToScreen() },
       ]);
@@ -775,18 +1289,21 @@ export class BattleMapController {
   renderFogSubbar() {
     const map = this.getActiveMap();
     const dm = this.isDM();
-    const sig = !dm || !map
+    const isPopout = document.body.classList.contains("popout-mode");
+    const sig = !dm || !map || isPopout
       ? "hidden"
       : this.zoneDrawMode
       ? "zone-draw"
+      : this.annotationTool !== "off"
+      ? `ann:${this.annotationTool}:${this.annotationAboveFog}`
       : !map.fog_enabled
       ? "fog-off"
-      : `fog:${map.id}:${this.fogTool}`;
+      : `fog:${map.id}:${this.fogTool}:${this.fogPolyPoints.length}`;
 
     if (sig === this._lastFogBarSig) return;
     this._lastFogBarSig = sig;
 
-    if (!dm || !map) {
+    if (!dm || !map || isPopout) {
       this.fogSubbar.classList.add("hidden");
       this.viewport.classList.remove("fog-painting", "zone-drawing");
       return;
@@ -804,6 +1321,25 @@ export class BattleMapController {
       return;
     }
 
+    if (this.annotationTool !== "off") {
+      this.fogSubbar.classList.remove("hidden");
+      this.viewport.classList.add("fog-painting");
+      const hints = {
+        text: "Click anywhere on the map to place a text annotation",
+        freehand: "Click & drag to draw a freehand annotation",
+        arrow: "Click & drag to draw a directional arrow",
+        box: "Click & drag to draw a highlight callout box",
+      };
+      this.fogSubbar.innerHTML = `
+        <span>Annotation (${esc(this.annotationTool)}):</span>
+        <span style="color:var(--text-secondary);">${esc(hints[this.annotationTool] || "")}</span>
+        <span class="badge">${this.annotationAboveFog ? "Over Fog" : "Under Fog"}</span>
+        <button id="btn-ann-done" class="btn btn-primary btn-xs btn-pill" type="button">Done</button>
+      `;
+      this.fogSubbar.querySelector("#btn-ann-done")?.addEventListener("click", () => this.setAnnotationTool("off"));
+      return;
+    }
+
     if (!map.fog_enabled) {
       this.fogSubbar.classList.add("hidden");
       this.viewport.classList.remove("fog-painting");
@@ -812,29 +1348,45 @@ export class BattleMapController {
 
     this.fogSubbar.classList.remove("hidden");
     this.viewport.classList.toggle("fog-painting", this.fogTool !== "off");
+    const isPoly = this.fogTool === "reveal_poly" || this.fogTool === "hide_poly";
 
     this.fogSubbar.innerHTML = `
-      <strong>Fog:</strong>
-      <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "off" ? "active" : ""}" data-fog-tool="off" data-help="Switch back to dragging tokens without painting Fog of War." type="button">Move Tokens</button>
-      <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "reveal" ? "active" : ""}" data-fog-tool="reveal" data-help="Drag on the map to reveal Fog of War — updates sync smoothly to players when you release the mouse." type="button">Reveal Brush</button>
-      <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "hide" ? "active" : ""}" data-fog-tool="hide" data-help="Drag on the map to re-cover areas in Fog of War — syncs to players when you release the mouse." type="button">Hide Brush</button>
-      <label style="display:inline-flex; align-items:center; gap:5px; color:var(--text-secondary);" data-help="Adjust the Fog of War brush size (radius in map pixels).">
+      <span>Fog:</span>
+      <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "off" ? "active" : ""}" data-fog-tool="off" data-help="Switch back to dragging tokens without editing Fog of War." type="button">Move</button>
+      <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "reveal" ? "active" : ""}" data-fog-tool="reveal" data-help="Freehand feathered brush to reveal fog." type="button">Brush +</button>
+      <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "hide" ? "active" : ""}" data-fog-tool="hide" data-help="Freehand feathered brush to hide areas in fog." type="button">Brush −</button>
+      <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "reveal_box" ? "active" : ""}" data-fog-tool="reveal_box" data-help="Drag a rectangle to reveal a room cleanly." type="button">Box +</button>
+      <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "hide_box" ? "active" : ""}" data-fog-tool="hide_box" data-help="Drag a rectangle to cover an area in fog." type="button">Box −</button>
+      <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "reveal_poly" ? "active" : ""}" data-fog-tool="reveal_poly" data-help="Click corners of any angled room, then double-click or click Finish to reveal." type="button">Poly +</button>
+      <button class="btn btn-xs btn-pill btn-toggle ${this.fogTool === "reveal_circle" ? "active" : ""}" data-fog-tool="reveal_circle" data-help="Click center and drag outward to reveal a circular radius." type="button">Circle +</button>
+      ${
+        isPoly && this.fogPolyPoints.length > 0
+          ? `<button id="btn-fog-poly-ok" class="btn btn-primary btn-xs btn-pill" type="button" ${this.fogPolyPoints.length < 3 ? "disabled" : ""}>Finish (${this.fogPolyPoints.length})</button>
+             <button id="btn-fog-poly-no" class="btn btn-ghost btn-xs btn-pill" type="button">Cancel</button>`
+          : ""
+      }
+      <label style="display:inline-flex; align-items:center; gap:4px; color:var(--text-secondary);" data-help="Adjust the Fog of War brush size.">
         <span>Size</span>
-        <input id="fog-brush-range" type="range" min="30" max="220" value="${this.fogBrushRadius}" style="width:68px;" />
-        <span id="fog-size-val" class="mono" style="min-width:26px; font-size:11px; color:var(--text-muted);">${this.fogBrushRadius}</span>
+        <input id="fog-brush-range" type="range" min="30" max="220" value="${this.fogBrushRadius}" style="width:58px;" />
+        <span id="fog-size-val" class="mono" style="min-width:24px; font-size:11px; color:var(--text-muted);">${this.fogBrushRadius}</span>
       </label>
-      <label style="display:inline-flex; align-items:center; gap:5px; color:var(--text-secondary);" data-help="Soften the edges of the Fog of War brush (0% = hard crisp edge, 100% = wide soft cloud fade).">
+      <label style="display:inline-flex; align-items:center; gap:4px; color:var(--text-secondary);" data-help="Soften the edges of Fog edits (0% = crisp edge, 100% = wide soft fade).">
         <span>Feather</span>
-        <input id="fog-feather-range" type="range" min="0" max="100" value="${this.fogBrushFeather}" style="width:68px;" />
+        <input id="fog-feather-range" type="range" min="0" max="100" value="${this.fogBrushFeather}" style="width:58px;" />
         <span id="fog-feather-val" class="mono" style="min-width:28px; font-size:11px; color:var(--text-muted);">${this.fogBrushFeather}%</span>
       </label>
-      <button id="btn-fog-reveal-all" class="btn btn-xs btn-pill" data-help="Reveal the entire battle map to all players immediately." type="button">Reveal All</button>
-      <button id="btn-fog-cover-all" class="btn btn-xs btn-pill" data-help="Cover the entire battle map in dark grey fog for players." type="button">Cover All</button>
-      <button id="btn-fog-undo" class="btn btn-xs btn-pill" data-help="Undo the most recent Fog of War brushstroke." type="button">Undo</button>
+      <button id="btn-fog-undo" class="btn btn-xs btn-pill" data-help="Undo the most recent Fog of War edit." type="button">Undo</button>
+      <button id="btn-fog-open-studio" class="btn btn-xs btn-pill" data-help="Open the full Fog of War, Texture, Markers & Annotations panel." type="button">Studio</button>
     `;
 
     this.fogSubbar.querySelectorAll("[data-fog-tool]").forEach((btn) => {
-      btn.addEventListener("click", () => { this.fogTool = btn.dataset.fogTool; this.renderFogSubbar(); });
+      btn.addEventListener("click", () => this.setFogTool(btn.dataset.fogTool));
+    });
+    this.fogSubbar.querySelector("#btn-fog-poly-ok")?.addEventListener("click", () => this.commitFogPolygon());
+    this.fogSubbar.querySelector("#btn-fog-poly-no")?.addEventListener("click", () => {
+      this.fogPolyPoints = [];
+      this._lastFogBarSig = "";
+      this.renderFogSubbar();
     });
     this.fogSubbar.querySelector("#fog-brush-range")?.addEventListener("input", (e) => {
       this.fogBrushRadius = Number(e.target.value);
@@ -846,9 +1398,8 @@ export class BattleMapController {
       const lbl = this.fogSubbar.querySelector("#fog-feather-val");
       if (lbl) lbl.textContent = `${this.fogBrushFeather}%`;
     });
-    this.fogSubbar.querySelector("#btn-fog-reveal-all")?.addEventListener("click", () => this.ctx.sendAction("fog_stroke", { map_id: map.id, op: "reveal_all" }));
-    this.fogSubbar.querySelector("#btn-fog-cover-all")?.addEventListener("click", () => this.ctx.sendAction("fog_stroke", { map_id: map.id, op: "cover_all" }));
     this.fogSubbar.querySelector("#btn-fog-undo")?.addEventListener("click", () => this.ctx.sendAction("fog_stroke", { map_id: map.id, op: "undo" }));
+    this.fogSubbar.querySelector("#btn-fog-open-studio")?.addEventListener("click", () => this.ctx.openPanel("fog"));
   }
 
   renderQuickbar() {
@@ -1611,11 +2162,81 @@ export class BattleMapController {
       g.restore();
     }
 
-    // Freehand Fog of War Layer
+    // Pass 1: Under-Fog Markers & Annotations (obstructed by Fog of War!)
+    this._drawAnnotationsLayer(g, false, dm);
+    this._drawMarkersLayer(g, false, dm);
+
+    // Freehand Fog of War Layer (procedurally textured dark grey!)
     if (map.fog_enabled) this._renderFogLayer(g, map, dm);
 
-    // Fog Brush Cursor (shows soft feather inner core + outer fade boundary!)
-    if (dm && map.fog_enabled && this.fogTool !== "off" && this.hoverWorld) {
+    // Pass 2: Above-Fog Markers & Annotations (always visible even on top of Fog of War!)
+    this._drawAnnotationsLayer(g, true, dm);
+    this._drawMarkersLayer(g, true, dm);
+
+    // Live Annotation Drawing Preview
+    if (this.drawingAnnotation) {
+      this._drawSingleAnnotation(g, this.drawingAnnotation, true);
+    }
+
+    // Live Fog Box / Circle / Polygon Previews
+    if (dm && map.fog_enabled) {
+      if (this.drawingFogBox) {
+        const x = Math.min(this.drawingFogBox.startX, this.drawingFogBox.curX);
+        const y = Math.min(this.drawingFogBox.startY, this.drawingFogBox.curY);
+        const w = Math.abs(this.drawingFogBox.curX - this.drawingFogBox.startX);
+        const h = Math.abs(this.drawingFogBox.curY - this.drawingFogBox.startY);
+        const isHide = this.drawingFogBox.mode === "hide";
+        g.save();
+        g.fillStyle = isHide ? "rgba(239,68,68,0.16)" : "rgba(255,255,255,0.16)";
+        g.fillRect(x, y, w, h);
+        g.strokeStyle = isHide ? "#ef4444" : "#ffffff";
+        g.lineWidth = 2 / this.zoom;
+        g.setLineDash([7 / this.zoom, 4 / this.zoom]);
+        g.strokeRect(x, y, w, h);
+        g.restore();
+      }
+      if (this.drawingFogCircle) {
+        const isHide = this.drawingFogCircle.mode === "hide";
+        g.save();
+        g.beginPath();
+        g.arc(this.drawingFogCircle.cx, this.drawingFogCircle.cy, this.drawingFogCircle.r, 0, Math.PI * 2);
+        g.fillStyle = isHide ? "rgba(239,68,68,0.14)" : "rgba(255,255,255,0.14)";
+        g.fill();
+        g.strokeStyle = isHide ? "#ef4444" : "#ffffff";
+        g.lineWidth = 2 / this.zoom;
+        g.setLineDash([7 / this.zoom, 4 / this.zoom]);
+        g.stroke();
+        g.restore();
+      }
+      if (this.fogPolyPoints.length > 0) {
+        const isHide = this.fogTool === "hide_poly";
+        g.save();
+        g.beginPath();
+        g.moveTo(this.fogPolyPoints[0][0], this.fogPolyPoints[0][1]);
+        for (let i = 1; i < this.fogPolyPoints.length; i++) {
+          g.lineTo(this.fogPolyPoints[i][0], this.fogPolyPoints[i][1]);
+        }
+        if (this.hoverWorld) g.lineTo(this.hoverWorld.x, this.hoverWorld.y);
+        g.fillStyle = isHide ? "rgba(239,68,68,0.14)" : "rgba(255,255,255,0.14)";
+        if (this.fogPolyPoints.length >= 2) g.fill();
+        g.strokeStyle = isHide ? "#ef4444" : "#ffffff";
+        g.lineWidth = 2 / this.zoom;
+        g.setLineDash([6 / this.zoom, 4 / this.zoom]);
+        g.stroke();
+        g.setLineDash([]);
+        for (let i = 0; i < this.fogPolyPoints.length; i++) {
+          const [px, py] = this.fogPolyPoints[i];
+          g.beginPath();
+          g.arc(px, py, (i === 0 ? 6.5 : 4.5) / Math.max(0.5, this.zoom), 0, Math.PI * 2);
+          g.fillStyle = i === 0 ? "#22c55e" : "#ffffff";
+          g.fill();
+        }
+        g.restore();
+      }
+    }
+
+    // Fog Brush Cursor (shows soft feather inner core + outer fade boundary for Brush tools!)
+    if (dm && map.fog_enabled && (this.fogTool === "reveal" || this.fogTool === "hide") && this.hoverWorld) {
       const featherFrac = Math.max(0, Math.min(1, (this.fogBrushFeather || 0) / 100));
       g.save();
       g.beginPath();
@@ -1666,6 +2287,380 @@ export class BattleMapController {
     g.restore();
   }
 
+  _markerGlyph(icon) {
+    const glyphs = {
+      door: "🚪",
+      pin: "📍",
+      stairs: "🪜",
+      skull: "💀",
+      star: "★",
+      chest: "✦",
+      tavern: "🍺",
+      magic: "✧",
+    };
+    return glyphs[icon] || "📍";
+  }
+
+  _drawMarkersLayer(g, aboveFogPass, isDM) {
+    const markers = this.getMapMarkers();
+    for (const mk of markers) {
+      if (Boolean(mk.above_fog) !== Boolean(aboveFogPass)) continue;
+      const mx = this.draggingMarker && this.draggingMarker.markerId === mk.id ? this.draggingMarker.curX : mk.x;
+      const my = this.draggingMarker && this.draggingMarker.markerId === mk.id ? this.draggingMarker.curY : mk.y;
+      const r = 15;
+      g.save();
+      if (mk.hidden && isDM) g.globalAlpha = 0.55;
+
+      // Drop shadow
+      g.fillStyle = "rgba(0,0,0,0.45)";
+      g.beginPath();
+      g.arc(mx, my + 2.5, r, 0, Math.PI * 2);
+      g.fill();
+
+      // Teardrop / circular pin badge
+      g.beginPath();
+      g.arc(mx, my, r, 0, Math.PI * 2);
+      g.fillStyle = mk.color || "#f59e0b";
+      g.fill();
+      g.lineWidth = 2.2;
+      g.strokeStyle = "#ffffff";
+      g.stroke();
+
+      // Glyph
+      g.fillStyle = "#111216";
+      g.font = '400 13px "Google Sans", "Plus Jakarta Sans", sans-serif';
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText(this._markerGlyph(mk.icon), mx, my + 0.5);
+
+      // Label pill
+      const fs = Math.max(10.5, Math.round(11.5 / Math.max(0.75, this.zoom)));
+      g.font = `400 ${fs}px "Google Sans", "Plus Jakarta Sans", sans-serif`;
+      const lbl = mk.linked_room_name && mk.linked_room_name !== mk.label ? `${mk.label} → ${mk.linked_room_name}` : mk.label;
+      const lw = g.measureText(lbl).width + 12;
+      const lh = fs + 6;
+      g.fillStyle = "rgba(17, 18, 22, 0.88)";
+      g.beginPath();
+      g.roundRect(mx - lw / 2, my + r + 4, lw, lh, 6);
+      g.fill();
+      g.strokeStyle = mk.color || "#f59e0b";
+      g.lineWidth = 1;
+      g.stroke();
+      g.fillStyle = "#f4f5f7";
+      g.fillText(lbl, mx, my + r + 4 + lh / 2 + 0.5);
+      g.restore();
+    }
+  }
+
+  _drawAnnotationsLayer(g, aboveFogPass, isDM) {
+    const anns = this.getMapAnnotations();
+    for (const a of anns) {
+      if (Boolean(a.above_fog) !== Boolean(aboveFogPass)) continue;
+      this._drawSingleAnnotation(g, a, false, isDM);
+    }
+  }
+
+  _drawSingleAnnotation(g, a, isPreview = false, isDM = true) {
+    g.save();
+    if (a.hidden && isDM) g.globalAlpha = 0.52;
+    else if (isPreview) g.globalAlpha = 0.82;
+    const col = a.color || "#f8fafc";
+
+    if (a.kind === "text") {
+      const ax = this.draggingAnnotation && this.draggingAnnotation.annotationId === a.id ? this.draggingAnnotation.curX : a.x;
+      const ay = this.draggingAnnotation && this.draggingAnnotation.annotationId === a.id ? this.draggingAnnotation.curY : a.y;
+      const fs = Math.max(11, Number(a.font_size || 14));
+      g.font = `400 ${fs}px "Google Sans", "Plus Jakarta Sans", sans-serif`;
+      const text = a.text || "Note";
+      const tw = g.measureText(text).width + 16;
+      const th = fs + 10;
+      g.fillStyle = "rgba(17, 18, 22, 0.84)";
+      g.beginPath();
+      g.roundRect(ax - tw / 2, ay - th / 2, tw, th, 7);
+      g.fill();
+      g.strokeStyle = col;
+      g.lineWidth = 1.4;
+      g.stroke();
+      g.fillStyle = col;
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText(text, ax, ay + 0.5);
+    } else if (a.kind === "freehand" && Array.isArray(a.points) && a.points.length >= 2) {
+      g.strokeStyle = col;
+      g.lineWidth = 3.2;
+      g.lineCap = "round";
+      g.lineJoin = "round";
+      g.beginPath();
+      g.moveTo(a.points[0][0], a.points[0][1]);
+      for (let i = 1; i < a.points.length; i++) g.lineTo(a.points[i][0], a.points[i][1]);
+      g.stroke();
+    } else if (a.kind === "arrow" && Array.isArray(a.points) && a.points.length >= 2) {
+      const [x1, y1] = a.points[0];
+      const [x2, y2] = a.points[1];
+      const ang = Math.atan2(y2 - y1, x2 - x1);
+      const head = 14;
+      g.strokeStyle = col;
+      g.fillStyle = col;
+      g.lineWidth = 3;
+      g.lineCap = "round";
+      g.beginPath();
+      g.moveTo(x1, y1);
+      g.lineTo(x2, y2);
+      g.stroke();
+      g.beginPath();
+      g.moveTo(x2, y2);
+      g.lineTo(x2 - head * Math.cos(ang - 0.45), y2 - head * Math.sin(ang - 0.45));
+      g.lineTo(x2 - head * Math.cos(ang + 0.45), y2 - head * Math.sin(ang + 0.45));
+      g.closePath();
+      g.fill();
+    } else if (a.kind === "box") {
+      const x = isPreview ? Math.min(a.startX, a.curX) : a.x;
+      const y = isPreview ? Math.min(a.startY, a.curY) : a.y;
+      const w = isPreview ? Math.abs(a.curX - a.startX) : a.w;
+      const h = isPreview ? Math.abs(a.curY - a.startY) : a.h;
+      g.strokeStyle = col;
+      g.lineWidth = 2.4;
+      g.setLineDash([7, 5]);
+      g.strokeRect(x, y, w, h);
+      g.setLineDash([]);
+    }
+    g.restore();
+  }
+
+  // --- Room-Linked Marker & Map Annotation Modals ---
+
+  async triggerMarkerLinkedRoom(mk) {
+    const map = this.getActiveMap();
+    if (!map || !mk) return;
+    if (mk.linked_room_type === "zone" && mk.linked_room_id) {
+      const z = (map.zones || []).find((zn) => zn.id === mk.linked_room_id);
+      if (!z) {
+        this.ctx.showToast("Linked room zone no longer exists on this map.", "warning");
+        return;
+      }
+      await this.ctx.sendAction("update_map_zone", { map_id: map.id, zone_id: z.id, revealed: !z.revealed });
+      this.ctx.showToast(`${z.revealed ? "Closed" : "Opened"} room "${z.name}" for everyone!`, "success");
+    } else if (mk.linked_room_type === "saved_room" && mk.linked_room_id) {
+      const res = await this.ctx.sendAction("load_room", { room_id: mk.linked_room_id });
+      if (res?.ok) this.ctx.showToast(`Loaded saved room "${mk.linked_room_name}" to table!`, "success");
+      else this.ctx.showToast(res?.error || "Could not load linked room.", "error");
+    }
+  }
+
+  openMarkerQuickModal(mk) {
+    const dm = this.isDM();
+    const map = this.getActiveMap();
+    if (!map) return;
+    const linkedZone = mk.linked_room_type === "zone" ? (map.zones || []).find((z) => z.id === mk.linked_room_id) : null;
+    const roomBtnLabel =
+      mk.linked_room_type === "saved_room"
+        ? `Load Saved Room: ${mk.linked_room_name}`
+        : linkedZone
+        ? linkedZone.revealed
+          ? `Close Room: ${linkedZone.name}`
+          : `Open Room for Everyone: ${linkedZone.name}`
+        : null;
+
+    this.ctx.openModal(
+      `${this._markerGlyph(mk.icon)} ${mk.label}`,
+      `<div class="form-stack">
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <span class="badge">${mk.above_fog ? "Visible Above Fog" : "Obstructed Under Fog"}</span>
+          ${mk.linked_room_name ? `<span class="badge">Linked: ${esc(mk.linked_room_name)}</span>` : ""}
+          ${dm && mk.hidden ? `<span class="badge badge-warning">DM Only</span>` : ""}
+        </div>
+        ${dm && mk.notes ? `<div class="panel-card" style="font-size:12.5px; color:var(--text-secondary);">${esc(mk.notes)}</div>` : ""}
+        ${
+          dm
+            ? `<div style="display:flex; gap:6px; flex-wrap:wrap;">
+                 ${roomBtnLabel ? `<button id="btn-mk-go-room" class="btn btn-primary btn-sm" type="button" style="flex:1;">${esc(roomBtnLabel)}</button>` : ""}
+                 <button id="btn-mk-toggle-fog" class="btn btn-sm" type="button">${mk.above_fog ? "Move Under Fog" : "Show Above Fog"}</button>
+                 <button id="btn-mk-open-edit" class="btn btn-sm" type="button">Edit</button>
+                 <button id="btn-mk-del-now" class="btn btn-danger-ghost btn-sm" type="button">Delete</button>
+               </div>`
+            : `<div style="font-size:12px; color:var(--text-secondary);">Map waypoint placed by the Dungeon Master.</div>`
+        }
+      </div>`,
+      (root) => {
+        root.querySelector("#btn-mk-go-room")?.addEventListener("click", async () => {
+          await this.triggerMarkerLinkedRoom(mk);
+          this.ctx.closeModal();
+        });
+        root.querySelector("#btn-mk-toggle-fog")?.addEventListener("click", async () => {
+          await this.ctx.sendAction("update_map_marker", { map_id: map.id, marker_id: mk.id, above_fog: !mk.above_fog });
+          this.ctx.closeModal();
+        });
+        root.querySelector("#btn-mk-open-edit")?.addEventListener("click", () => {
+          this.openEditMarkerModal(mk);
+        });
+        root.querySelector("#btn-mk-del-now")?.addEventListener("click", async () => {
+          await this.ctx.sendAction("delete_map_marker", { map_id: map.id, marker_id: mk.id });
+          this.ctx.closeModal();
+        });
+      }
+    );
+  }
+
+  openAddMarkerModal(atX = null, atY = null, presetType = "none", presetId = "", presetName = "") {
+    this._openMarkerFormModal(null, atX, atY, presetType, presetId, presetName);
+  }
+
+  openEditMarkerModal(mk) {
+    this._openMarkerFormModal(mk, mk.x, mk.y, mk.linked_room_type, mk.linked_room_id, mk.linked_room_name);
+  }
+
+  _openMarkerFormModal(existing, atX, atY, presetType, presetId, presetName) {
+    const map = this.getActiveMap();
+    const state = this.ctx.getState();
+    if (!map || !state) return;
+
+    const zones = map.zones || [];
+    const savedRooms = state.saved_rooms || [];
+    const curVal = existing
+      ? existing.linked_room_type !== "none" && existing.linked_room_id
+        ? `${existing.linked_room_type}:${existing.linked_room_id}`
+        : ""
+      : presetType !== "none" && presetId
+      ? `${presetType}:${presetId}`
+      : "";
+
+    const linkOpts = [
+      `<option value="">No linked room (standalone map pin)</option>`,
+      ...(zones.length
+        ? [`<optgroup label="Room Zones on this Map">${zones.map((z) => `<option value="zone:${esc(z.id)}" ${curVal === `zone:${z.id}` ? "selected" : ""}>Zone: ${esc(z.name)}</option>`).join("")}</optgroup>`]
+        : []),
+      ...(savedRooms.length
+        ? [`<optgroup label="Saved Room Presets">${savedRooms.map((r) => `<option value="saved_room:${esc(r.id)}" ${curVal === `saved_room:${r.id}` ? "selected" : ""}>Saved Room: ${esc(r.name)}</option>`).join("")}</optgroup>`]
+        : []),
+    ].join("");
+
+    const iconOpts = [
+      ["door", "Door / Entrance"],
+      ["pin", "Location Pin"],
+      ["stairs", "Stairs / Level"],
+      ["skull", "Danger / Boss"],
+      ["star", "Objective / Quest"],
+      ["chest", "Treasure / Vault"],
+      ["tavern", "Tavern / Camp"],
+      ["magic", "Arcane / Portal"],
+    ]
+      .map(([k, l]) => `<option value="${k}" ${(existing?.icon || "door") === k ? "selected" : ""}>${this._markerGlyph(k)} ${l}</option>`)
+      .join("");
+
+    this.ctx.openModal(
+      existing ? "Edit Room Marker" : "Place Room-Linked Map Marker",
+      `<form id="mk-form" class="form-stack">
+        <div class="form-row">
+          <div><label class="field-label">Marker Label</label><input id="mk-label" class="input" style="width:100%;" placeholder="e.g. Secret Vault Door" value="${esc(existing?.label || presetName || "")}" required autofocus /></div>
+          <div><label class="field-label">Icon</label><select id="mk-icon" class="select" style="width:100%;">${iconOpts}</select></div>
+        </div>
+        <div class="form-row">
+          <div><label class="field-label">Link to Room (Optional)</label><select id="mk-link" class="select" style="width:100%;">${linkOpts}</select></div>
+          <div><label class="field-label">Pin Color</label><input id="mk-color" type="color" class="input" style="width:100%; height:36px; padding:3px;" value="${esc(existing?.color || "#f59e0b")}" /></div>
+        </div>
+        <label class="switch" data-help="When enabled, this marker renders ON TOP of Fog of War so players can still see the pin through the fog.">
+          <input id="mk-above-fog" type="checkbox" ${(existing ? existing.above_fog : true) ? "checked" : ""} />
+          <span>Appear on top of Fog of War (not obstructed by fog)</span>
+        </label>
+        <label class="switch">
+          <input id="mk-hidden" type="checkbox" ${existing?.hidden ? "checked" : ""} />
+          <span>DM Only (hide marker completely from players)</span>
+        </label>
+        <div><label class="field-label">DM Notes</label><textarea id="mk-notes" class="textarea" rows="2" placeholder="Trap DC, key location, read-aloud description...">${esc(existing?.notes || "")}</textarea></div>
+        <div style="display:flex; justify-content:flex-end; gap:8px;">
+          <button type="button" class="btn" id="modal-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary">${existing ? "Save Marker" : "Place Marker"}</button>
+        </div>
+      </form>`,
+      (root) => {
+        root.querySelector("#modal-cancel").addEventListener("click", () => this.ctx.closeModal());
+        root.querySelector("#mk-form").addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const linkRaw = root.querySelector("#mk-link").value;
+          let linked_room_type = "none";
+          let linked_room_id = null;
+          let linked_room_name = "";
+          if (linkRaw.includes(":")) {
+            const [t, id] = linkRaw.split(":");
+            linked_room_type = t;
+            linked_room_id = id;
+            if (t === "zone") linked_room_name = zones.find((z) => z.id === id)?.name || "";
+            if (t === "saved_room") linked_room_name = savedRooms.find((r) => r.id === id)?.name || "";
+          }
+          const rect = this.viewport.getBoundingClientRect();
+          const x = atX ?? (rect.width / 2 - this.panX) / this.zoom;
+          const y = atY ?? (rect.height / 2 - this.panY) / this.zoom;
+          const payload = {
+            map_id: map.id,
+            label: root.querySelector("#mk-label").value.trim() || linked_room_name || "Marker",
+            icon: root.querySelector("#mk-icon").value,
+            color: root.querySelector("#mk-color").value,
+            linked_room_type,
+            linked_room_id,
+            linked_room_name,
+            above_fog: root.querySelector("#mk-above-fog").checked,
+            hidden: root.querySelector("#mk-hidden").checked,
+            notes: root.querySelector("#mk-notes").value.trim(),
+          };
+          if (existing) {
+            await this.ctx.sendAction("update_map_marker", { ...payload, marker_id: existing.id });
+          } else {
+            await this.ctx.sendAction("add_map_marker", { ...payload, x: Math.round(x), y: Math.round(y) });
+          }
+          this.ctx.closeModal();
+        });
+      }
+    );
+  }
+
+  openAddAnnotationModal(atX = null, atY = null) {
+    const map = this.getActiveMap();
+    if (!map) return;
+    this.ctx.openModal(
+      "Add Map Annotation",
+      `<form id="ann-form" class="form-stack">
+        <div><label class="field-label">Annotation Text</label><input id="ann-text" class="input" style="width:100%;" placeholder="e.g. Slippery Ice (DC 12 DEX), Ambush Point..." required autofocus /></div>
+        <div class="form-row">
+          <div><label class="field-label">Text Color</label><input id="ann-color" type="color" class="input" style="width:100%; height:36px; padding:3px;" value="${esc(this.annotationColor || "#f8fafc")}" /></div>
+          <div><label class="field-label">Font Size (px)</label><input id="ann-size" type="number" min="10" max="30" class="input mono" style="width:100%;" value="14" /></div>
+        </div>
+        <label class="switch" data-help="Toggle whether this annotation stays visible on top of Fog of War or is obstructed until fog is revealed.">
+          <input id="ann-above-fog" type="checkbox" ${this.annotationAboveFog ? "checked" : ""} />
+          <span>Always visible even with Fog of War (unchecked = obstructed by fog)</span>
+        </label>
+        <label class="switch">
+          <input id="ann-hidden" type="checkbox" />
+          <span>DM Only (hide annotation from players)</span>
+        </label>
+        <div style="display:flex; justify-content:flex-end; gap:8px;">
+          <button type="button" class="btn" id="modal-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary">Place Annotation</button>
+        </div>
+      </form>`,
+      (root) => {
+        root.querySelector("#modal-cancel").addEventListener("click", () => this.ctx.closeModal());
+        root.querySelector("#ann-form").addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const rect = this.viewport.getBoundingClientRect();
+          const x = atX ?? (rect.width / 2 - this.panX) / this.zoom;
+          const y = atY ?? (rect.height / 2 - this.panY) / this.zoom;
+          await this.ctx.sendAction("add_map_annotation", {
+            map_id: map.id,
+            kind: "text",
+            text: root.querySelector("#ann-text").value.trim(),
+            color: root.querySelector("#ann-color").value,
+            font_size: Number(root.querySelector("#ann-size").value || 14),
+            above_fog: root.querySelector("#ann-above-fog").checked,
+            hidden: root.querySelector("#ann-hidden").checked,
+            x: Math.round(x),
+            y: Math.round(y),
+          });
+          this.ctx.closeModal();
+        });
+      }
+    );
+  }
+
   _renderExplorationMask(g, map, zones, isDM) {
     const scale = 0.5;
     const fw = Math.max(1, Math.round(map.width * scale));
@@ -1675,9 +2670,10 @@ export class BattleMapController {
       this.zoneMaskCanvas.height = fh;
     }
     const mg = this.zoneMaskCtx;
+    const texOp = this.localFogTextureOverride ?? (map.fog_texture_opacity ?? 0.65);
     mg.save();
     mg.clearRect(0, 0, fw, fh);
-    mg.fillStyle = "#343740";
+    mg.fillStyle = this._getFogFillStyle(mg, texOp);
     mg.fillRect(0, 0, fw, fh);
     mg.globalCompositeOperation = "destination-out";
     for (const z of zones) {
@@ -1688,22 +2684,22 @@ export class BattleMapController {
     mg.restore();
 
     g.save();
-    g.globalAlpha = isDM ? 0.56 : 1.0;
+    g.globalAlpha = isDM ? (this.dmFogOpacity ?? 0.56) : 1.0;
     g.drawImage(this.zoneMaskCanvas, 0, 0, map.width, map.height);
     g.restore();
   }
 
-  _drawFogStroke(fg, s, scale) {
-    const fogFill = "#343740";
+  _drawFogStroke(fg, s, scale, fogFillStyle = "#343740") {
     const r = Math.max(4, (s.r || 85) * scale);
     const featherPct = Math.max(0, Math.min(100, Number(s.feather || 0)));
-    const blurPx = featherPct > 0 ? Math.max(1, r * 0.55 * (featherPct / 100)) : 0;
+    const baseFeatherRef = s.shape === "rect" || s.shape === "polygon" ? 42 : r;
+    const blurPx = featherPct > 0 ? Math.max(1, baseFeatherRef * 0.55 * (featherPct / 100)) : 0;
     const coreR = blurPx > 0 ? Math.max(2, r - blurPx * 0.65) : r;
 
     fg.save();
     fg.globalCompositeOperation = s.mode === "reveal" ? "destination-out" : "source-over";
-    fg.fillStyle = fogFill;
-    fg.strokeStyle = fogFill;
+    fg.fillStyle = fogFillStyle;
+    fg.strokeStyle = fogFillStyle;
     if (blurPx > 0 && "filter" in fg) {
       fg.filter = `blur(${blurPx.toFixed(1)}px)`;
     }
@@ -1724,6 +2720,14 @@ export class BattleMapController {
         }
         fg.stroke();
       }
+    } else if (s.shape === "polygon" && Array.isArray(s.points) && s.points.length >= 3) {
+      fg.beginPath();
+      fg.moveTo(s.points[0][0] * scale, s.points[0][1] * scale);
+      for (let i = 1; i < s.points.length; i++) {
+        fg.lineTo(s.points[i][0] * scale, s.points[i][1] * scale);
+      }
+      fg.closePath();
+      fg.fill();
     } else {
       fg.beginPath();
       if (s.shape === "rect") fg.rect(s.x * scale, s.y * scale, s.w * scale, s.h * scale);
@@ -1742,10 +2746,11 @@ export class BattleMapController {
     const strokes = map.fog_strokes || [];
     const pend = this.pendingFogStroke && this.pendingFogStroke.map_id === map.id ? this.pendingFogStroke : null;
     const lastS = strokes[strokes.length - 1];
-    const baseSig = `${map.id}|${fw}x${fh}|${map.fog_default_hidden !== false}|${strokes.length}|${lastS ? `${lastS.mode}:${lastS.shape}:${lastS.feather || 0}:${lastS.x || 0}:${(lastS.points || []).length}` : ""}`;
+    const texOp = this.localFogTextureOverride ?? (map.fog_texture_opacity ?? 0.65);
+    const baseSig = `${map.id}|${fw}x${fh}|${map.fog_default_hidden !== false}|t${Math.round(texOp * 100)}|${strokes.length}|${lastS ? `${lastS.mode}:${lastS.shape}:${lastS.feather || 0}:${lastS.x || 0}:${(lastS.points || []).length}` : ""}`;
     const fogSig = `${baseSig}|${pend ? `${pend.feather || 0}:${pend.points.length}` : "0"}`;
 
-    // Rebuild cached base canvas only when committed strokes change
+    // Rebuild cached base canvas only when committed strokes or texture intensity change
     if (baseSig !== this._lastFogBaseSig || this.fogBaseCanvas.width !== fw || this.fogBaseCanvas.height !== fh) {
       this._lastFogBaseSig = baseSig;
       if (this.fogBaseCanvas.width !== fw || this.fogBaseCanvas.height !== fh) {
@@ -1753,14 +2758,15 @@ export class BattleMapController {
         this.fogBaseCanvas.height = fh;
       }
       const bg = this.fogBaseCtx;
+      const fillPat = this._getFogFillStyle(bg, texOp);
       bg.save();
       bg.clearRect(0, 0, fw, fh);
       if (map.fog_default_hidden !== false) {
-        bg.fillStyle = "#343740";
+        bg.fillStyle = fillPat;
         bg.fillRect(0, 0, fw, fh);
       }
       for (const s of strokes) {
-        this._drawFogStroke(bg, s, scale);
+        this._drawFogStroke(bg, s, scale, fillPat);
       }
       bg.restore();
     }
@@ -1773,17 +2779,18 @@ export class BattleMapController {
         this.fogCanvas.height = fh;
       }
       const fg = this.fogCtx;
+      const fillPat = this._getFogFillStyle(fg, texOp);
       fg.save();
       fg.clearRect(0, 0, fw, fh);
       fg.drawImage(this.fogBaseCanvas, 0, 0);
       if (pend) {
-        this._drawFogStroke(fg, pend, scale);
+        this._drawFogStroke(fg, pend, scale, fillPat);
       }
       fg.restore();
     }
 
     g.save();
-    g.globalAlpha = isDM ? 0.56 : 1.0;
+    g.globalAlpha = isDM ? (this.dmFogOpacity ?? 0.56) : 1.0;
     g.drawImage(this.fogCanvas, 0, 0, map.width, map.height);
     g.restore();
   }
