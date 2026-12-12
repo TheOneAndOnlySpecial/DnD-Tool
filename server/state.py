@@ -448,28 +448,51 @@ class CampaignManager:
         active_map_id = self.state["active_map_id"]
         active_map = self.find_map(active_map_id) if map_visible else None
 
-        if map_visible and active_map:
-            m_copy = copy.deepcopy(active_map)
-            # Only expose revealed room zones to players (unopened rooms stay secret!)
-            if m_copy.get("zones"):
-                m_copy["zones"] = [
+        def _filter_map_for_player(src: dict[str, Any]) -> dict[str, Any]:
+            mc = copy.deepcopy(src)
+            if mc.get("zones"):
+                mc["zones"] = [
                     {k: v for k, v in z.items() if k != "notes"}
-                    for z in m_copy["zones"]
+                    for z in mc["zones"]
                     if z.get("revealed")
                 ]
-            # Filter markers (strip hidden DM-only markers and private DM notes)
-            m_copy["markers"] = [
+            mc["markers"] = [
                 {k: v for k, v in mk.items() if k != "notes"}
-                for mk in (m_copy.get("markers") or [])
+                for mk in (mc.get("markers") or [])
                 if not mk.get("hidden")
             ]
-            # Filter annotations (strip hidden DM-only annotations)
-            m_copy["annotations"] = [
+            mc["annotations"] = [
                 ann
-                for ann in (m_copy.get("annotations") or [])
+                for ann in (mc.get("annotations") or [])
                 if not ann.get("hidden")
             ]
-            maps_out = [m_copy]
+            # Filter portals (interaction boxes, doors, hidden doors)
+            filtered_portals = []
+            for prt in (mc.get("portals") or []):
+                if prt.get("hidden"):
+                    continue
+                if prt.get("kind") == "hidden_door" and not prt.get("opened") and not prt.get("discovered") and not prt.get("clue_visible", True):
+                    continue
+                pc = {k: v for k, v in prt.items() if k != "notes"}
+                if pc.get("kind") == "hidden_door" and not pc.get("opened") and not pc.get("discovered"):
+                    pc["label"] = "Suspicious Wall (?)"
+                filtered_portals.append(pc)
+            mc["portals"] = filtered_portals
+            # Filter decorations (hide DM-only traps/props)
+            mc["decorations"] = [
+                dec
+                for dec in (mc.get("decorations") or [])
+                if not dec.get("hidden")
+            ]
+            return mc
+
+        if map_visible and active_map:
+            maps_out = [_filter_map_for_player(active_map)]
+            parent_id = active_map.get("parent_map_id")
+            if parent_id and bool(settings.get("allow_player_big_map_view", True)):
+                parent_map = self.find_map(parent_id)
+                if parent_map and parent_map["id"] != active_map["id"]:
+                    maps_out.append(_filter_map_for_player(parent_map))
         else:
             maps_out = []
 
@@ -982,6 +1005,10 @@ class CampaignManager:
                     return {"ok": False, "error": "Map not found."}
                 allowed_fields = (
                     "name",
+                    "map_kind",
+                    "parent_map_id",
+                    "width",
+                    "height",
                     "grid_enabled",
                     "grid_size",
                     "grid_offset_x",
@@ -997,8 +1024,277 @@ class CampaignManager:
                     if f in payload:
                         if f == "fog_texture_opacity":
                             m[f] = max(0.0, min(1.0, round(float(payload[f]), 2)))
+                        elif f in ("width", "height"):
+                            m[f] = max(320, min(6000, int(payload[f])))
+                        elif f == "map_kind":
+                            m[f] = "room" if payload[f] == "room" else "world"
                         else:
                             m[f] = payload[f]
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "create_blank_room":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can create rooms."}
+                room_id = new_id("room")
+                name = str(payload.get("name") or "New Room").strip()[:80] or "New Room"
+                parent_id = payload.get("parent_map_id") or None
+                bg_choice = str(payload.get("image_url") or "/static/assets/default-dungeon-map.png")
+                if not (bg_choice.startswith("/static/") or bg_choice.startswith("/maps/")):
+                    bg_choice = "/static/assets/default-dungeon-map.png"
+                w = max(320, min(4000, int(payload.get("width") or 1152)))
+                h = max(240, min(4000, int(payload.get("height") or 704)))
+                grid_sz = max(20, min(240, int(payload.get("grid_size") or 64)))
+                new_room = {
+                    "id": room_id,
+                    "name": name,
+                    "map_kind": "room",
+                    "parent_map_id": parent_id,
+                    "image_url": bg_choice,
+                    "width": w,
+                    "height": h,
+                    "grid_enabled": True,
+                    "grid_size": grid_sz,
+                    "grid_offset_x": 0,
+                    "grid_offset_y": 0,
+                    "grid_opacity": 0.22,
+                    "snap_to_grid": True,
+                    "fog_enabled": bool(payload.get("fog_enabled", False)),
+                    "fog_default_hidden": True,
+                    "fog_strokes": [],
+                    "fog_redo": [],
+                    "fog_texture_opacity": 0.65,
+                    "exploration_mode": False,
+                    "zones": [],
+                    "portals": [],
+                    "decorations": [],
+                    "markers": [],
+                    "annotations": [],
+                }
+                self.state["maps"].append(new_room)
+                if payload.get("activate", False):
+                    self.state["active_map_id"] = room_id
+                    self.ensure_player_tokens_on_map(room_id)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "map": new_room}
+
+            # --- Map Portals: Interaction Boxes, Doors & Hidden Doors ---
+            if action == "add_map_portal":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can add room links or doors."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                kind = str(payload.get("kind") or "room_box")
+                if kind not in ("room_box", "door", "hidden_door"):
+                    kind = "room_box"
+                target_id = payload.get("target_map_id") or None
+                target_map = self.find_map(target_id) if target_id else None
+                default_lbl = target_map["name"] if target_map else ("Hidden Door" if kind == "hidden_door" else "Door" if kind == "door" else "Room Box")
+                portal = {
+                    "id": new_id("prt"),
+                    "kind": kind,
+                    "label": str(payload.get("label") or default_lbl).strip()[:64],
+                    "target_map_id": target_id,
+                    "x": round(float(payload.get("x", m["width"] / 2)), 1),
+                    "y": round(float(payload.get("y", m["height"] / 2)), 1),
+                    "w": round(max(24.0, float(payload.get("w", 180 if kind == "room_box" else 42))), 1),
+                    "h": round(max(24.0, float(payload.get("h", 140 if kind == "room_box" else 42))), 1),
+                    "locked": bool(payload.get("locked", False)),
+                    "opened": bool(payload.get("opened", kind != "hidden_door")),
+                    "clue_visible": bool(payload.get("clue_visible", True)),
+                    "discovered": bool(payload.get("discovered", kind != "hidden_door")),
+                    "above_fog": bool(payload.get("above_fog", False)),
+                    "hidden": bool(payload.get("hidden", False)),
+                    "color": str(payload.get("color") or ("#a855f7" if kind == "hidden_door" else "#f59e0b" if kind == "door" else "#60a5fa"))[:24],
+                    "notes": str(payload.get("notes") or "")[:400],
+                }
+                m.setdefault("portals", []).append(portal)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "portal": portal}
+
+            if action == "update_map_portal":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can edit room links or doors."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                prt = next((p for p in (m.get("portals") or []) if p["id"] == payload.get("portal_id")), None)
+                if not prt:
+                    return {"ok": False, "error": "Portal not found."}
+                for f in ("label", "kind", "target_map_id", "locked", "opened", "clue_visible", "discovered", "above_fog", "hidden", "color", "notes"):
+                    if f in payload:
+                        prt[f] = payload[f]
+                for nf in ("x", "y", "w", "h"):
+                    if nf in payload and payload[nf] is not None:
+                        prt[nf] = round(float(payload[nf]), 1)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "portal": prt}
+
+            if action == "delete_map_portal":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can delete room links or doors."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                pid = payload.get("portal_id")
+                m["portals"] = [p for p in (m.get("portals") or []) if p["id"] != pid]
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "enter_portal":
+                src_map = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not src_map:
+                    return {"ok": False, "error": "Map not found."}
+                prt = next((p for p in (src_map.get("portals") or []) if p["id"] == payload.get("portal_id")), None)
+                if not prt:
+                    return {"ok": False, "error": "Room link or door not found."}
+                target_id = prt.get("target_map_id")
+                target_map = self.find_map(target_id) if target_id else None
+
+                # Player interacting with Hidden Door or Locked Door -> Ask DM for approval!
+                if not is_dm:
+                    if prt.get("kind") == "hidden_door" and not prt.get("opened"):
+                        dest_desc = f" → {target_map['name']}" if target_map else ""
+                        return {
+                            "ok": False,
+                            "error": "This hidden door requires DM approval to open.",
+                            "can_request_approval": True,
+                            "approval_hint": {
+                                "action_type": "open_hidden_door",
+                                "summary": f"Open Hidden Door \"{prt.get('label') or 'Hidden Door'}\"{dest_desc}",
+                                "payload": {
+                                    "map_id": src_map["id"],
+                                    "portal_id": prt["id"],
+                                    "enter": bool(target_map is not None),
+                                },
+                            },
+                        }
+                    if prt.get("locked"):
+                        return {
+                            "ok": False,
+                            "error": f"{prt.get('label') or 'This door'} is locked — ask the DM to unlock it.",
+                            "can_request_approval": True,
+                            "approval_hint": {
+                                "action_type": "open_hidden_door",
+                                "summary": f"Unlock & enter \"{prt.get('label') or 'Door'}\"",
+                                "payload": {
+                                    "map_id": src_map["id"],
+                                    "portal_id": prt["id"],
+                                    "enter": bool(target_map is not None),
+                                },
+                            },
+                        }
+                    if not target_map:
+                        return {"ok": False, "error": "No room is linked to this door yet."}
+                    # Players can ask DM or enter if unlocked — DM always has ultimate authority
+                    return {
+                        "ok": False,
+                        "error": f"Ask the DM to move the party into {target_map['name']}.",
+                        "can_request_approval": True,
+                        "approval_hint": {
+                            "action_type": "open_hidden_door",
+                            "summary": f"Enter \"{target_map['name']}\" via {prt.get('label') or 'door'}",
+                            "payload": {
+                                "map_id": src_map["id"],
+                                "portal_id": prt["id"],
+                                "enter": True,
+                            },
+                        },
+                    }
+
+                # DM enters immediately!
+                if not target_map:
+                    return {"ok": False, "error": "Link a room to this box/door first in Map Studio."}
+                self.state["active_map_id"] = target_map["id"]
+                self.ensure_player_tokens_on_map(target_map["id"])
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "map_id": target_map["id"]}
+
+            if action == "open_hidden_door":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can approve opening a hidden door."}
+                src_map = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not src_map:
+                    return {"ok": False, "error": "Map not found."}
+                prt = next((p for p in (src_map.get("portals") or []) if p["id"] == payload.get("portal_id")), None)
+                if not prt:
+                    return {"ok": False, "error": "Door not found."}
+                prt["opened"] = True
+                prt["discovered"] = True
+                prt["locked"] = False
+                entered_map_id = None
+                if payload.get("enter", True) and prt.get("target_map_id"):
+                    dest = self.find_map(prt["target_map_id"])
+                    if dest:
+                        self.state["active_map_id"] = dest["id"]
+                        self.ensure_player_tokens_on_map(dest["id"])
+                        entered_map_id = dest["id"]
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "portal": prt, "entered_map_id": entered_map_id}
+
+            # --- Map Decorations / Props (Beds, Torches, Tables, Traps, etc.) ---
+            if action == "add_map_decoration":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can place map decorations."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                dec = {
+                    "id": new_id("dec"),
+                    "kind": str(payload.get("kind") or "torch")[:28],
+                    "label": str(payload.get("label") or "")[:48],
+                    "x": round(float(payload.get("x", m["width"] / 2)), 1),
+                    "y": round(float(payload.get("y", m["height"] / 2)), 1),
+                    "scale": max(0.4, min(3.5, round(float(payload.get("scale", 1.0) or 1.0), 2))),
+                    "rotation": int(payload.get("rotation", 0) or 0) % 360,
+                    "hidden": bool(payload.get("hidden", False)),
+                    "color": str(payload.get("color") or "")[:24],
+                }
+                m.setdefault("decorations", []).append(dec)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "decoration": dec}
+
+            if action == "update_map_decoration":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can edit map decorations."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                dec = next((d for d in (m.get("decorations") or []) if d["id"] == payload.get("decoration_id")), None)
+                if not dec:
+                    return {"ok": False, "error": "Decoration not found."}
+                for f in ("kind", "label", "hidden", "color"):
+                    if f in payload:
+                        dec[f] = payload[f]
+                if "x" in payload and payload["x"] is not None:
+                    dec["x"] = round(float(payload["x"]), 1)
+                if "y" in payload and payload["y"] is not None:
+                    dec["y"] = round(float(payload["y"]), 1)
+                if "scale" in payload and payload["scale"] is not None:
+                    dec["scale"] = max(0.4, min(3.5, round(float(payload["scale"]), 2)))
+                if "rotation" in payload and payload["rotation"] is not None:
+                    dec["rotation"] = int(payload["rotation"]) % 360
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "decoration": dec}
+
+            if action == "delete_map_decoration":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can delete map decorations."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                did = payload.get("decoration_id")
+                m["decorations"] = [d for d in (m.get("decorations") or []) if d["id"] != did]
                 self.save()
                 await self.broadcast_state()
                 return {"ok": True}
@@ -1010,6 +1306,11 @@ class CampaignManager:
                 if len(self.state["maps"]) <= 1:
                     return {"ok": False, "error": "Keep at least one map in the campaign."}
                 self.state["maps"] = [m for m in self.state["maps"] if m["id"] != mid]
+                # Unlink portals pointing to the deleted map
+                for m in self.state["maps"]:
+                    for prt in m.get("portals") or []:
+                        if prt.get("target_map_id") == mid:
+                            prt["target_map_id"] = None
                 self.state["tokens"] = [t for t in self.state["tokens"] if t["map_id"] != mid]
                 self.state["chests"] = [c for c in self.state.get("chests", []) if c["map_id"] != mid]
                 if self.state["active_map_id"] == mid:

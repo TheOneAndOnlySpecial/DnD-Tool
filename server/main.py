@@ -364,6 +364,10 @@ async def upload_map(
     name: str = Form("Battle Map"),
     grid_size: int = Form(80),
     activate: bool = Form(True),
+    map_kind: str = Form("world"),
+    parent_map_id: str | None = Form(default=None),
+    target_width: int | None = Form(default=None),
+    target_height: int | None = Form(default=None),
     x_dm_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
     _verify_dm_token(x_dm_token)
@@ -373,12 +377,18 @@ async def upload_map(
     dest_name, width, height = _validate_and_save_raster_image(content, prefix="map")
     map_id = Path(dest_name).stem
 
+    final_w = max(320, min(6000, int(target_width))) if target_width else width
+    final_h = max(240, min(6000, int(target_height))) if target_height else height
+    kind = "room" if map_kind == "room" else "world"
+
     new_map = {
         "id": map_id,
         "name": (name.strip() or Path(filename).stem)[:80],
+        "map_kind": kind,
+        "parent_map_id": parent_map_id if kind == "room" else None,
         "image_url": f"/maps/{dest_name}",
-        "width": width,
-        "height": height,
+        "width": final_w,
+        "height": final_h,
         "grid_enabled": True,
         "grid_size": max(20, min(300, int(grid_size or 64))),
         "grid_offset_x": 0,
@@ -388,8 +398,14 @@ async def upload_map(
         "fog_enabled": False,
         "fog_default_hidden": True,
         "fog_strokes": [],
+        "fog_redo": [],
+        "fog_texture_opacity": 0.65,
         "exploration_mode": False,
         "zones": [],
+        "portals": [],
+        "decorations": [],
+        "markers": [],
+        "annotations": [],
     }
     manager.state["maps"].append(new_map)
     if activate:
@@ -398,6 +414,151 @@ async def upload_map(
     manager.save()
     await manager.broadcast_state()
     return {"ok": True, "map": new_map}
+
+
+def _resolve_local_map_image_path(image_url: str) -> Path | None:
+    """Safely resolve a map's local /maps/... or /static/... image URL to an on-disk file inside the repo."""
+    if not image_url or ".." in image_url:
+        return None
+    if image_url.startswith("/maps/"):
+        rel = image_url[len("/maps/"):]
+        cand = (MAPS_DIR / rel).resolve()
+        if cand.parent == MAPS_DIR.resolve() and cand.is_file():
+            return cand
+    elif image_url.startswith("/static/"):
+        rel = image_url[len("/static/"):]
+        cand = (STATIC_DIR / rel).resolve()
+        try:
+            cand.relative_to(STATIC_DIR.resolve())
+            if cand.is_file():
+                return cand
+        except ValueError:
+            return None
+    return None
+
+
+@app.post("/api/maps/crop-room")
+async def crop_room_from_big_map(
+    body: dict[str, Any],
+    x_dm_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Crop a region from a large World Map PNG into a dedicated linked Room map (with optional auto-linked Interaction Box)."""
+    _verify_dm_token(x_dm_token)
+
+    source_map_id = str(body.get("source_map_id") or manager.state.get("active_map_id") or "")
+    src_map = manager.find_map(source_map_id)
+    if not src_map:
+        raise HTTPException(status_code=404, detail="Source map not found.")
+
+    img_path = _resolve_local_map_image_path(str(src_map.get("image_url") or ""))
+    if not img_path:
+        raise HTTPException(status_code=400, detail="Source map image could not be located on disk for cropping.")
+
+    src_w = max(1.0, float(src_map.get("width") or 1344))
+    src_h = max(1.0, float(src_map.get("height") or 756))
+    rx = max(0.0, min(src_w - 20.0, float(body.get("x") or 0)))
+    ry = max(0.0, min(src_h - 20.0, float(body.get("y") or 0)))
+    rw = max(24.0, min(src_w - rx, float(body.get("w") or 200)))
+    rh = max(24.0, min(src_h - ry, float(body.get("h") or 200)))
+
+    try:
+        with Image.open(img_path) as im:
+            im = im.convert("RGBA")
+            real_w, real_h = im.size
+            scale_x = real_w / src_w
+            scale_y = real_h / src_h
+            left = max(0, min(real_w - 8, int(round(rx * scale_x))))
+            top = max(0, min(real_h - 8, int(round(ry * scale_y))))
+            right = max(left + 8, min(real_w, int(round((rx + rw) * scale_x))))
+            bottom = max(top + 8, min(real_h, int(round((ry + rh) * scale_y))))
+            cropped = im.crop((left, top, right, bottom))
+
+            # Upscale small crops smoothly so they work nicely as full battle maps
+            cw, ch = cropped.size
+            min_target = 960
+            if max(cw, ch) < min_target:
+                factor = min_target / max(1, max(cw, ch))
+                cw = max(320, min(2400, int(round(cw * factor))))
+                ch = max(240, min(2400, int(round(ch * factor))))
+                cropped = cropped.resize((cw, ch), Image.Resampling.LANCZOS)
+
+            room_id = new_id("room")
+            dest_name = f"{room_id}.png"
+            dest_path = (MAPS_DIR / dest_name).resolve()
+            cropped.save(dest_path, format="PNG")
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not crop room image: {e}")
+
+    room_name = str(body.get("name") or "Cropped Room").strip()[:80] or "Cropped Room"
+    grid_sz = max(20, min(240, int(body.get("grid_size") or src_map.get("grid_size") or 64)))
+
+    new_room = {
+        "id": room_id,
+        "name": room_name,
+        "map_kind": "room",
+        "parent_map_id": src_map["id"],
+        "image_url": f"/maps/{dest_name}",
+        "width": cw,
+        "height": ch,
+        "grid_enabled": True,
+        "grid_size": grid_sz,
+        "grid_offset_x": 0,
+        "grid_offset_y": 0,
+        "grid_opacity": 0.22,
+        "snap_to_grid": True,
+        "fog_enabled": bool(body.get("fog_enabled", False)),
+        "fog_default_hidden": True,
+        "fog_strokes": [],
+        "fog_redo": [],
+        "fog_texture_opacity": float(src_map.get("fog_texture_opacity", 0.65)),
+        "exploration_mode": False,
+        "zones": [],
+        "portals": [],
+        "decorations": [],
+        "markers": [],
+        "annotations": [],
+    }
+    manager.state["maps"].append(new_room)
+
+    # Link an existing portal or create a brand-new Interaction Box on the Big Map!
+    portal_obj = None
+    portal_id = body.get("portal_id")
+    if portal_id:
+        for prt in src_map.setdefault("portals", []):
+            if prt["id"] == portal_id:
+                prt["target_map_id"] = room_id
+                if not prt.get("label"):
+                    prt["label"] = room_name
+                portal_obj = prt
+                break
+    elif body.get("create_portal", True):
+        portal_obj = {
+            "id": new_id("prt"),
+            "kind": "room_box",
+            "label": room_name,
+            "target_map_id": room_id,
+            "x": round(rx, 1),
+            "y": round(ry, 1),
+            "w": round(rw, 1),
+            "h": round(rh, 1),
+            "locked": False,
+            "opened": True,
+            "clue_visible": True,
+            "discovered": True,
+            "above_fog": False,
+            "hidden": False,
+            "color": "#60a5fa",
+            "notes": "",
+        }
+        src_map.setdefault("portals", []).append(portal_obj)
+
+    if body.get("activate", False):
+        manager.state["active_map_id"] = room_id
+        manager.ensure_player_tokens_on_map(room_id)
+
+    manager.save()
+    await manager.broadcast_state()
+    return {"ok": True, "room": new_room, "portal": portal_obj}
 
 
 @app.post("/api/rooms/upload-image")

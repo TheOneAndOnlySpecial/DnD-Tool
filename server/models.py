@@ -91,6 +91,7 @@ def default_settings(dm_pin: str = "1234") -> dict[str, Any]:
         "allow_player_trading": True,
         "allow_players_view_other_sheets": True,
         "allow_active_player_next_turn": True,
+        "allow_player_big_map_view": True,
         "initiative_enabled": False,
     }
 

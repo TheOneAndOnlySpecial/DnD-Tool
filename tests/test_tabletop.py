@@ -905,6 +905,142 @@ class TabletopEndToEndTest(unittest.TestCase):
             ws_p1.close()
             ws_dm.close()
 
+    def test_ra_atlas_crop_portals_hidden_doors_decorations(self):
+        """Test v1.6 Map Studio: resize map, Pillow crop-room from Big Map, independent per-room & whole-map fog, player big-map view, decorations, and Hidden Door DM approval."""
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        dm_tok = dm_auth["token"]
+        http_json("POST", "/api/demo/populate", {}, headers={"X-DM-Token": dm_tok})
+        _, lobby = http_json("GET", "/api/lobby")
+        p1_id = lobby["players"][0]["id"]
+        _, p1_auth = http_json("POST", "/api/auth/player", {"player_id": p1_id})
+
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_tok}", timeout=5)
+        ws_p1 = websocket.create_connection(
+            f"{WS_URL}?role=player&player_id={p1_id}&token={p1_auth['token']}", timeout=5
+        )
+        try:
+            dm_st = ws_recv_until(ws_dm, "state")["data"]
+            ws_recv_until(ws_p1, "state")
+            big_map_id = dm_st["active_map_id"]
+
+            # 1. Easy Map Resize + Enable Whole-Map Fog with a reveal stroke
+            ack_rsz, st_rsz = ws_call(
+                ws_dm, "ms1", "update_map", {"map_id": big_map_id, "width": 1600, "height": 900, "fog_enabled": True}
+            )
+            self.assertTrue(ack_rsz["ok"])
+            big_map = next(m for m in st_rsz["maps"] if m["id"] == big_map_id)
+            self.assertEqual(big_map["width"], 1600)
+            self.assertEqual(big_map["height"], 900)
+            self.assertTrue(big_map["fog_enabled"])
+            ws_call(ws_dm, "ms1b", "fog_stroke", {"map_id": big_map_id, "op": "stroke", "mode": "reveal", "shape": "rect", "x": 100, "y": 100, "w": 300, "h": 240})
+
+            # 2. Crop Room directly from Big Map via Pillow endpoint (reject unauthenticated, succeed as DM)
+            code_no, _ = http_json(
+                "POST",
+                "/api/maps/crop-room",
+                {"source_map_id": big_map_id, "name": "Guard Barracks", "x": 120, "y": 120, "w": 260, "h": 200},
+            )
+            self.assertEqual(code_no, 403)
+
+            code_ok, crop_res = http_json(
+                "POST",
+                "/api/maps/crop-room",
+                {"source_map_id": big_map_id, "name": "Guard Barracks", "x": 120, "y": 120, "w": 260, "h": 200, "fog_enabled": False},
+                headers={"X-DM-Token": dm_tok},
+            )
+            self.assertEqual(code_ok, 200)
+            self.assertTrue(crop_res["ok"])
+            room1 = crop_res["room"]
+            portal1 = crop_res["portal"]
+            self.assertEqual(room1["map_kind"], "room")
+            self.assertEqual(room1["parent_map_id"], big_map_id)
+            self.assertEqual(portal1["kind"], "room_box")
+            self.assertEqual(portal1["target_map_id"], room1["id"])
+            self.assertGreaterEqual(max(room1["width"], room1["height"]), 960)
+            with urllib.request.urlopen(BASE_URL + room1["image_url"], timeout=5) as img_resp:
+                self.assertEqual(img_resp.status, 200)
+                self.assertTrue(img_resp.read(8).startswith(b"\x89PNG"))
+
+            # 3. Create a second linked Room (Secret Vault) and enter Room 1 via Interaction Box
+            ack_r2, _ = ws_call(ws_dm, "ms2", "create_blank_room", {"name": "Secret Vault", "parent_map_id": big_map_id, "fog_enabled": True})
+            self.assertTrue(ack_r2["ok"])
+            room2_id = ack_r2["map"]["id"]
+
+            ack_ent, st_ent = ws_call(ws_dm, "ms3", "enter_portal", {"map_id": big_map_id, "portal_id": portal1["id"]})
+            self.assertTrue(ack_ent["ok"])
+            self.assertEqual(st_ent["active_map_id"], room1["id"])
+
+            # Verify independent fog: Big Map still has fog_enabled=True & 1 stroke, Room 1 has fog_enabled=False & 0 strokes!
+            bm_now = next(m for m in st_ent["maps"] if m["id"] == big_map_id)
+            r1_now = next(m for m in st_ent["maps"] if m["id"] == room1["id"])
+            self.assertTrue(bm_now["fog_enabled"])
+            self.assertGreaterEqual(len(bm_now["fog_strokes"]), 1)
+            self.assertFalse(r1_now["fog_enabled"])
+            self.assertEqual(len(r1_now["fog_strokes"]), 0)
+
+            # 4. Place Decorations in Room 1 (visible bed + hidden floor trap) & Hidden Door to Secret Vault
+            ack_d1, _ = ws_call(ws_dm, "ms4", "add_map_decoration", {"map_id": room1["id"], "kind": "bed", "label": "Cot", "x": 300, "y": 280, "rotation": 90})
+            self.assertTrue(ack_d1["ok"])
+            ack_d2, _ = ws_call(ws_dm, "ms5", "add_map_decoration", {"map_id": room1["id"], "kind": "trap", "label": "Spike Pit", "x": 450, "y": 320, "hidden": True})
+            self.assertTrue(ack_d2["ok"])
+
+            ack_hd, _ = ws_call(
+                ws_dm,
+                "ms6",
+                "add_map_portal",
+                {
+                    "map_id": room1["id"],
+                    "kind": "hidden_door",
+                    "label": "Behind Fireplace",
+                    "target_map_id": room2_id,
+                    "x": 520,
+                    "y": 240,
+                    "clue_visible": True,
+                },
+            )
+            self.assertTrue(ack_hd["ok"])
+            hd_id = ack_hd["portal"]["id"]
+
+            # Drain player state: player sees Room 1 + Parent Big Map, sees visible bed (not hidden trap), sees masked hidden door label!
+            p_st = None
+            for _ in range(15):
+                ws_p1.settimeout(0.3)
+                try:
+                    fr = json.loads(ws_p1.recv())
+                    if fr.get("type") == "state":
+                        p_st = fr["data"]
+                except Exception:
+                    break
+            ws_p1.settimeout(5)
+            p_map_ids = [m["id"] for m in p_st["maps"]]
+            self.assertIn(room1["id"], p_map_ids)
+            self.assertIn(big_map_id, p_map_ids)  # Player can zoom out to see unfogged Big Map!
+            p_r1 = next(m for m in p_st["maps"] if m["id"] == room1["id"])
+            self.assertEqual(len(p_r1["decorations"]), 1)
+            self.assertEqual(p_r1["decorations"][0]["kind"], "bed")
+            self.assertEqual(p_r1["portals"][0]["label"], "Suspicious Wall (?)")
+
+            # 5. Player tries to open Hidden Door -> blocked with DM approval hint -> requests approval -> DM approves -> enters Secret Vault!
+            ack_try, _ = ws_call(ws_p1, "p_hd1", "enter_portal", {"map_id": room1["id"], "portal_id": hd_id})
+            self.assertFalse(ack_try["ok"])
+            self.assertTrue(ack_try["can_request_approval"])
+            self.assertEqual(ack_try["approval_hint"]["action_type"], "open_hidden_door")
+
+            ack_req, _ = ws_call(ws_p1, "p_hd2", "request_approval", ack_try["approval_hint"])
+            self.assertTrue(ack_req["ok"])
+            req_id = ack_req["request"]["id"]
+
+            ack_apr, st_apr = ws_call(ws_dm, "dm_hd_ok", "resolve_approval", {"request_id": req_id, "approved": True})
+            self.assertTrue(ack_apr["ok"])
+            self.assertEqual(st_apr["active_map_id"], room2_id)
+            r1_after = next(m for m in st_apr["maps"] if m["id"] == room1["id"])
+            hd_after = next(p for p in r1_after["portals"] if p["id"] == hd_id)
+            self.assertTrue(hd_after["opened"])
+            self.assertTrue(hd_after["discovered"])
+        finally:
+            ws_p1.close()
+            ws_dm.close()
+
 
 if __name__ == "__main__":
     unittest.main()
