@@ -7,49 +7,24 @@ echo   DnD-Tool - Local Wi-Fi Tabletop Launcher (Windows)
 echo ==============================================================
 echo.
 
-REM Find Python (prefer py launcher, fallback to python)
-set "PY_CMD="
-where py >nul 2>nul && (
-    py -3 --version >nul 2>nul && set "PY_CMD=py -3"
-)
-if not defined PY_CMD (
-    where python >nul 2>nul && set "PY_CMD=python"
-)
-
-if not defined PY_CMD (
-    echo [ERROR] Python 3 was not found on this computer.
-    echo.
-    echo Please install Python 3.10 or newer from https://www.python.org/downloads/
-    echo IMPORTANT: On the first screen of the installer, check:
-    echo   [x] Add python.exe to PATH
-    echo.
-    pause
-    exit /b 1
-)
-
-REM Create isolated virtual environment on first run
-if not exist ".venv\Scripts\python.exe" (
-    echo Creating local Python environment (.venv) - first time only...
-    %PY_CMD% -m venv .venv
-    if errorlevel 1 (
-        echo [ERROR] Could not create virtual environment.
-        pause
-        exit /b 1
-    )
-)
-
-REM Install / verify required packages on first run
+REM If first-time setup has not run yet, automatically run Setup_Windows.bat!
 if not exist ".venv\.deps_installed" (
-    echo Installing required packages (needs internet only on first run)...
-    ".venv\Scripts\python.exe" -m pip install --upgrade pip >nul 2>nul
-    ".venv\Scripts\python.exe" -m pip install -r requirements.txt
+    echo First-time launch detected - running automatic setup...
+    echo.
+    call "%~dp0Setup_Windows.bat" --no-launch
     if errorlevel 1 (
         echo.
-        echo [ERROR] Package installation failed. Check your internet connection for first-time setup.
+        echo [ERROR] Automatic setup did not finish. Please check the error above.
         pause
         exit /b 1
     )
-    echo ok > ".venv\.deps_installed"
+    echo.
+)
+
+if not exist ".venv\Scripts\python.exe" (
+    echo [ERROR] Local Python environment (.venv) is missing. Running setup...
+    call "%~dp0Setup_Windows.bat" --no-launch
+    if errorlevel 1 exit /b 1
 )
 
 echo Starting DnD-Tool server...

@@ -6,12 +6,12 @@ A self-contained, Python-hosted web application for in-person D&D sessions. Run 
 
 > **Giving this folder as a ZIP to a friend?** See **[`HOW_TO_RUN.md`](HOW_TO_RUN.md)** for a beginner-friendly step-by-step setup guide, Wi-Fi firewall tips, and troubleshooting.
 
-### Option A — 1-Click Launch (Recommended)
-- **Windows**: Double-click `Start_DnD_Tabletop.bat`
-- **macOS**: Right-click `Start_DnD_Tabletop.command` → **Open** (first time only)
-- **Linux**: Run `./start.sh`
-
-*(Automatically sets up a local `.venv`, installs dependencies on first run, starts the server, and opens your browser.)*
+### Option A — 1-Click Setup & Launch (Recommended)
+- **Windows (even with NOTHING installed — no Python/pip needed!)**:
+  1. Double-click **`Setup_Windows.bat`** (automatically installs Python 3.12 if missing, creates `.venv`, installs all pip packages from `requirements.txt`, and verifies everything).
+  2. Double-click **`Start_DnD_Tabletop.bat`** anytime to launch (works 100% offline after setup!).
+- **macOS**: Right-click `Start_DnD_Tabletop.command` → **Open** (first time only) or run `./setup.sh` then `./start.sh`.
+- **Linux**: Run `./setup.sh` once, then `./start.sh`.
 
 ### Option B — Manual Terminal
 1. Install Python 3.10+ and dependencies:

@@ -5,36 +5,41 @@ Only the **DM's laptop** runs the app — **players install nothing** and just o
 
 ---
 
-## 1. One-Time Requirement (DM Laptop Only)
+## 1. Brand-New Windows PC? (Zero Prerequisites!)
 
-Make sure **Python 3.10 or newer** is installed on the DM's laptop:
-- Download from **https://www.python.org/downloads/**
-- **Windows users (Important!)**: On the first installer screen, check the box **"Add python.exe to PATH"** before clicking Install.
-- First-time launch needs a brief internet connection (~15 seconds) to install 5 small Python libraries into a local `.venv` folder. After that first setup, **the app works 100% offline** on local Wi-Fi or a phone hotspot!
+If the DM's laptop has **nothing installed except Windows** (no Python, no pip, no tools):
+
+1. **Unzip** this folder anywhere (for example, Desktop or Documents).
+2. **Double-click `Setup_Windows.bat`** *(needs internet for ~1 minute this first time only)*.
+   - Automatically checks for Python 3.10+ and **downloads & installs Python 3.12 silently** for your user account if missing (no Administrator password required!).
+   - Creates a clean local `.venv` folder inside this directory.
+   - Installs every required `pip` package from `requirements.txt` (`FastAPI`, `Uvicorn`, `python-multipart`, `wsproto`, `Pillow`) and runs an automatic import check.
+   - Asks if you want to launch DnD-Tool right away!
+3. After that one-time setup, **the app works 100% offline** — just double-click **`Start_DnD_Tabletop.bat`** whenever you play!
+
+*(Even if you skip straight to `Start_DnD_Tabletop.bat`, it will automatically run `Setup_Windows.bat` for you on the first launch.)*
 
 ---
 
-## 2. Easiest Way to Start (1-Click Launchers)
+## 2. Launching on Windows, macOS, or Linux
 
-Unzip this folder anywhere on the DM's laptop (for example, Desktop or Documents), then:
+- **Windows**:
+  - First time: Double-click **`Setup_Windows.bat`**
+  - Every session after: Double-click **`Start_DnD_Tabletop.bat`**
+- **macOS**:
+  - First time: Right-click **`Start_DnD_Tabletop.command`** → click **Open** *(or run `./setup.sh` then `./start.sh` in Terminal; requires Python 3.10+ from https://www.python.org/downloads/)*
+- **Linux**:
+  - Open a terminal in this folder and run `./setup.sh` (first time), then `./start.sh`
 
-- **Windows**: Double-click **`Start_DnD_Tabletop.bat`**
-- **macOS**: Right-click **`Start_DnD_Tabletop.command`** → click **Open** *(only needed once to approve the script; after that double-click works)*
-- **Linux**: Open a terminal in this folder and run:
-  ```bash
-  ./start.sh
-  ```
-
-What happens automatically:
-1. On first run, it creates a local `.venv` and installs the required libraries.
-2. A terminal window opens showing three important lines:
+What happens automatically when you launch:
+1. A terminal window opens showing three important lines:
    ```text
    DM Browser (this laptop):   http://localhost:8000
    Players on same Wi-Fi:      http://192.168.1.42:8000
    DM Passcode (PIN):          1234
    ```
-3. Your browser opens automatically to the tabletop Lobby!
-4. **Keep that terminal window open** during your game. Press `Ctrl+C` (or close the window) when finished — your entire campaign auto-saves to `data/campaign.db`.
+2. Your browser opens automatically to the tabletop Lobby!
+3. **Keep that terminal window open** during your game. Press `Ctrl+C` (or close the window) when finished — your entire campaign auto-saves to `data/campaign.db`.
 
 ---
 
