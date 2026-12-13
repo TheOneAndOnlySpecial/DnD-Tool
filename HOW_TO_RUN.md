@@ -90,9 +90,19 @@ python3 app.py --port 8000 --pin 1234
 
 ## 7. Troubleshooting
 
-- **"Python was not found" (Windows)**: Re-run the Python installer and make sure **"Add python.exe to PATH"** is checked.
-- **Players can't load the Wi-Fi URL**:
-  1. Confirm both laptops are on the **exact same Wi-Fi** (not a "Guest" Wi-Fi with client isolation).
-  2. Allow `python.exe` through Windows Defender Firewall for Private Networks (or macOS Firewall under System Settings → Network → Firewall).
+> **Players on another laptop/phone/tablet can't open the Wi-Fi URL?**
+> See the full step-by-step checklist in **[`WIFI_TROUBLESHOOTING.md`](WIFI_TROUBLESHOOTING.md)** (also accessible anytime via the **Can't Connect?** button in the Lobby).
+
+Quick top fixes:
+- **Windows Firewall blocking other devices (#1 cause)**:
+  1. Right-click **`Fix_Windows_Firewall.bat`** → **Run as administrator** to allow TCP port `8000` automatically.
+  2. In **Windows Settings → Network & internet → Wi-Fi → *(your network)* → Network profile type**, switch from **Public network** to **Private network**.
+- **Typing `https://` instead of `http://`**: Always type `http://` (e.g. `http://192.168.1.42:8000`) — mobile browsers often auto-add `https://`, which fails on a local LAN IP.
+- **Wrong IP from VPN / WSL / VirtualBox**: Disconnect your VPN (or enable *Allow LAN access*) and check the alternate URLs printed in the DM terminal or via `ipconfig` (`Wireless LAN adapter Wi-Fi` → `IPv4 Address`).
+- **Guest / School / Hotel Wi-Fi (AP Isolation)**: Many public/guest routers block device-to-device traffic. Use a **phone or laptop Mobile Hotspot** instead (uses virtually zero mobile data).
+- **iPhone / iPad**: Enable **Settings → Privacy & Security → Local Network** for Safari/Chrome.
+- **macOS / Linux Firewall**: Allow Python under **System Settings → Network → Firewall** (macOS) or run `sudo ufw allow 8000/tcp` (Ubuntu/Debian).
+- **"Python was not found" (Windows)**: Re-run `Setup_Windows.bat` (or reinstall Python with **"Add python.exe to PATH"** checked).
 - **Port 8000 already in use**: Run with another port, e.g. `Start_DnD_Tabletop.bat --port 8080` or `python3 app.py --port 8080`.
 - **macOS says "cannot be opened because it is from an unidentified developer"**: Right-click `Start_DnD_Tabletop.command` → **Open** → **Open** (one-time approval).
+

@@ -101,26 +101,77 @@ def _is_loopback_ip(ip: str) -> bool:
     return ip in ("127.0.0.1", "::1", "localhost")
 
 
-def get_lan_ip() -> str:
-    """Detect the host machine's local Wi-Fi/LAN IPv4 address."""
-    for probe_ip, probe_port in (("8.8.8.8", 80), ("10.255.255.255", 1)):
+def _lan_ip_priority(ip: str, default_route_ip: str | None) -> tuple[int, int, str]:
+    """Rank candidate local IPv4 addresses so real Wi-Fi/LAN IPs beat VPN/virtual adapters."""
+    parts = ip.split(".")
+    try:
+        o1, o2 = int(parts[0]), int(parts[1])
+    except (ValueError, IndexError):
+        return (9, 1, ip)
+
+    # 192.168.x.x is almost always the real Wi-Fi router or phone hotspot
+    if o1 == 192 and o2 == 168:
+        tier = 0
+    # 10.x.x.x (LAN / hotspot / sometimes VPN)
+    elif o1 == 10:
+        tier = 1
+    # 172.16.0.0 - 172.31.255.255 (LAN or WSL/Docker/Hyper-V virtual switch)
+    elif o1 == 172 and 16 <= o2 <= 31:
+        tier = 2
+    # 100.64.0.0 - 100.127.255.255 (Tailscale / CGNAT VPN tunnels)
+    elif o1 == 100 and 64 <= o2 <= 127:
+        tier = 4
+    else:
+        tier = 3
+
+    is_default = 0 if ip == default_route_ip else 1
+    return (tier, is_default, ip)
+
+
+def get_all_lan_ips() -> list[str]:
+    """Detect all candidate non-loopback local IPv4 addresses, ranked Wi-Fi/LAN first."""
+    candidates: set[str] = set()
+    default_route_ip: str | None = None
+
+    for probe_ip, probe_port in (("8.8.8.8", 80), ("192.168.1.1", 80), ("10.255.255.255", 1)):
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.settimeout(0.5)
             s.connect((probe_ip, probe_port))
             ip = s.getsockname()[0]
             s.close()
-            if ip and not ip.startswith("127."):
-                return ip
+            if ip and not ip.startswith(("127.", "0.", "169.254.")):
+                candidates.add(ip)
+                if default_route_ip is None:
+                    default_route_ip = ip
         except Exception:
             pass
+
     try:
-        ip = socket.gethostbyname(socket.gethostname())
-        if ip and not ip.startswith("127."):
-            return ip
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith(("127.", "0.", "169.254.")):
+                candidates.add(ip)
     except Exception:
         pass
-    return "127.0.0.1"
+
+    try:
+        _, _, addrs = socket.gethostbyname_ex(socket.gethostname())
+        for ip in addrs:
+            if ip and not ip.startswith(("127.", "0.", "169.254.")):
+                candidates.add(ip)
+    except Exception:
+        pass
+
+    if not candidates:
+        return ["127.0.0.1"]
+    return sorted(candidates, key=lambda ip: _lan_ip_priority(ip, default_route_ip))
+
+
+def get_lan_ip() -> str:
+    """Detect the host machine's best local Wi-Fi/LAN IPv4 address."""
+    return get_all_lan_ips()[0]
 
 
 DM_PIN_ENV = os.environ.get("DND_DM_PIN", "1234")
@@ -233,7 +284,8 @@ async def api_srd_compendium() -> dict[str, Any]:
 
 @app.get("/api/lobby")
 async def get_lobby() -> dict[str, Any]:
-    lan_ip = get_lan_ip()
+    all_ips = get_all_lan_ips()
+    lan_ip = all_ips[0]
     online_ids = manager.connected_player_ids()
     seats = []
     for p in manager.state["players"]:
@@ -264,6 +316,7 @@ async def get_lobby() -> dict[str, Any]:
         "lan_ip": lan_ip,
         "port": SERVER_PORT_ENV,
         "join_url": f"http://{lan_ip}:{SERVER_PORT_ENV}",
+        "all_join_urls": [f"http://{ip}:{SERVER_PORT_ENV}" for ip in all_ips],
         "dm_online": manager.dm_connected_count() > 0,
         "players": seats,
         "saved_characters": saved_chars,

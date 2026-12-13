@@ -1607,7 +1607,14 @@ class TabletopEndToEndTest(unittest.TestCase):
             '<dialog id="modal-root" class="modal-dialog" closedby="any" aria-labelledby="modal-title"></dialog>',
             html,
         )
+        self.assertIn('id="btn-wifi-help"', html)
         self.assertIn('id="toast-stack" class="toast-stack" role="status" aria-live="polite"', html)
+
+        status, lobby = http_json("GET", "/api/lobby")
+        self.assertEqual(status, 200)
+        self.assertIsInstance(lobby.get("all_join_urls"), list)
+        self.assertGreaterEqual(len(lobby["all_join_urls"]), 1)
+        self.assertEqual(lobby["all_join_urls"][0], lobby["join_url"])
 
         with urllib.request.urlopen(f"{BASE_URL}/static/js/theme-init.js", timeout=5) as resp:
             self.assertEqual(resp.status, 200)

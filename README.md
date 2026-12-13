@@ -4,7 +4,8 @@ A self-contained, Python-hosted web application for in-person D&D sessions. Run 
 
 ## Quick Start (DM Laptop)
 
-> **Giving this folder as a ZIP to a friend?** See **[`HOW_TO_RUN.md`](HOW_TO_RUN.md)** for a beginner-friendly step-by-step setup guide, Wi-Fi firewall tips, and troubleshooting.
+> **Giving this folder as a ZIP to a friend?** See **[`HOW_TO_RUN.md`](HOW_TO_RUN.md)** for a beginner-friendly step-by-step setup guide.
+> **Can't connect from another laptop, phone, or tablet?** See **[`WIFI_TROUBLESHOOTING.md`](WIFI_TROUBLESHOOTING.md)** (on Windows, right-click **`Fix_Windows_Firewall.bat`** → **Run as administrator**).
 
 ### Option A — 1-Click Setup & Launch (Recommended)
 - **Windows (even with NOTHING installed — no Python/pip needed!)**:

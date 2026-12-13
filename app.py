@@ -34,9 +34,11 @@ def main() -> None:
     os.environ["DND_PORT"] = str(args.port)
 
     # Import after env vars are set
-    from server.main import app, get_lan_ip, manager
+    from server.main import app, get_all_lan_ips, manager
 
-    lan_ip = get_lan_ip()
+    all_ips = get_all_lan_ips()
+    lan_ip = all_ips[0]
+    alt_ips = [ip for ip in all_ips[1:] if ip != lan_ip]
     active_pin = manager.state["settings"].get("dm_pin", args.pin)
 
     print("\n" + "=" * 62)
@@ -44,7 +46,16 @@ def main() -> None:
     print("=" * 62)
     print(f"  DM Browser (this laptop):   http://localhost:{args.port}")
     print(f"  Players on same Wi-Fi:      http://{lan_ip}:{args.port}")
+    for idx, alt_ip in enumerate(alt_ips[:4], start=1):
+        label = "  Alternate adapter IP:" if idx == 1 else "                        "
+        print(f"{label}      http://{alt_ip}:{args.port}")
     print(f"  DM Passcode (PIN):          {active_pin}")
+    print("-" * 62)
+    print("  Can't connect from another device?")
+    print("    1. Type http:// (NOT https://) in the browser address bar.")
+    print("    2. Windows: Right-click Fix_Windows_Firewall.bat -> Run as admin,")
+    print("       and set your Wi-Fi network profile to Private (not Public).")
+    print("    3. Disconnect VPNs / Guest Wi-Fi — see WIFI_TROUBLESHOOTING.md")
     print("-" * 62)
     print("  Tip: Keep this window open during your session.")
     print("       Press Ctrl+C to stop (campaign auto-saves to SQLite).")

@@ -355,6 +355,8 @@ class TabletopApp {
       this.showToast(ok ? "Wi-Fi URL copied!" : "Copy failed — select and copy the URL manually.", ok ? "success" : "error");
     });
 
+    document.getElementById("btn-wifi-help")?.addEventListener("click", () => this.openWifiHelpModal());
+
     // Lobby 1-Click Test Data
     document.getElementById("btn-lobby-fill-demo")?.addEventListener("click", async () => {
       try {
@@ -1358,6 +1360,57 @@ class TabletopApp {
           const savedId = root.querySelector("#ap-saved").value || null;
           await this.sendAction("dm_add_player", { name, character_name: charName || name, saved_character_id: savedId });
           this.closeModal();
+        });
+      }
+    );
+  }
+
+  openWifiHelpModal() {
+    const urls = this.lobbyInfo?.all_join_urls?.length
+      ? this.lobbyInfo.all_join_urls
+      : [this.lobbyInfo?.join_url || window.location.origin];
+    const port = this.lobbyInfo?.port || 8000;
+
+    const urlRows = urls
+      .map(
+        (u, idx) => `
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 10px; border-radius:8px; background:var(--bg-input); border:1px solid var(--border);">
+            <span class="mono" style="font-size:12.5px; word-break:break-all;">${esc(u)}${idx === 0 ? " (Primary)" : " (Alternate)"}</span>
+            <button type="button" class="btn btn-xs" data-copy-url="${esc(u)}">Copy</button>
+          </div>
+        `
+      )
+      .join("");
+
+    this.openModal(
+      "Can't Connect from Another Device?",
+      `<div class="form-stack" style="gap:10px; font-size:12.5px; color:var(--text-secondary);">
+        <div>
+          <div class="field-label" style="margin-bottom:6px;">Detected Local Addresses (Try Primary First)</div>
+          <div style="display:flex; flex-direction:column; gap:6px;">${urlRows}</div>
+        </div>
+        <ol style="margin:4px 0 0 18px; padding:0; display:flex; flex-direction:column; gap:7px; color:var(--text-primary);">
+          <li><strong>Windows Firewall (#1 cause):</strong> Right-click <span class="mono">Fix_Windows_Firewall.bat</span> in the DnD-Tool folder &rarr; <em>Run as administrator</em>. Also open <em>Windows Settings &rarr; Network &amp; internet &rarr; Wi-Fi &rarr; your network</em> and switch <strong>Network profile type</strong> from Public to <strong>Private</strong>.</li>
+          <li><strong>Use <span class="mono">http://</span>, not <span class="mono">https://</span>:</strong> Phones and browsers often auto-add <span class="mono">https://</span>, which fails on a local LAN IP. Type the full <span class="mono">http://...:${esc(String(port))}</span> address.</li>
+          <li><strong>VPN or Virtual Adapter:</strong> Pause VPNs (NordVPN, Tailscale, work/school VPN) or try the alternate addresses above. On Windows, run <span class="mono">ipconfig</span> and check <em>Wireless LAN adapter Wi-Fi &rarr; IPv4 Address</em>.</li>
+          <li><strong>Guest / School / Hotel Wi-Fi:</strong> Many routers enable <em>AP Isolation</em> (blocking device-to-device traffic). Connect both devices to a <strong>phone or laptop Mobile Hotspot</strong> instead (uses almost zero data).</li>
+          <li><strong>iPhone / iPad &amp; macOS:</strong> On iOS enable <em>Settings &rarr; Privacy &amp; Security &rarr; Local Network</em> for Safari/Chrome. On Mac allow Python under <em>System Settings &rarr; Network &rarr; Firewall</em>.</li>
+        </ol>
+        <div style="font-size:12px; color:var(--text-muted);">
+          Full guide included in the download folder: <span class="mono">WIFI_TROUBLESHOOTING.md</span>
+        </div>
+        <div style="display:flex; justify-content:flex-end;">
+          <button type="button" class="btn btn-primary btn-sm" id="modal-wifi-close">Got It</button>
+        </div>
+      </div>`,
+      (root) => {
+        root.querySelector("#modal-wifi-close")?.addEventListener("click", () => this.closeModal());
+        root.querySelectorAll("[data-copy-url]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const url = btn.getAttribute("data-copy-url");
+            const ok = await copyText(url);
+            this.showToast(ok ? `Copied ${url}` : "Copy failed — select and copy manually.", ok ? "success" : "error");
+          });
         });
       }
     );
