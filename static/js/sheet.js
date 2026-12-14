@@ -894,9 +894,18 @@ export class CharacterSheetController {
           if (!file) return;
           const fd = new FormData();
           fd.append("file", file);
-          if (canEdit && player?.id) fd.append("player_id", player.id);
+          const headers = {};
+          if (canEdit && player?.id) {
+            fd.append("player_id", player.id);
+            const auth = this.ctx.getAuth?.();
+            if (auth?.role === "dm" && auth?.token) {
+              headers["X-DM-Token"] = auth.token;
+            } else if (auth?.token) {
+              headers["X-Player-Token"] = auth.token;
+            }
+          }
           try {
-            const res = await fetch("/api/characters/import-pdf", { method: "POST", body: fd });
+            const res = await fetch("/api/characters/import-pdf", { method: "POST", headers, body: fd });
             const data = await res.json();
             if (!res.ok) throw new Error(data.detail || "PDF import failed");
             this.ctx.showToast(`Imported "${data.saved.name}" (Lvl ${data.saved.level} ${data.saved.class_name}) from PDF!`, "success");

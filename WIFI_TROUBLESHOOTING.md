@@ -16,10 +16,11 @@ Before changing settings, test the printed `http://<LAN-IP>:8000` URL **on the D
 
 Windows often blocks incoming connections to Python — especially if your Wi-Fi is set to **Public network**, or if the first-time Firewall pop-up was closed/dismissed.
 
-### Fix A — 1-Click Automatic Fix (Recommended)
+### Fix A — 1-Click Tightly Scoped Fix (Recommended)
 1. Right-click **`Fix_Windows_Firewall.bat`** in this folder.
 2. Click **Run as administrator**.
-3. Follow the prompt — it adds a clean inbound firewall rule for **TCP port 8000** (and `.venv\Scripts\python.exe`) on Private/Domain networks and prints your laptop's real Wi-Fi IPv4 address.
+3. Follow the prompt — it adds **one tightly scoped rule** allowing **only** this folder's `.venv\Scripts\python.exe` on **TCP port 8000**, and **only** on Private/Domain networks (Public Wi-Fi stays blocked). It also prints your laptop's real Wi-Fi IPv4 address.
+4. You can remove the rule anytime by right-clicking **`Remove_Windows_Firewall.bat`** → **Run as administrator**.
 
 ### Fix B — Set Your Wi-Fi to "Private Network"
 Even if you allowed Python once, Windows blocks incoming LAN connections if the Wi-Fi profile is set to **Public**:
@@ -29,9 +30,9 @@ Even if you allowed Python once, Windows blocks incoming LAN connections if the 
 
 ### Fix C — Manual Windows Firewall Rule (PowerShell as Administrator)
 ```powershell
-New-NetFirewallRule -DisplayName "DnD-Tool Tabletop (TCP 8000)" -Direction Inbound -Protocol TCP -LocalPort 8000 -Action Allow -Profile Private,Domain
+New-NetFirewallRule -DisplayName "DnD-Tool Tabletop (TCP 8000)" -Direction Inbound -Program "$PWD\.venv\Scripts\python.exe" -Protocol TCP -LocalPort 8000 -Action Allow -Profile Private,Domain
 ```
-*(If you use a custom port like `--port 8080`, replace `8000` with `8080`.)*
+*(Run from inside the DnD-Tool folder. If you use a custom port like `--port 8080`, replace `8000` with `8080`.)*
 
 ---
 

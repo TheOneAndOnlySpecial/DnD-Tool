@@ -56,6 +56,18 @@ from .models import (
 DICE_RE = re.compile(r"^\s*(\d*)d(\d+)\s*([+-]\s*\d+)?\s*(adv|dis)?\s*$", re.IGNORECASE)
 
 
+def _sanitize_local_image_url(value: Any, default: str = "") -> str:
+    """Allow only safe local /maps/ or /static/ image paths (blocks traversal & external URLs)."""
+    url = str(value or "").strip()[:300]
+    if not url:
+        return default
+    if any(bad in url for bad in ("..", "\\", "\x00", "\r", "\n", "//")):
+        return default
+    if url.startswith("/maps/") or url.startswith("/static/"):
+        return url
+    return default
+
+
 def parse_and_roll_dice(expression: str) -> dict[str, Any]:
     """Parse a simple tabletop dice expression like '1d20+5', '2d6+3', 'd20 adv'."""
     expr = expression.strip()
@@ -1395,9 +1407,10 @@ class CampaignManager:
                 room_id = new_id("room")
                 name = str(payload.get("name") or "New Room").strip()[:80] or "New Room"
                 parent_id = payload.get("parent_map_id") or None
-                bg_choice = str(payload.get("image_url") or "/static/assets/default-dungeon-map.png")
-                if not (bg_choice.startswith("/static/") or bg_choice.startswith("/maps/")):
-                    bg_choice = "/static/assets/default-dungeon-map.png"
+                bg_choice = _sanitize_local_image_url(
+                    payload.get("image_url"),
+                    default="/static/assets/default-dungeon-map.png",
+                )
                 w = max(320, min(4000, int(payload.get("width") or 1152)))
                 h = max(240, min(4000, int(payload.get("height") or 704)))
                 grid_sz = max(20, min(240, int(payload.get("grid_size") or 64)))
@@ -2996,7 +3009,10 @@ class CampaignManager:
                     "id": rid,
                     "name": str(payload.get("name") or "New Room").strip(),
                     "description": str(payload.get("description") or "").strip(),
-                    "image_url": str(payload.get("image_url") or "/static/assets/default-dungeon-map.png"),
+                    "image_url": _sanitize_local_image_url(
+                        payload.get("image_url"),
+                        default="/static/assets/default-dungeon-map.png",
+                    ),
                     "width": int(payload.get("width") or 1344),
                     "height": int(payload.get("height") or 756),
                     "grid_size": max(20, min(240, int(payload.get("grid_size") or 64))),
@@ -4496,7 +4512,7 @@ class CampaignManager:
                     "id": hid,
                     "title": str(payload.get("title") or "Untitled Handout").strip()[:100],
                     "category": str(payload.get("category") or "Lore")[:30],
-                    "image_url": str(payload.get("image_url") or "").strip()[:300],
+                    "image_url": _sanitize_local_image_url(payload.get("image_url")),
                     "summary": str(payload.get("summary") or "").strip()[:240],
                     "body": str(payload.get("body") or "").strip(),
                     "dm_notes": str(payload.get("dm_notes") or "").strip(),
@@ -4584,7 +4600,7 @@ class CampaignManager:
                         "handout_id": None,
                         "title": str(payload.get("title") or "Scene Spotlight").strip()[:100],
                         "category": str(payload.get("category") or "Scene")[:30],
-                        "image_url": str(payload.get("image_url") or "").strip()[:300],
+                        "image_url": _sanitize_local_image_url(payload.get("image_url")),
                         "summary": str(payload.get("summary") or "").strip()[:240],
                         "body": str(payload.get("body") or "").strip(),
                         "target": target,

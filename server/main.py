@@ -12,7 +12,7 @@ import time
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
@@ -36,6 +36,8 @@ ALLOWED_IMAGE_FORMATS: dict[str, str] = {
 MAX_WS_MESSAGE_BYTES = 256 * 1024  # 256 KB per WS frame
 MAX_UPLOAD_IMAGE_BYTES = 25 * 1024 * 1024
 MAX_UPLOAD_PDF_BYTES = 15 * 1024 * 1024
+MAX_HTTP_BODY_BYTES = 30 * 1024 * 1024
+MAX_CHAR_JSON_BYTES = 512 * 1024
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
@@ -190,6 +192,27 @@ app = FastAPI(
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
+    # Reject path traversal, backslashes, null bytes, and hidden dotfiles before routing
+    raw_path_bytes = request.scope.get("raw_path") or b""
+    raw_path = raw_path_bytes.decode("latin1", "ignore") if raw_path_bytes else request.url.path
+    decoded_path = unquote(raw_path)
+    if any(
+        bad in raw_path or bad in decoded_path
+        for bad in ("..", "\\", "\x00", "/.")
+    ):
+        return JSONResponse(status_code=400, content={"detail": "Invalid request path."})
+
+    # Enforce HTTP body size bounds before buffering large requests
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            cl_val = int(content_length)
+        except ValueError:
+            return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header."})
+        limit = MAX_CHAR_JSON_BYTES if request.url.path == "/api/characters/import-json" else MAX_HTTP_BODY_BYTES
+        if cl_val > limit:
+            return JSONResponse(status_code=413, content={"detail": "Request payload exceeds maximum allowed size."})
+
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
@@ -209,8 +232,8 @@ async def add_security_headers(request: Request, call_next):
     return response
 
 
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-app.mount("/maps", StaticFiles(directory=str(MAPS_DIR)), name="maps")
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR), html=False, follow_symlink=False), name="static")
+app.mount("/maps", StaticFiles(directory=str(MAPS_DIR), html=False, follow_symlink=False), name="maps")
 
 
 def _is_valid_dm_token(token: str | None) -> bool:
@@ -222,6 +245,23 @@ def _is_valid_dm_token(token: str | None) -> bool:
 def _verify_dm_token(token: str | None) -> None:
     if not _is_valid_dm_token(token):
         raise HTTPException(status_code=403, detail="DM authentication required.")
+
+
+async def _read_upload_bounded(file: UploadFile, max_bytes: int, label: str = "File") -> bytes:
+    """Read an uploaded file in bounded chunks so oversized payloads cannot exhaust RAM."""
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = 64 * 1024
+    while True:
+        chunk = await file.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            mb = max_bytes // (1024 * 1024)
+            raise HTTPException(status_code=413, detail=f"{label} is larger than {mb} MB.")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _validate_and_save_raster_image(content: bytes, prefix: str) -> tuple[str, int, int]:
@@ -426,7 +466,7 @@ async def upload_map(
     _verify_dm_token(x_dm_token)
 
     filename = Path(file.filename or "map.png").name
-    content = await file.read()
+    content = await _read_upload_bounded(file, MAX_UPLOAD_IMAGE_BYTES, label="Image")
     dest_name, width, height = _validate_and_save_raster_image(content, prefix="map")
     map_id = Path(dest_name).stem
 
@@ -629,7 +669,7 @@ async def upload_room_image(
 ) -> dict[str, Any]:
     """Upload a verified PNG/JPG/WebP/GIF image for a Saved Room without interrupting the live player map."""
     _verify_dm_token(x_dm_token)
-    content = await file.read()
+    content = await _read_upload_bounded(file, MAX_UPLOAD_IMAGE_BYTES, label="Image")
     dest_name, width, height = _validate_and_save_raster_image(content, prefix="rmimg")
     return {"ok": True, "image_url": f"/maps/{dest_name}", "width": width, "height": height}
 
@@ -641,7 +681,7 @@ async def upload_handout_image(
 ) -> dict[str, Any]:
     """Upload a verified PNG/JPG/WebP/GIF image for a Handout / Scene Spotlight / Codex entry."""
     _verify_dm_token(x_dm_token)
-    content = await file.read()
+    content = await _read_upload_bounded(file, MAX_UPLOAD_IMAGE_BYTES, label="Image")
     dest_name, width, height = _validate_and_save_raster_image(content, prefix="handout")
     return {"ok": True, "image_url": f"/maps/{dest_name}", "width": width, "height": height}
 
@@ -705,6 +745,9 @@ async def import_character_json(body: dict[str, Any], request: Request) -> dict[
     if not allowed:
         raise HTTPException(status_code=429, detail=f"Too many imports. Wait {retry_after}s.")
 
+    if len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > MAX_CHAR_JSON_BYTES:
+        raise HTTPException(status_code=413, detail="Character JSON file exceeds 512 KB limit.")
+
     sheet = body.get("character") or body.get("sheet") or body
     if not isinstance(sheet, dict) or not any(k in sheet for k in ("character_name", "hp", "abilities")):
         raise HTTPException(status_code=400, detail="File does not look like a character JSON export.")
@@ -722,6 +765,8 @@ async def import_character_pdf(
     request: Request,
     file: UploadFile = File(...),
     player_id: str | None = Form(default=None),
+    x_dm_token: str | None = Header(default=None),
+    x_player_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
     """Extract a D&D 5e / 2024 PDF character sheet, save to Character Library, and optionally load into a seat."""
     from .pdf_parser import parse_character_pdf
@@ -730,9 +775,21 @@ async def import_character_pdf(
     if not allowed:
         raise HTTPException(status_code=429, detail=f"Too many PDF imports. Wait {retry_after}s.")
 
-    content = await file.read()
-    if len(content) > MAX_UPLOAD_PDF_BYTES:
-        raise HTTPException(status_code=400, detail="PDF file is larger than 15 MB.")
+    # If targeting a live seated player, verify the caller is the DM or the owner of that seat
+    target = None
+    if player_id:
+        target = manager.find_player(player_id)
+        if not target:
+            raise HTTPException(status_code=404, detail="Target player seat not found.")
+        expected_tok = str(target.get("session_token") or "")
+        is_owner = bool(x_player_token and expected_tok and secrets.compare_digest(x_player_token, expected_tok))
+        if not (_is_valid_dm_token(x_dm_token) or is_owner):
+            raise HTTPException(
+                status_code=403,
+                detail="Only the Dungeon Master or the owner of this seat can overwrite its character sheet.",
+            )
+
+    content = await _read_upload_bounded(file, MAX_UPLOAD_PDF_BYTES, label="PDF file")
     if not content.startswith(b"%PDF-"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF document.")
 
@@ -748,14 +805,12 @@ async def import_character_pdf(
         owner_name=sheet.get("player_name") or "",
     )
 
-    if player_id:
-        target = manager.find_player(player_id)
-        if target:
-            loaded = copy.deepcopy(sheet)
-            loaded["player_name"] = target["name"]
-            target["sheet"] = loaded
-            manager.sync_player_sheet_to_tokens(target)
-            manager.save()
+    if target:
+        loaded = copy.deepcopy(sheet)
+        loaded["player_name"] = target["name"]
+        target["sheet"] = loaded
+        manager.sync_player_sheet_to_tokens(target)
+        manager.save()
 
     await manager.broadcast_state()
     return {"ok": True, "saved": saved}
@@ -778,9 +833,7 @@ async def parse_upgrade_pdf(
     if not allowed:
         raise HTTPException(status_code=429, detail=f"Too many PDF imports. Wait {retry_after}s.")
 
-    content = await file.read()
-    if len(content) > MAX_UPLOAD_PDF_BYTES:
-        raise HTTPException(status_code=400, detail="PDF file is larger than 15 MB.")
+    content = await _read_upload_bounded(file, MAX_UPLOAD_PDF_BYTES, label="PDF file")
     if not content.startswith(b"%PDF-"):
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF document.")
 

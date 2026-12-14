@@ -126,18 +126,34 @@ def _extract_fields_from_chunk(chunk: bytes, fields: dict[str, str]) -> None:
                 fields[name] = cleaned
 
 
+MAX_PDF_STREAMS = 250
+MAX_PDF_STREAM_COMPRESSED_BYTES = 2_000_000
+MAX_PDF_STREAM_DECOMPRESSED_BYTES = 4 * 1024 * 1024   # 4 MB per stream
+MAX_PDF_TOTAL_DECOMPRESSED_BYTES = 16 * 1024 * 1024   # 16 MB total per PDF
+
+
 def extract_pdf_acroform_fields(pdf_bytes: bytes) -> dict[str, str]:
-    """Extract all AcroForm field name -> text value mappings from a PDF."""
+    """Extract all AcroForm field name -> text value mappings from a PDF (zip-bomb safe)."""
     fields: dict[str, str] = {}
     _extract_fields_from_chunk(pdf_bytes, fields)
 
-    # Also decompress FlateDecode object streams (e.g., PDF 1.5+ ObjStm) if present
+    # Also decompress FlateDecode object streams (e.g., PDF 1.5+ ObjStm) with strict size caps
+    total_decompressed = 0
+    stream_count = 0
     for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", pdf_bytes, re.S):
+        stream_count += 1
+        if stream_count > MAX_PDF_STREAMS or total_decompressed >= MAX_PDF_TOTAL_DECOMPRESSED_BYTES:
+            break
         stream_data = m.group(1)
-        if len(stream_data) > 2_000_000:
+        if len(stream_data) > MAX_PDF_STREAM_COMPRESSED_BYTES:
             continue
         try:
-            decompressed = zlib.decompress(stream_data)
+            decomp = zlib.decompressobj()
+            decompressed = decomp.decompress(stream_data, MAX_PDF_STREAM_DECOMPRESSED_BYTES + 1)
+            if len(decompressed) > MAX_PDF_STREAM_DECOMPRESSED_BYTES or decomp.unconsumed_tail:
+                # Reject oversized / potential zip-bomb stream safely
+                continue
+            total_decompressed += len(decompressed)
             if b"/T" in decompressed:
                 _extract_fields_from_chunk(decompressed, fields)
         except Exception:

@@ -1592,7 +1592,7 @@ class TabletopEndToEndTest(unittest.TestCase):
                 ws_p1.close()
             ws_dm.close()
 
-    def test_v19_modern_web_guidance_frontend_contract(self):
+    def test_rg_v19_modern_web_guidance_frontend_contract(self):
         """Verify v1.9 Modern Web Guidance frontend upgrades & strict CSP integrity."""
         with urllib.request.urlopen(f"{BASE_URL}/", timeout=5) as resp:
             self.assertEqual(resp.status, 200)
@@ -1633,8 +1633,105 @@ class TabletopEndToEndTest(unittest.TestCase):
         self.assertIn("prefers-reduced-motion: reduce", css)
         self.assertIn("content-visibility: auto;", css)
 
+    def test_rh_v19_security_hardening_no_file_browsing_or_rce(self):
+        """Verify strict protection against path traversal, directory listing, symlink escape, zip-bombs, and seat hijack."""
+        import http.client
+        import zlib
+        from server.pdf_parser import extract_pdf_acroform_fields
+
+        def raw_get(path: str) -> int:
+            conn = http.client.HTTPConnection("127.0.0.1", TEST_PORT, timeout=5)
+            try:
+                conn.request("GET", path)
+                return conn.getresponse().status
+            finally:
+                conn.close()
+
+        # 1. Path traversal, dotfiles, unmounted internals, and directory listings must all be blocked
+        self.assertEqual(raw_get("/static/%2e%2e/server/main.py"), 400)
+        self.assertEqual(raw_get("/maps/%2e%2e/campaign.db"), 400)
+        self.assertEqual(raw_get("/static/.env"), 400)
+        self.assertEqual(raw_get("/static/..%5cserver/main.py"), 400)
+        self.assertEqual(raw_get("/static/"), 404)
+        self.assertEqual(raw_get("/maps/"), 404)
+        self.assertEqual(raw_get("/data/campaign.db"), 404)
+        self.assertEqual(raw_get("/server/main.py"), 404)
+
+        # 2. Symlink escape out of data/maps must be rejected (follow_symlink=False)
+        maps_dir = PROJECT_DIR / "data" / "maps"
+        maps_dir.mkdir(parents=True, exist_ok=True)
+        sym_path = maps_dir / "_test_escape_link.txt"
+        try:
+            if sym_path.exists() or sym_path.is_symlink():
+                sym_path.unlink()
+            sym_path.symlink_to(PROJECT_DIR / "README.md")
+            self.assertEqual(raw_get("/maps/_test_escape_link.txt"), 404)
+        finally:
+            if sym_path.exists() or sym_path.is_symlink():
+                sym_path.unlink()
+
+        # 3. Oversized character JSON (> 512 KB) must be rejected with 413
+        big_payload = {"character_name": "Bloat", "notes": "A" * (600 * 1024)}
+        st_big, _ = http_json("POST", "/api/characters/import-json", big_payload)
+        self.assertEqual(st_big, 413)
+
+        # 4. PDF FlateDecode zip-bomb (20 MB of zeros compressed to ~20 KB) must be safely ignored
+        bomb_stream = zlib.compress(b"\x00" * (20 * 1024 * 1024))
+        bomb_pdf = b"%PDF-1.7\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n" + bomb_stream + b"\nendstream\nendobj\n"
+        fields = extract_pdf_acroform_fields(bomb_pdf)
+        self.assertEqual(fields, {})
+
+        # 5. Unauthenticated LAN caller cannot overwrite another player's seat via /api/characters/import-pdf
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        dm_token = dm_auth["token"]
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_token}", timeout=5)
+        try:
+            ws_recv_until(ws_dm, "state")
+            ws_call(ws_dm, "sec_reset", "reset_campaign", {})
+            _, p_auth = http_json("POST", "/api/auth/player", {"name": "SecHero", "character_name": "ProtectedHero"})
+            p_id = p_auth["player_id"]
+            p_token = p_auth["token"]
+
+            boundary = "----SecTestBoundary"
+            mini_pdf = b"%PDF-1.4\n1 0 obj\n<< /T (CharacterName) /V (Hijacked) >>\nendobj\n"
+            multipart = (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="player_id"\r\n\r\n'
+                f"{p_id}\r\n"
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="file"; filename="test.pdf"\r\n'
+                f"Content-Type: application/pdf\r\n\r\n"
+            ).encode("utf-8") + mini_pdf + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+            # Without token -> 403 Forbidden
+            req_noauth = urllib.request.Request(BASE_URL + "/api/characters/import-pdf", data=multipart, method="POST")
+            req_noauth.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+            with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                urllib.request.urlopen(req_noauth, timeout=5)
+            self.assertEqual(ctx_err.exception.code, 403)
+
+            # With seat owner's X-Player-Token -> 200 OK
+            req_ok = urllib.request.Request(BASE_URL + "/api/characters/import-pdf", data=multipart, method="POST")
+            req_ok.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+            req_ok.add_header("X-Player-Token", p_token)
+            with urllib.request.urlopen(req_ok, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+
+            # 6. External/traversal image_url is stripped server-side
+            ack_h, _ = ws_call(
+                ws_dm,
+                "sec_h1",
+                "save_handout",
+                {"title": "Test", "image_url": "https://evil.example/track.png"},
+            )
+            self.assertTrue(ack_h["ok"])
+            self.assertEqual(ack_h["handout"]["image_url"], "")
+        finally:
+            ws_dm.close()
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 
