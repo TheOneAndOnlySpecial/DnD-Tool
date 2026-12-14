@@ -28,7 +28,20 @@ Even if you allowed Python once, Windows blocks incoming LAN connections if the 
 2. Click your connected Wi-Fi network's name (or **Properties**).
 3. Under **Network profile type**, switch from **Public network** to **Private network**.
 
-### Fix C — Manual Windows Firewall Rule (PowerShell as Administrator)
+### Fix C — Add the Port Manually in Windows Firewall (Step-by-Step GUI)
+If you prefer to set up the rule yourself without running the batch file:
+1. Press the **Windows key**, type **`Windows Defender Firewall with Advanced Security`**, and open it.
+2. In the left sidebar, click **Inbound Rules**.
+3. In the right **Actions** sidebar, click **New Rule…**.
+4. Select **Port** → click **Next**.
+5. Select **TCP** and **Specific local ports**, type **`8000`** *(or your custom port)* → click **Next**.
+6. Select **Allow the connection** → click **Next**.
+7. Check **Domain** and **Private**, and **UNCHECK Public** *(so café/hotel Wi-Fi stays blocked)* → click **Next**.
+8. Give it a name such as **`DnD-Tool Tabletop (TCP 8000)`** → click **Finish**.
+9. *(Optional extra security — lock the rule to this folder's Python only)*: Double-click your new rule in **Inbound Rules** → open the **Programs and Services** tab → choose **This program** → click **Browse…** → select `<DnD-Tool folder>\.venv\Scripts\python.exe` → click **OK**.
+10. *(To remove it later)*: Right-click **`DnD-Tool Tabletop (TCP 8000)`** under **Inbound Rules** → click **Delete**.
+
+### Fix D — Manual Windows Firewall Rule (PowerShell as Administrator)
 ```powershell
 New-NetFirewallRule -DisplayName "DnD-Tool Tabletop (TCP 8000)" -Direction Inbound -Program "$PWD\.venv\Scripts\python.exe" -Protocol TCP -LocalPort 8000 -Action Allow -Profile Private,Domain
 ```
@@ -103,12 +116,46 @@ Apple devices block browsers from reaching `192.168.x.x` addresses unless Local 
 
 ---
 
-## 8. Third-Party Antivirus Firewalls
+## 8. Avast & Other Third-Party Antivirus Firewalls
 
-Security suites like **Norton, McAfee, Avast, AVG, Bitdefender, ESET, or Kaspersky** replace Windows Defender Firewall with their own firewall:
+> **Important:** When **Avast** (or Norton, McAfee, AVG, Bitdefender, ESET, Kaspersky) is installed, its built-in Firewall **replaces** Windows Defender Firewall — so adding a Windows Firewall rule alone will NOT unblock connections until you allow it in Avast too.
+
+### Avast Free Antivirus / Avast Premium Security
+
+#### Step 1 — Mark Your Wi-Fi Network as "Trusted" (Private)
+1. Open **Avast** → click **Protection** (left sidebar) → **Firewall**.
+2. Click the **Networks** tab.
+3. Find your active Wi-Fi network and make sure it is set to **Trusted** *(not **Untrusted** — Untrusted blocks all incoming LAN devices)*.
+
+#### Step 2 — Allow DnD-Tool's Python App in Avast Firewall
+1. Stay in **Protection** → **Firewall** → open the **Apps** tab.
+2. Check the **Blocked** tab (or search for `python`). If **`python.exe`** is listed as Blocked, click the **…** menu (or toggle) and change it to **Allow** *(or click **+ Add app**, browse to `<DnD-Tool folder>\.venv\Scripts\python.exe`, and allow it)*.
+
+#### Step 3 — Manually Allow TCP Port `8000` (Packet Rule)
+If Avast still blocks incoming connections from other devices on your Wi-Fi:
+1. Open **Avast** → **Protection** → **Firewall**.
+2. Click the **Settings (gear icon)** in the top-right corner of the Firewall screen.
+3. Click **View Firewall rules** (or **Basic rules / Packet rules**).
+4. Open the **Packet rules** tab → click **+ Add rule** (or **New rule**):
+   - **Name**: `DnD-Tool Tabletop`
+   - **Action**: **Allow**
+   - **Protocol**: **TCP**
+   - **Direction**: **In** *(or **In/Out**)*
+   - **Local port**: **`8000`** *(or your custom port)*
+   - **Profile / Network**: **Trusted (Private)** only *(leave Untrusted/Public blocked)*
+5. Click **Save** and move the rule near the top if Avast lists a generic "Block" rule above it.
+6. *(Optional)* In Avast **Menu → Settings → Protection → Firewall**, make sure **Internet Connection Sharing mode** is **OFF** unless using a Windows Mobile Hotspot, and check that **Avast SecureLine VPN** is disconnected.
+
+### Avast One
+1. Open **Avast One** → click **Explore** → **Firewall**.
+2. Under **Networks**, switch your current Wi-Fi from **Untrusted** to **Trusted**.
+3. Open **Blocked & Allowed apps** (or **Firewall → Apps**), click **+ Allow app**, and select `<DnD-Tool folder>\.venv\Scripts\python.exe`.
+4. If Avast One's **VPN** is turned on, pause it while hosting over local Wi-Fi (or enable **Allow local network access** in VPN settings).
+
+### Other Antivirus Firewalls (Norton, McAfee, AVG, Bitdefender, Kaspersky)
 1. Open your antivirus app's **Firewall / Network Protection** settings.
 2. Mark your current Wi-Fi network as **Trusted / Home / Private** (not Public).
-3. Allow incoming **TCP port 8000** or allow `.venv\Scripts\python.exe`.
+3. Allow incoming **TCP port `8000`** or allow `<DnD-Tool folder>\.venv\Scripts\python.exe`.
 
 ---
 
