@@ -118,6 +118,18 @@ export class BattleMapController {
     this.hoverWorld = null;
     this.pings = [];
 
+    // Multi-touch gesture state (pinch-to-zoom, two-finger pan, long-press context menu, double-tap)
+    this._touchPointers = new Map();
+    this._pinchState = null;
+    this._longPress = null;
+    this._lastTouchTap = null;
+    this._suppressNextTouchEnd = false;
+    this._isTouchMode =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(pointer: coarse)").matches;
+    this._lastPointerType = this._isTouchMode ? "touch" : "mouse";
+
     this._bindEvents();
     this.updateControlHintPill();
     this._startLoop();
@@ -152,6 +164,10 @@ export class BattleMapController {
     if (!pill) return;
     if (this.isMasterControlLockedForViewer()) {
       pill.textContent = "DM Master Control Active · Viewing Mirrored DM Screen (Controls Locked)";
+      return;
+    }
+    if (this._isTouchMode) {
+      pill.textContent = "Drag: Move / Pan · Pinch: Zoom · Hold: Menu · Double-Tap: Ping / Enter";
       return;
     }
     const panText =
@@ -273,6 +289,7 @@ export class BattleMapController {
     this.canvas.addEventListener("pointerdown", (e) => this._onPointerDown(e));
     window.addEventListener("pointermove", (e) => this._onPointerMove(e));
     window.addEventListener("pointerup", (e) => this._onPointerUp(e));
+    window.addEventListener("pointercancel", (e) => this._onPointerCancel(e));
     this.canvas.addEventListener("wheel", (e) => this._onWheel(e), { passive: false });
     this.canvas.addEventListener("dblclick", (e) => this._onDblClick(e));
     this.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
@@ -666,9 +683,13 @@ export class BattleMapController {
     return blocked;
   }
 
+  _touchHitPad() {
+    return this._lastPointerType === "touch" ? 12 / Math.max(0.5, this.zoom) : 0;
+  }
+
   hitTestBoxResizeHandle(wx, wy, map) {
     if (!this.isDM() || !map) return null;
-    const hitR = Math.max(12, 13 / Math.max(0.5, this.zoom));
+    const hitR = Math.max(12, 13 / Math.max(0.5, this.zoom)) + this._touchHitPad();
     const checkBox = (kind, id, x, y, w, h) => {
       const corners = [
         { corner: "nw", hx: x, hy: y, cursor: "nwse-resize" },
@@ -702,6 +723,7 @@ export class BattleMapController {
   }
 
   _canPanOnLmbEmpty(e = null) {
+    if (e?.pointerType === "touch") return true;
     const ctrlHeld = Boolean(e?.ctrlKey || e?.metaKey || this._keys.ctrl);
     const spaceHeld = Boolean(this._keys.space);
     const altHeld = Boolean(e?.altKey || this._keys.alt);
@@ -1202,14 +1224,15 @@ export class BattleMapController {
     const tok = this.getMapTokens().find((t) => t.id === this.selectedTokenId);
     if (!tok) return null;
     const hp = this.resizeHandlePos(tok, map);
-    return Math.hypot(wx - hp.x, wy - hp.y) <= Math.max(14 / this.zoom, 12) ? tok : null;
+    return Math.hypot(wx - hp.x, wy - hp.y) <= Math.max(14 / this.zoom, 12) + this._touchHitPad() ? tok : null;
   }
 
   hitTestToken(wx, wy, map) {
     const tokens = this.getMapTokens();
+    const pad = 4 / this.zoom + this._touchHitPad();
     for (let i = tokens.length - 1; i >= 0; i--) {
       const t = tokens[i];
-      if (Math.hypot(wx - t.x, wy - t.y) <= this.tokenRadius(t, map) + 4 / this.zoom) {
+      if (Math.hypot(wx - t.x, wy - t.y) <= this.tokenRadius(t, map) + pad) {
         return t;
       }
     }
@@ -1218,31 +1241,33 @@ export class BattleMapController {
 
   hitTestChest(wx, wy) {
     const chests = this.getMapChests();
+    const pad = 22 + this._touchHitPad();
     for (let i = chests.length - 1; i >= 0; i--) {
       const c = chests[i];
-      if (Math.abs(wx - c.x) <= 22 && Math.abs(wy - c.y) <= 22) return c;
+      if (Math.abs(wx - c.x) <= pad && Math.abs(wy - c.y) <= pad) return c;
     }
     return null;
   }
 
   hitTestMarker(wx, wy) {
     const markers = this.getMapMarkers();
+    const hitR = Math.max(18, 20 / Math.max(0.6, this.zoom)) + this._touchHitPad();
     for (let i = markers.length - 1; i >= 0; i--) {
       const mk = markers[i];
-      if (Math.hypot(wx - mk.x, wy - mk.y) <= Math.max(18, 20 / Math.max(0.6, this.zoom))) return mk;
+      if (Math.hypot(wx - mk.x, wy - mk.y) <= hitR) return mk;
     }
     return null;
   }
 
   hitTestPortal(wx, wy, preferDoorsFirst = true) {
     const portals = this.getMapPortals();
+    const doorHitR = Math.max(22, 24 / Math.max(0.6, this.zoom)) + this._touchHitPad();
     // Check point doors / hidden doors first so they win over large room_box rectangles
     if (preferDoorsFirst) {
       for (let i = portals.length - 1; i >= 0; i--) {
         const p = portals[i];
         if (p.kind !== "room_box") {
-          const hitR = Math.max(22, 24 / Math.max(0.6, this.zoom));
-          if (Math.hypot(wx - p.x, wy - p.y) <= hitR) return p;
+          if (Math.hypot(wx - p.x, wy - p.y) <= doorHitR) return p;
         }
       }
     }
@@ -1251,8 +1276,7 @@ export class BattleMapController {
       if (p.kind === "room_box") {
         if (wx >= p.x && wx <= p.x + p.w && wy >= p.y && wy <= p.y + p.h) return p;
       } else {
-        const hitR = Math.max(22, 24 / Math.max(0.6, this.zoom));
-        if (Math.hypot(wx - p.x, wy - p.y) <= hitR) return p;
+        if (Math.hypot(wx - p.x, wy - p.y) <= doorHitR) return p;
       }
     }
     return null;
@@ -1260,9 +1284,10 @@ export class BattleMapController {
 
   hitTestDecoration(wx, wy) {
     const decs = this.getMapDecorations();
+    const pad = this._touchHitPad();
     for (let i = decs.length - 1; i >= 0; i--) {
       const d = decs[i];
-      const rad = 24 * Number(d.scale || 1.0);
+      const rad = 24 * Number(d.scale || 1.0) + pad;
       if (Math.hypot(wx - d.x, wy - d.y) <= rad) return d;
     }
     return null;
@@ -1307,13 +1332,63 @@ export class BattleMapController {
     return "gargantuan";
   }
 
-  // --- Pointer Events (Distinct LMB vs RMB) ---
+  // --- Pointer & Multi-Touch Events (Desktop LMB/RMB + Touch Pinch/Pan/Long-Press) ---
+
+  _cancelLongPress() {
+    if (this._longPress?.timerId) {
+      clearTimeout(this._longPress.timerId);
+    }
+    this._longPress = null;
+  }
+
+  _cancelActiveCanvasInteractions() {
+    this.panning = null;
+    this.rmbDown = null;
+    this.draggingToken = null;
+    this.draggingChest = null;
+    this.draggingMarker = null;
+    this.draggingAnnotation = null;
+    this.draggingDecoration = null;
+    this.draggingPortal = null;
+    this.resizingToken = null;
+    this.resizingBox = null;
+    this.fogPainting = false;
+    this.pendingFogStroke = null;
+    this.lastFogStamp = null;
+    this.drawingFogBox = null;
+    this.drawingFogCircle = null;
+    this.noGoPainting = false;
+    this.pendingNoGoStroke = null;
+    this.lastNoGoStamp = null;
+    this.drawingNoGoBox = null;
+    this.drawingZone = null;
+    this.drawingPortalBox = null;
+    this.drawingAnnotation = null;
+    this.viewport?.classList.remove("panning");
+  }
+
+  _hasActiveDrawTool(map) {
+    if (!this.isDM() || !map) return false;
+    return (
+      this.noGoTool !== "off" ||
+      this.portalDrawMode !== "off" ||
+      this.zoneDrawMode ||
+      this.annotationTool !== "off" ||
+      (map.fog_enabled && this.fogTool !== "off")
+    );
+  }
 
   _onPointerDown(e) {
     const state = this.ctx.getState();
     const map = this.getActiveMap();
     if (!state || !map || state.map_hidden) return;
     this.hideContextMenu();
+
+    this._lastPointerType = e.pointerType || "mouse";
+    if (e.pointerType === "touch" && !this._isTouchMode) {
+      this._isTouchMode = true;
+      this.updateControlHintPill();
+    }
 
     // Lock out player interactions when DM Master Control / Screen Mirror is active
     if (this.isMasterControlLockedForViewer()) {
@@ -1324,6 +1399,60 @@ export class BattleMapController {
     const world = this.screenToWorld(e.clientX, e.clientY);
     this.hoverWorld = world;
     this._lastPointerClient = { x: e.clientX, y: e.clientY };
+
+    // Multi-touch handling: 2 fingers = Pinch-to-Zoom + Two-Finger Pan (works even during DM paint tools!)
+    if (e.pointerType === "touch") {
+      this._touchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (this._touchPointers.size >= 2) {
+        this._cancelLongPress();
+        this._cancelActiveCanvasInteractions();
+        this._lastTouchTap = null;
+        const pts = Array.from(this._touchPointers.values());
+        const p1 = pts[0];
+        const p2 = pts[1];
+        const rect = this.canvas.getBoundingClientRect();
+        const midX = (p1.x + p2.x) / 2;
+        const midY = (p1.y + p2.y) / 2;
+        this._pinchState = {
+          startDist: Math.max(12, Math.hypot(p2.x - p1.x, p2.y - p1.y)),
+          startZoom: this.zoom,
+          worldMidX: (midX - rect.left - this.panX) / this.zoom,
+          worldMidY: (midY - rect.top - this.panY) / this.zoom,
+          zoomedOutTriggered: false,
+        };
+        return;
+      }
+
+      // Single-finger long-press (460ms stationary hold) opens Context Menu on touch devices!
+      this._cancelLongPress();
+      if (!this._hasActiveDrawTool(map)) {
+        const lp = {
+          pointerId: e.pointerId,
+          startTs: performance.now(),
+          clientX: e.clientX,
+          clientY: e.clientY,
+          worldX: world.x,
+          worldY: world.y,
+          fired: false,
+          timerId: null,
+        };
+        lp.timerId = setTimeout(() => {
+          if (this._longPress !== lp || this._pinchState) return;
+          lp.fired = true;
+          this._suppressNextTouchEnd = true;
+          this._lastTouchTap = null;
+          this._cancelActiveCanvasInteractions();
+          try {
+            navigator.vibrate?.(12);
+          } catch {
+            // ignore
+          }
+          this._openContextMenu(lp.clientX, lp.clientY, lp.worldX, lp.worldY, map);
+        }, 460);
+        this._longPress = lp;
+      }
+    }
 
     // Right Mouse Button (RMB): supports BOTH RMB-drag pan AND quick RMB context menu!
     if (e.button === 2) {
@@ -1593,8 +1722,10 @@ export class BattleMapController {
       const hitDec = this.hitTestDecoration(world.x, world.y);
       if (hitDec) {
         this.selectedDecorationId = hitDec.id;
+        this.selectedTokenId = null;
         this.selectedPortalId = null;
         this.selectedNoGoId = null;
+        this.renderQuickbar();
         this.draggingDecoration = {
           decorationId: hitDec.id,
           offsetX: world.x - hitDec.x,
@@ -1631,6 +1762,7 @@ export class BattleMapController {
         this.selectedPortalId = hitDoor.id;
         this.selectedNoGoId = null;
         this.selectedTokenId = null;
+        this.selectedDecorationId = null;
         this.renderQuickbar();
       } else {
         const hitNg = [...(map.no_go_strokes || [])]
@@ -1640,6 +1772,7 @@ export class BattleMapController {
           this.selectedNoGoId = hitNg.id;
           this.selectedPortalId = null;
           this.selectedTokenId = null;
+          this.selectedDecorationId = null;
           this.renderQuickbar();
         } else {
           this.selectedPortalId = null;
@@ -1649,13 +1782,14 @@ export class BattleMapController {
     }
 
     // Empty map LMB -> deselect & pan (if allowed by user's pan control option!)
+    const hadSelection = Boolean(this.selectedTokenId || this.selectedDecorationId);
     this.selectedDecorationId = null;
-    if (this.selectedTokenId) {
-      this.selectedTokenId = null;
+    this.selectedTokenId = null;
+    if (hadSelection) {
       this.renderQuickbar();
     }
     if (this._canPanOnLmbEmpty(e)) {
-      this.panning = { startX: e.clientX, startY: e.clientY, origPanX: this.panX, origPanY: this.panY };
+      this.panning = { startX: e.clientX, startY: e.clientY, origPanX: this.panX, origPanY: this.panY, pointerType: e.pointerType || "mouse" };
       this.viewport.classList.add("panning");
     }
     this._updateCursor(e);
@@ -1664,6 +1798,50 @@ export class BattleMapController {
   _onPointerMove(e) {
     const map = this.getActiveMap();
     if (!map) return;
+
+    if (e.pointerType === "touch" && this._touchPointers.has(e.pointerId)) {
+      this._touchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      // Two-finger Pinch-to-Zoom & Pan anchored to exact finger midpoint
+      if (this._pinchState && this._touchPointers.size >= 2) {
+        const pts = Array.from(this._touchPointers.values());
+        const p1 = pts[0];
+        const p2 = pts[1];
+        const rect = this.canvas.getBoundingClientRect();
+        const curDist = Math.max(12, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+        const midX = (p1.x + p2.x) / 2;
+        const midY = (p1.y + p2.y) / 2;
+        const scale = curDist / this._pinchState.startDist;
+        const nextZoom = Math.max(0.2, Math.min(3.5, this._pinchState.startZoom * scale));
+
+        this.zoom = nextZoom;
+        this.panX = midX - rect.left - this._pinchState.worldMidX * this.zoom;
+        this.panY = midY - rect.top - this._pinchState.worldMidY * this.zoom;
+
+        // Pinching far out inside a linked Room returns smoothly to the Whole Map
+        if (
+          nextZoom <= 0.24 &&
+          scale < 0.72 &&
+          !this._pinchState.zoomedOutTriggered &&
+          this.getParentBigMap(map) &&
+          !this._camAnim
+        ) {
+          this._pinchState.zoomedOutTriggered = true;
+          this.zoomOutToParentMap();
+          return;
+        }
+        this._maybeBroadcastDMViewport(false);
+        return;
+      }
+
+      // Cancel long-press if finger starts dragging
+      if (this._longPress && this._longPress.pointerId === e.pointerId) {
+        if (Math.hypot(e.clientX - this._longPress.clientX, e.clientY - this._longPress.clientY) > 10) {
+          this._cancelLongPress();
+        }
+      }
+    }
+
     const world = this.screenToWorld(e.clientX, e.clientY);
     this.hoverWorld = world;
     this._lastPointerClient = { x: e.clientX, y: e.clientY };
@@ -1873,9 +2051,54 @@ export class BattleMapController {
     this._updateCursor(e);
   }
 
+  _onPointerCancel(e) {
+    if (e.pointerType === "touch") {
+      this._touchPointers.delete(e.pointerId);
+      if (this._touchPointers.size < 2) {
+        this._pinchState = null;
+      }
+      if (this._touchPointers.size === 0) {
+        this._suppressNextTouchEnd = false;
+      }
+    }
+    this._cancelLongPress();
+    this._cancelActiveCanvasInteractions();
+    this._updateCursor(e);
+  }
+
   async _onPointerUp(e) {
     const map = this.getActiveMap();
     const state = this.ctx.getState();
+
+    // Multi-touch release & long-press cleanup
+    if (e.pointerType === "touch") {
+      this._touchPointers.delete(e.pointerId);
+
+      if (this._pinchState) {
+        if (this._touchPointers.size < 2) {
+          this._pinchState = null;
+          this._maybeBroadcastDMViewport(true);
+          if (this._touchPointers.size === 1) {
+            this._suppressNextTouchEnd = true;
+          }
+        }
+        return;
+      }
+
+      if (this._longPress && this._longPress.pointerId === e.pointerId) {
+        const fired = this._longPress.fired;
+        this._cancelLongPress();
+        if (fired) {
+          if (this._touchPointers.size === 0) this._suppressNextTouchEnd = false;
+          return;
+        }
+      }
+
+      if (this._suppressNextTouchEnd) {
+        if (this._touchPointers.size === 0) this._suppressNextTouchEnd = false;
+        return;
+      }
+    }
 
     // RMB release: if not dragged, open Context Menu!
     if (this.rmbDown) {
@@ -1891,9 +2114,22 @@ export class BattleMapController {
     }
 
     if (this.panning) {
+      const panInfo = this.panning;
       this.panning = null;
       this.viewport.classList.remove("panning");
       this._maybeBroadcastDMViewport(true);
+
+      // Clean double-tap detection on touchscreens (since touch-action: none suppresses browser dblclick)
+      if (panInfo.pointerType === "touch" && Math.hypot(e.clientX - panInfo.startX, e.clientY - panInfo.startY) < 12) {
+        const now = performance.now();
+        const prev = this._lastTouchTap;
+        if (prev && now - prev.ts < 340 && Math.hypot(e.clientX - prev.clientX, e.clientY - prev.clientY) < 32) {
+          this._lastTouchTap = null;
+          this._handleDoubleAction(e.clientX, e.clientY);
+          return;
+        }
+        this._lastTouchTap = { ts: now, clientX: e.clientX, clientY: e.clientY };
+      }
     }
 
     if (this.resizingBox && map) {
@@ -2307,18 +2543,22 @@ export class BattleMapController {
   }
 
   _onDblClick(e) {
+    this._handleDoubleAction(e.clientX, e.clientY);
+  }
+
+  _handleDoubleAction(clientX, clientY) {
     const map = this.getActiveMap();
     if (!map || this.ctx.getState()?.map_hidden || this.isMasterControlLockedForViewer()) return;
-    // Double-click finishes an active Fog Polygon!
+    // Double-click / double-tap finishes an active Fog Polygon!
     if (this.isDM() && map.fog_enabled && (this.fogTool === "reveal_poly" || this.fogTool === "hide_poly")) {
       if (this.fogPolyPoints.length >= 3) this.commitFogPolygon();
       return;
     }
     if (this.isDM() && ((map.fog_enabled && this.fogTool !== "off") || this.zoneDrawMode || this.annotationTool !== "off" || this.portalDrawMode !== "off" || this.noGoTool !== "off")) return;
 
-    const world = this.screenToWorld(e.clientX, e.clientY);
+    const world = this.screenToWorld(clientX, clientY);
 
-    // Double-click on an Interaction Box, Door, or Hidden Door -> Smooth Zoom-In into Linked Room!
+    // Double-click / double-tap on an Interaction Box, Door, or Hidden Door -> Smooth Zoom-In into Linked Room!
     const portal = this.hitTestPortal(world.x, world.y, true);
     if (portal) {
       this.activatePortal(portal, map);
@@ -2453,9 +2693,11 @@ export class BattleMapController {
     }
 
     this.ctxMenu.classList.remove("hidden");
+    const bottomSafe = window.innerWidth <= 768 ? 72 : 12;
+    this.ctxMenu.style.maxHeight = `${Math.max(180, window.innerHeight - bottomSafe - 24)}px`;
     const rect = this.ctxMenu.getBoundingClientRect();
     const left = Math.min(window.innerWidth - rect.width - 12, Math.max(10, clientX));
-    const top = Math.min(window.innerHeight - rect.height - 12, Math.max(10, clientY));
+    const top = Math.min(window.innerHeight - rect.height - bottomSafe, Math.max(10, clientY));
     this.ctxMenu.style.left = `${left}px`;
     this.ctxMenu.style.top = `${top}px`;
   }
@@ -2984,6 +3226,60 @@ export class BattleMapController {
     const state = this.ctx.getState();
     const map = this.getActiveMap();
     const hintPill = document.getElementById("map-hint-pill");
+    const dm = this.isDM();
+
+    // DM Decoration touch quickbar (rotate/scale/hide/delete props without needing keyboard 'R' or RMB!)
+    if (state && map && dm && !this.selectedTokenId && this.selectedDecorationId) {
+      const dec = this.getMapDecorations().find((d) => d.id === this.selectedDecorationId);
+      if (dec) {
+        const meta = DECORATION_CATALOG.find((c) => c.kind === dec.kind);
+        const dSig = JSON.stringify({
+          decId: dec.id,
+          label: dec.label || meta?.name || dec.kind,
+          rot: dec.rotation || 0,
+          scale: dec.scale || 1,
+          hidden: !!dec.hidden,
+        });
+        if (dSig === this._lastQuickbarSig) return;
+        this._lastQuickbarSig = dSig;
+        this.quickbar.classList.remove("hidden");
+        hintPill?.classList.add("hidden");
+        this.quickbar.innerHTML = `
+          <span class="badge">PROP</span>
+          <strong>${esc(dec.label || meta?.name || dec.kind)}</strong>
+          <button id="btn-dec-rot" class="btn btn-xs" type="button">↻ 45°</button>
+          <button id="btn-dec-sm" class="btn btn-xs" type="button">− Size</button>
+          <button id="btn-dec-lg" class="btn btn-xs" type="button">+ Size</button>
+          <button id="btn-dec-hide" class="btn btn-xs btn-toggle ${dec.hidden ? "active" : ""}" type="button">${dec.hidden ? "Hidden" : "Visible"}</button>
+          <button id="btn-dec-del" class="btn btn-xs btn-danger-ghost" type="button">Delete</button>
+          <button id="btn-close-qbar" class="btn btn-ghost btn-xs" type="button" aria-label="Close quickbar">✕</button>
+        `;
+        this.quickbar.querySelector("#btn-dec-rot")?.addEventListener("click", () => {
+          this.ctx.sendAction("update_map_decoration", { map_id: map.id, decoration_id: dec.id, rotation: (Number(dec.rotation || 0) + 45) % 360 });
+        });
+        this.quickbar.querySelector("#btn-dec-sm")?.addEventListener("click", () => {
+          this.ctx.sendAction("update_map_decoration", { map_id: map.id, decoration_id: dec.id, scale: Math.max(0.5, Number(dec.scale || 1) - 0.25) });
+        });
+        this.quickbar.querySelector("#btn-dec-lg")?.addEventListener("click", () => {
+          this.ctx.sendAction("update_map_decoration", { map_id: map.id, decoration_id: dec.id, scale: Math.min(3.0, Number(dec.scale || 1) + 0.25) });
+        });
+        this.quickbar.querySelector("#btn-dec-hide")?.addEventListener("click", () => {
+          this.ctx.sendAction("update_map_decoration", { map_id: map.id, decoration_id: dec.id, hidden: !dec.hidden });
+        });
+        this.quickbar.querySelector("#btn-dec-del")?.addEventListener("click", () => {
+          this.ctx.sendAction("delete_map_decoration", { map_id: map.id, decoration_id: dec.id });
+          this.selectedDecorationId = null;
+          this.renderQuickbar();
+        });
+        this.quickbar.querySelector("#btn-close-qbar")?.addEventListener("click", () => {
+          this.selectedDecorationId = null;
+          this.renderQuickbar();
+        });
+        return;
+      }
+      this.selectedDecorationId = null;
+    }
+
     if (!state || !map || !this.selectedTokenId) {
       if (this._lastQuickbarSig !== "hidden") {
         this._lastQuickbarSig = "hidden";
@@ -3004,7 +3300,6 @@ export class BattleMapController {
       return;
     }
 
-    const dm = this.isDM();
     const barShown = tok.faction === "enemy" ? this._isEnemyBarVisibleToPlayers(tok, state) : true;
     const qSig = JSON.stringify({
       dm,
@@ -3028,6 +3323,11 @@ export class BattleMapController {
     this.quickbar.classList.remove("hidden");
     hintPill?.classList.add("hidden");
 
+    const openTokCtx = (btnEl) => {
+      const r = btnEl.getBoundingClientRect();
+      this._openContextMenu(r.left, Math.max(12, r.top - 220), tok.x, tok.y, map);
+    };
+
     if (!dm) {
       const hpText = tok.hp !== null && tok.hp !== undefined ? `${tok.hp}/${tok.max_hp}${tok.temp_hp ? ` (+${tok.temp_hp})` : ""} HP` : tok.hp_status || "";
       const isMine = tok.owner_player_id === state.viewer?.player_id;
@@ -3037,9 +3337,11 @@ export class BattleMapController {
         <span class="badge">${esc(tok.size)}</span>
         ${hpText ? `<span class="mono" style="color:var(--text-secondary);">${esc(hpText)}</span>` : ""}
         ${tok.owner_player_id ? `<button id="btn-open-tok-sheet" class="btn btn-primary btn-xs" type="button">${isMine ? "Edit My Stats" : "View Sheet"}</button>` : ""}
-        <button id="btn-close-qbar" class="btn btn-ghost btn-xs" type="button">✕</button>
+        <button id="btn-tok-more" class="btn btn-xs" type="button" aria-label="More token actions">⋯</button>
+        <button id="btn-close-qbar" class="btn btn-ghost btn-xs" type="button" aria-label="Close quickbar">✕</button>
       `;
       this.quickbar.querySelector("#btn-open-tok-sheet")?.addEventListener("click", () => this.ctx.openPanel("sheet", { playerId: tok.owner_player_id }));
+      this.quickbar.querySelector("#btn-tok-more")?.addEventListener("click", (ev) => openTokCtx(ev.currentTarget));
       this.quickbar.querySelector("#btn-close-qbar")?.addEventListener("click", () => { this.selectedTokenId = null; this.renderQuickbar(); });
       return;
     }
@@ -3069,8 +3371,9 @@ export class BattleMapController {
         <button id="btn-tok-init" class="btn btn-xs" type="button">+ Init</button>
         ${tok.owner_player_id ? `<button id="btn-tok-sheet" class="btn btn-primary btn-xs" type="button">Sheet</button>` : ""}
         <button id="btn-tok-edit" class="btn btn-xs" type="button">Edit</button>
+        <button id="btn-tok-more" class="btn btn-xs" type="button" aria-label="More token actions">⋯</button>
         ${tok.faction !== "player" ? `<button id="btn-tok-del" class="btn btn-xs btn-danger-ghost" type="button">Delete</button>` : ""}
-        <button id="btn-close-qbar" class="btn btn-ghost btn-xs" type="button">✕</button>
+        <button id="btn-close-qbar" class="btn btn-ghost btn-xs" type="button" aria-label="Close quickbar">✕</button>
       </div>
     `;
 
@@ -3084,6 +3387,7 @@ export class BattleMapController {
     });
     this.quickbar.querySelector("#btn-tok-sheet")?.addEventListener("click", () => this.ctx.openPanel("sheet", { playerId: tok.owner_player_id }));
     this.quickbar.querySelector("#btn-tok-edit")?.addEventListener("click", () => this.openEditTokenModal(tok));
+    this.quickbar.querySelector("#btn-tok-more")?.addEventListener("click", (ev) => openTokCtx(ev.currentTarget));
     this.quickbar.querySelector("#btn-tok-del")?.addEventListener("click", () => { this.ctx.sendAction("delete_token", { token_id: tok.id }); this.selectedTokenId = null; this.renderQuickbar(); });
     this.quickbar.querySelector("#btn-close-qbar")?.addEventListener("click", () => { this.selectedTokenId = null; this.renderQuickbar(); });
   }
@@ -3879,6 +4183,29 @@ export class BattleMapController {
     g.roundRect(0, 0, map.width, map.height, 14);
     g.stroke();
     g.restore();
+
+    // Subtle radial feedback ring during touch long-press (context menu hold)
+    if (this._longPress && !this._longPress.fired) {
+      const elapsed = now - this._longPress.startTs;
+      if (elapsed > 110) {
+        const progress = Math.max(0, Math.min(1, (elapsed - 110) / 350));
+        const sx = this._longPress.clientX - rect.left;
+        const sy = this._longPress.clientY - rect.top;
+        g.save();
+        g.beginPath();
+        g.arc(sx, sy, 26, 0, Math.PI * 2);
+        g.strokeStyle = isLight ? "rgba(20, 21, 25, 0.2)" : "rgba(255, 255, 255, 0.22)";
+        g.lineWidth = 3;
+        g.stroke();
+        g.beginPath();
+        g.arc(sx, sy, 26, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * progress);
+        g.strokeStyle = isLight ? "#1b1d22" : "#f3f4f7";
+        g.lineWidth = 3;
+        g.lineCap = "round";
+        g.stroke();
+        g.restore();
+      }
+    }
 
     // Floating Brush Size Feedback Pill when using Scroll Wheel in Fog / No-Go Brush mode
     if (this._brushHudMsg && now < this._brushHudMsg.untilTs) {

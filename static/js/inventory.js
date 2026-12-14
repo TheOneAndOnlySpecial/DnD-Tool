@@ -91,7 +91,7 @@ export class InventoryController {
                 </div>`;
             })
             .join("")
-        : `<div style="color:var(--text-muted); font-size:12.5px; padding:8px 0;">Empty — drag items here from Personal Backpack to store them!</div>`;
+        : `<div style="color:var(--text-muted); font-size:12.5px; padding:8px 0;">Empty — tap → Bag or drag items here from Personal Backpack to store them!</div>`;
 
       sharedBodyHtml = `
         <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px;">
@@ -121,7 +121,7 @@ export class InventoryController {
     const personalItemsHtml = !targetPlayer
       ? `<div style="color:var(--text-muted); font-size:12.5px;">No players seated yet.</div>`
       : personalItems.length === 0
-        ? `<div style="color:var(--text-muted); font-size:12.5px; padding:8px 0;">Empty — drag items here from the Bag of Holding!</div>`
+        ? `<div style="color:var(--text-muted); font-size:12.5px; padding:8px 0;">Empty — tap Take or drag items here from the Bag of Holding!</div>`
         : personalItems
             .map((it) => {
               const otherPlayers = players.filter((p) => p.id !== targetPlayer.id);

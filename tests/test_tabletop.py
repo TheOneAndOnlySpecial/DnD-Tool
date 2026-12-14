@@ -1622,6 +1622,9 @@ class TabletopEndToEndTest(unittest.TestCase):
         self.assertIn("dnd_tabletop_theme_v1", init_js)
         self.assertIn('meta[name="color-scheme"]', init_js)
 
+        self.assertIn("viewport-fit=cover", html)
+        self.assertIn('<meta name="theme-color"', html)
+
         with urllib.request.urlopen(f"{BASE_URL}/static/css/styles.css", timeout=5) as resp:
             self.assertEqual(resp.status, 200)
             css = resp.read().decode("utf-8")
@@ -1632,6 +1635,16 @@ class TabletopEndToEndTest(unittest.TestCase):
         self.assertIn(":user-invalid", css)
         self.assertIn("prefers-reduced-motion: reduce", css)
         self.assertIn("content-visibility: auto;", css)
+        self.assertIn("@media (pointer: coarse)", css)
+        self.assertIn("touch-action: manipulation;", css)
+        self.assertIn("flex-direction: column-reverse;", css)
+
+        with urllib.request.urlopen(f"{BASE_URL}/static/js/map.js", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            map_js = resp.read().decode("utf-8")
+        self.assertIn("_touchPointers", map_js)
+        self.assertIn("_pinchState", map_js)
+        self.assertIn("_onPointerCancel", map_js)
 
     def test_rh_v19_security_hardening_no_file_browsing_or_rce(self):
         """Verify strict protection against path traversal, directory listing, symlink escape, zip-bombs, and seat hijack."""

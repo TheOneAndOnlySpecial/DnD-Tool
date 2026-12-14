@@ -529,6 +529,7 @@ label.field-label {
 #app-view {
   width: 100vw;
   height: 100vh;
+  height: 100dvh;
   margin: 0;
   padding: 0;
   display: flex;
@@ -541,6 +542,7 @@ label.field-label {
 .side-toolbar {
   width: 56px;
   height: 100vh;
+  height: 100dvh;
   flex-shrink: 0;
   background: var(--rail-bg);
   border-right: 1px solid var(--rail-border);
@@ -691,6 +693,7 @@ label.field-label {
   flex: 1;
   min-width: 0;
   height: 100vh;
+  height: 100dvh;
   margin: 0;
   padding: 0;
   display: flex;
@@ -1231,6 +1234,8 @@ body.role-player #dm-status-bar {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   animation: popScale 0.14s var(--ease-spring);
 }
 
@@ -2119,6 +2124,190 @@ body.popout-mode .player-roll-banner {
 }
 
 /* =========================================================
+   V2.0 TOUCH CONTROLS, COARSE-POINTER ERGONOMICS & MOBILE DOCK
+   ========================================================= */
+button, .btn, .rail-btn, .size-btn, .subtab, .ctx-item, .slot-pip, .seat-btn, .decor-tile {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+@media (hover: none) {
+  #app-view:not(.rail-expanded) .rail-btn::after,
+  #app-view:not(.rail-expanded) .rail-btn:hover::after {
+    display: none;
+  }
+  .btn:hover:not(:disabled) {
+    transform: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .btn { min-height: 36px; padding: 7px 12px; }
+  .btn-sm { min-height: 34px; padding: 6px 11px; }
+  .btn-xs { min-height: 32px; padding: 5px 10px; font-size: 12px; }
+  .rail-btn { height: 42px; }
+  .size-btn { min-width: 32px; min-height: 32px; padding: 4px 8px; font-size: 12px; }
+  .ctx-item { min-height: 40px; padding: 9px 12px; font-size: 13.5px; }
+  .floating-zoom-bar { padding: 4px; gap: 4px; }
+  .floating-zoom-bar .btn { min-width: 38px; min-height: 36px; font-size: 15px; }
+  .subtab { min-height: 36px; padding: 6px 11px; }
+  .slot-pip { min-width: 28px; min-height: 28px; }
+  input[type="range"] { min-height: 30px; }
+}
+
+/* Prevent iOS Safari automatic page zoom when focusing inputs on phones/tablets */
+@media (pointer: coarse) and (max-width: 900px) {
+  .input, .select, .textarea {
+    font-size: 16px;
+  }
+}
+
+/* Responsive Bottom Touch Dock for Phones & Portrait Tablets */
+@media (max-width: 768px) {
+  #app-view {
+    flex-direction: column-reverse;
+  }
+
+  .side-toolbar,
+  #app-view.rail-expanded .side-toolbar {
+    width: 100%;
+    height: auto;
+    min-height: 58px;
+    flex-direction: row;
+    align-items: center;
+    padding: 4px 6px calc(4px + env(safe-area-inset-bottom, 0px));
+    gap: 4px;
+    border-right: none;
+    border-top: 1px solid var(--rail-border);
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+
+  .side-toolbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .toolbar-top,
+  .rail-divider {
+    display: none;
+  }
+
+  .toolbar-nav,
+  .toolbar-group,
+  .toolbar-footer {
+    flex-direction: row;
+    align-items: center;
+    flex: 0 0 auto;
+    overflow: visible;
+    padding: 0;
+    border-top: none;
+    gap: 3px;
+  }
+
+  .rail-btn {
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    height: 48px;
+    min-width: 58px;
+    padding: 4px 7px;
+  }
+
+  .rail-btn .rail-label,
+  #app-view.rail-expanded .rail-label {
+    opacity: 1;
+    width: auto;
+    font-size: 9.5px;
+    line-height: 1.1;
+    text-align: center;
+    flex: 0 0 auto;
+  }
+
+  .rail-btn .rail-badge,
+  #app-view.rail-expanded .rail-badge {
+    position: absolute;
+    top: 3px;
+    right: 4px;
+    margin-left: 0;
+  }
+
+  .workspace-main {
+    flex: 1;
+    min-height: 0;
+    height: auto;
+    width: 100%;
+  }
+
+  .topbar {
+    height: auto;
+    min-height: 36px;
+    padding: 4px 8px;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+  }
+
+  .side-panel,
+  .side-panel.wide {
+    width: 100%;
+    border-left: none;
+  }
+
+  .workspace-stage.panel-open .floating-init-bar,
+  .workspace-stage.panel-open.panel-wide .floating-init-bar,
+  .workspace-stage.panel-open .floating-fog-bar,
+  .workspace-stage.panel-open.panel-wide .floating-fog-bar {
+    right: 8px;
+  }
+
+  .floating-fog-bar {
+    max-width: calc(100% - 16px);
+    padding: 6px 10px;
+    border-radius: 14px;
+  }
+
+  .floating-zoom-bar {
+    bottom: 8px;
+    left: 8px;
+  }
+
+  .token-quickbar,
+  .workspace-stage.panel-open .token-quickbar,
+  .workspace-stage.panel-open.panel-wide .token-quickbar {
+    left: 8px;
+    right: 8px;
+    bottom: 54px;
+    max-width: calc(100% - 16px);
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    justify-content: flex-start;
+    scrollbar-width: none;
+  }
+  .token-quickbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .toast-stack {
+    left: 10px;
+    right: 10px;
+    bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+    max-width: none;
+  }
+
+  dialog.modal-dialog {
+    width: min(540px, calc(100vw - 20px));
+    max-height: calc(100dvh - 32px);
+    padding: 16px;
+  }
+
+  .lobby-lan-bar {
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+}
+
+/* =========================================================
    OFFSCREEN LIST RENDERING & REDUCED MOTION ACCESSIBILITY
    ========================================================= */
 .side-panel-body .dict-card,
@@ -2141,3 +2330,4 @@ body.popout-mode .player-roll-banner {
     transition-duration: 0.1s !important;
   }
 }
+

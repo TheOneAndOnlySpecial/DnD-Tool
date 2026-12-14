@@ -105,6 +105,7 @@ export function initDelayedHelpTooltips() {
   };
 
   document.addEventListener("pointerover", (e) => {
+    if (e.pointerType === "touch") return;
     const target = e.target?.closest?.("button, [data-help], [data-tooltip], [title], input[type='range']");
     if (!target || target === activeEl) return;
 

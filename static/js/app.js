@@ -248,6 +248,10 @@ class TabletopApp {
     if (meta) {
       meta.content = syncMetaAuto ? "light dark" : next;
     }
+    const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeColorMeta) {
+      themeColorMeta.content = next === "light" ? "#d4d7dd" : "#0b0c0f";
+    }
     if (persist) {
       try {
         localStorage.setItem(THEME_KEY, next);
@@ -515,6 +519,65 @@ class TabletopApp {
     });
 
     this._initModalDialog();
+    this._initTouchUI();
+  }
+
+  _initTouchUI() {
+    // Re-fit/resize Battle Map cleanly on tablet/phone orientation rotation
+    window.addEventListener("orientationchange", () => {
+      setTimeout(() => this.mapCtrl?.resizeCanvas(), 180);
+    });
+
+    // Swipe-right gesture on Side Panel to smoothly close it on touchscreens
+    const panel = document.getElementById("side-panel");
+    if (!panel) return;
+    let swipe = null;
+    panel.addEventListener("touchstart", (e) => {
+      if (!panel.classList.contains("open") || e.touches.length !== 1) return;
+      const target = e.target;
+      if (target?.closest?.("input, textarea, select, [data-no-swipe], .passive-chips-scroll, .subtabs, .size-segmented")) {
+        return;
+      }
+      const t = e.touches[0];
+      swipe = { startX: t.clientX, startY: t.clientY, curX: t.clientX, active: false };
+    }, { passive: true });
+
+    panel.addEventListener("touchmove", (e) => {
+      if (!swipe || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      const dx = t.clientX - swipe.startX;
+      const dy = t.clientY - swipe.startY;
+      if (!swipe.active) {
+        // Lock into horizontal close swipe only if moving clearly right
+        if (dx > 18 && Math.abs(dx) > Math.abs(dy) * 1.45) {
+          swipe.active = true;
+          panel.style.transition = "none";
+        } else if (Math.abs(dy) > 14 || dx < -10) {
+          swipe = null;
+          return;
+        }
+      }
+      if (swipe.active) {
+        swipe.curX = t.clientX;
+        const shift = Math.max(0, dx);
+        panel.style.transform = `translateX(${shift}px)`;
+      }
+    }, { passive: true });
+
+    const finishSwipe = () => {
+      if (!swipe) return;
+      const wasActive = swipe.active;
+      const dx = swipe.curX - swipe.startX;
+      swipe = null;
+      if (!wasActive) return;
+      panel.style.transition = "";
+      panel.style.transform = "";
+      if (dx > 84) {
+        this.closePanel();
+      }
+    };
+    panel.addEventListener("touchend", finishSwipe, { passive: true });
+    panel.addEventListener("touchcancel", finishSwipe, { passive: true });
   }
 
   // --- Side Panel ---
