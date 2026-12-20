@@ -80,6 +80,7 @@ class TabletopApp {
     this._panelAnimTimer = null;
 
     const ctx = {
+      isPopout: this.isPopout,
       getState: () => this.state,
       getAuth: () => this.auth,
       getLobbyInfo: () => this.lobbyInfo,
@@ -104,24 +105,28 @@ class TabletopApp {
 
     this.mapCtrl = new BattleMapController(ctx);
     ctx.mapCtrl = this.mapCtrl;
-    this.sheetCtrl = new CharacterSheetController(ctx);
-    this.invCtrl = new InventoryController(ctx);
-    this.dmCtrl = new DMControlsController(ctx);
-    this.buildersCtrl = new BuildersController(ctx);
-    this.mapStudioCtrl = new MapStudioController(ctx);
-    this.enemyCtrl = new EnemyTrackerController(ctx);
-    this.upgradesCtrl = new UpgradesController(ctx);
-    this.messagesCtrl = new MessagesController(ctx);
-    this.fogCtrl = new FogStudioController(ctx);
-    this.dictCtrl = new DictionaryController(ctx);
-    this.rollPromptsCtrl = new RollPromptsController(ctx);
     this.journalCtrl = new JournalController(ctx);
-    this.merchantCtrl = new MerchantController(ctx);
+    if (!this.isPopout) {
+      this.sheetCtrl = new CharacterSheetController(ctx);
+      this.invCtrl = new InventoryController(ctx);
+      this.dmCtrl = new DMControlsController(ctx);
+      this.buildersCtrl = new BuildersController(ctx);
+      this.mapStudioCtrl = new MapStudioController(ctx);
+      this.enemyCtrl = new EnemyTrackerController(ctx);
+      this.upgradesCtrl = new UpgradesController(ctx);
+      this.messagesCtrl = new MessagesController(ctx);
+      this.fogCtrl = new FogStudioController(ctx);
+      this.dictCtrl = new DictionaryController(ctx);
+      this.rollPromptsCtrl = new RollPromptsController(ctx);
+      this.merchantCtrl = new MerchantController(ctx);
+    }
 
     this._initTheme();
     this._initLowDetail();
-    initDelayedHelpTooltips();
-    this._bindGlobalUI();
+    if (!this.isPopout) {
+      initDelayedHelpTooltips();
+      this._bindGlobalUI();
+    }
     this._initPopoutBridge();
     this._boot();
   }
@@ -196,7 +201,7 @@ class TabletopApp {
     const mode = sel?.value === "dm" ? "dm" : "player";
     this.popoutView = mode;
     const url = `/?popout=1&view=${encodeURIComponent(mode)}`;
-    const win = window.open(url, "dnd_tabletop_popout_map", "popup=yes,width=1280,height=800,resizable=yes");
+    const win = window.open(url, "dnd_tabletop_popout_map", "popup=yes,width=1280,height=720,resizable=yes");
     if (!win) {
       this.showToast("Popup blocked by browser — allow popups for this site to drag the map to another screen.", "warning");
       return;
@@ -374,9 +379,6 @@ class TabletopApp {
   }
 
   async _boot() {
-    this._loadCompendium();
-    await this.refreshLobby();
-
     if (this.isPopout) {
       let popAuth = null;
       try {
@@ -403,6 +405,9 @@ class TabletopApp {
         return;
       }
     }
+
+    this._loadCompendium();
+    await this.refreshLobby();
 
     const raw = sessionStorage.getItem(SESSION_KEY);
     if (raw) {
@@ -670,6 +675,7 @@ class TabletopApp {
   // --- Side Panel ---
 
   openPanel(panelName, opts = {}) {
+    if (this.isPopout) return;
     const isDM = this.state?.viewer?.role === "dm";
     if (!isDM && this.state?.settings?.pointer_mode_active) return;
     const dmOnly = new Set(["roll-calls", "upgrades", "players", "map-builder", "room-builder", "enemies", "items", "settings"]);
@@ -829,14 +835,12 @@ class TabletopApp {
       token: this.auth.token,
       player_id: this.auth.player_id || "",
     });
+    if (this.isPopout) {
+      params.set("popout", "1");
+      params.set("view", this.popoutView);
+    }
     const ws = new WebSocket(`${proto}//${window.location.host}/ws?${params.toString()}`);
     this.ws = ws;
-
-    ws.onopen = () => {
-      if (this.isPopout && this.auth?.role === "dm" && this.popoutView === "player") {
-        this.sendAction("set_preview_mode", { player_id: "__table_display__" });
-      }
-    };
 
     ws.onmessage = (ev) => {
       try {
@@ -925,6 +929,16 @@ class TabletopApp {
     // Role classes control full-bleed edge-to-edge Player UI (hiding DM status strip)
     document.body.classList.toggle("role-dm", isDM);
     document.body.classList.toggle("role-player", !isDM);
+
+    if (this.isPopout) {
+      if (!Boolean(this.state.settings?.pointer_mode_active)) {
+        this.mapCtrl.clearRemotePointers();
+      }
+      this.renderInitiativeBar();
+      this.journalCtrl.renderSpotlightOverlay(document.getElementById("spotlight-overlay"), true);
+      this.mapCtrl.syncUI();
+      return;
+    }
 
     const campName = this.state.settings?.campaign_name || "Tabletop Campaign";
     const topNameEl = document.getElementById("top-campaign-name");

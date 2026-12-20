@@ -1693,6 +1693,8 @@ body.popout-mode #side-toolbar,
 body.popout-mode #dm-status-bar,
 body.popout-mode #side-panel,
 body.popout-mode #preview-banner,
+body.popout-mode #pointer-mode-banner,
+body.popout-mode #master-control-banner,
 body.popout-mode #dm-approval-bar,
 body.popout-mode #fog-subbar,
 body.popout-mode #map-hint-pill,
@@ -1715,10 +1717,9 @@ body.popout-mode .workspace-stage {
   gap: 5px;
   padding: 5px 9px;
   border-radius: var(--radius-pill);
-  background: var(--bg-panel-glass);
+  background: var(--bg-panel);
   border: 1px solid var(--border-strong);
   box-shadow: var(--specular), var(--shadow-md);
-  backdrop-filter: blur(14px);
   opacity: 0.48;
   transition: opacity 0.18s ease;
 }

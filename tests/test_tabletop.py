@@ -1943,6 +1943,93 @@ class TabletopEndToEndTest(unittest.TestCase):
                 ws_p2.close()
             ws_dm.close()
 
+    def test_rj_v21_popout_efficiency_1080p_30fps(self):
+        """Verify pop-out screen slimmed payloads, broadcast deduplication, and 1080p/30fps frontend contract."""
+        # 1. Frontend 1080p / 30fps & zero-backdrop-filter contract
+        with urllib.request.urlopen(f"{BASE_URL}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+        self.assertIn('id="popout-perf-badge"', html)
+        self.assertIn("1080p · 30fps", html)
+
+        with urllib.request.urlopen(f"{BASE_URL}/static/js/map.js", timeout=5) as resp:
+            map_js = resp.read().decode("utf-8")
+        self.assertIn("POPOUT_MAX_WIDTH = 1920", map_js)
+        self.assertIn("POPOUT_MAX_HEIGHT = 1080", map_js)
+        self.assertIn("POPOUT_MAX_FPS = 30", map_js)
+        self.assertIn("_frameCapTimer", map_js)
+
+        with urllib.request.urlopen(f"{BASE_URL}/static/css/styles.css", timeout=5) as resp:
+            css = resp.read().decode("utf-8")
+        hud_block = css.split(".popout-hud {", 1)[1].split("}", 1)[0]
+        self.assertNotIn("backdrop-filter", hud_block)
+
+        # 2. Backend pop-out WebSocket slimming & non-map broadcast deduplication
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        dm_token = dm_auth["token"]
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_token}", timeout=5)
+        ws_pop = None
+        try:
+            ws_recv_until(ws_dm, "state")
+            ws_call(ws_dm, "pop_reset", "reset_campaign", {})
+            _, p1_auth = http_json("POST", "/api/auth/player", {"name": "Elena", "character_name": "Lyra"})
+            self.assertIn("player_id", p1_auth)
+
+            ws_pop = websocket.create_connection(
+                f"{WS_URL}?role=dm&token={dm_token}&popout=1&view=player",
+                timeout=5,
+            )
+            pop_msg = ws_recv_until(ws_pop, "state")
+            pop_st = pop_msg["data"]
+            self.assertEqual(pop_st["viewer"]["role"], "player")
+            self.assertEqual(pop_st["viewer"]["player_id"], "__table_display__")
+            self.assertEqual(pop_st["shared_inventories"], [])
+            self.assertEqual(pop_st["rolls"], [])
+            self.assertEqual(pop_st["shops"], [])
+            self.assertEqual(pop_st["handouts"], [])
+            self.assertEqual(pop_st["saved_characters"], [])
+            self.assertGreaterEqual(len(pop_st["players"]), 1)
+            for p_entry in pop_st["players"]:
+                self.assertNotIn("inventory", p_entry.get("sheet", {}))
+                self.assertNotIn("spells", p_entry.get("sheet", {}))
+
+            active_map_id = pop_st["active_map_id"]
+
+            # Drain the state broadcast on ws_dm caused by ws_pop connecting
+            # then perform a non-map action (roll_dice) followed by a real map action (add_chest).
+            # Because roll_dice does not change the slimmed pop-out snapshot, ws_pop MUST NOT receive
+            # an intermediate state frame before the chest appears!
+            ack_roll, _ = ws_call(ws_dm, "pop_roll", "roll_dice", {"formula": "1d20", "label": "Silent Check"})
+            self.assertTrue(ack_roll["ok"])
+            ack_chest, _ = ws_call(
+                ws_dm,
+                "pop_chest",
+                "add_chest",
+                {"map_id": active_map_id, "name": "Popout Sync Chest", "x": 300, "y": 220, "locked": False, "items": []},
+            )
+            self.assertTrue(ack_chest["ok"])
+
+            next_pop_st = ws_recv_until(ws_pop, "state")["data"]
+            chest_names = [c["name"] for c in next_pop_st["chests"]]
+            self.assertIn("Popout Sync Chest", chest_names)
+
+            # Switch pop-out to DM View -> maps/tokens/chests present, heavy DM panel catalogs stripped
+            ack_dmv, dm_pop_st = ws_call(ws_pop, "pop_dmv", "set_preview_mode", {"player_id": None})
+            self.assertTrue(ack_dmv["ok"])
+            self.assertIsNotNone(dm_pop_st)
+
+            self.assertEqual(dm_pop_st["viewer"]["role"], "dm")
+            self.assertGreaterEqual(len(dm_pop_st["maps"]), 1)
+            self.assertIn("Popout Sync Chest", [c["name"] for c in dm_pop_st["chests"]])
+            self.assertEqual(dm_pop_st["enemy_templates"], [])
+            self.assertEqual(dm_pop_st["item_templates"], [])
+            self.assertEqual(dm_pop_st["encounter_packs"], [])
+            self.assertEqual(dm_pop_st["saved_rooms"], [])
+            self.assertEqual(dm_pop_st["presaved_updates"], [])
+        finally:
+            if ws_pop:
+                ws_pop.close()
+            ws_dm.close()
+
 
 if __name__ == "__main__":
     unittest.main()

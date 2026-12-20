@@ -9,6 +9,10 @@ import { DECORATION_CATALOG, STATUS_EFFECT_STYLES, drawDecoration, drawSculptedT
 import { CONDITIONS, SIZE_SCALE_MAP, TOKEN_SIZES, esc, initials } from "./utils.js";
 
 const CONTROLS_STORAGE_KEY = "dnd_tabletop_controls_v1";
+const POPOUT_MAX_WIDTH = 1920;
+const POPOUT_MAX_HEIGHT = 1080;
+const POPOUT_MAX_FPS = 30;
+const POPOUT_FRAME_MS = 1000 / POPOUT_MAX_FPS;
 const DEFAULT_CONTROLS = {
   panMode: "lmb", // "lmb" | "ctrl_drag" | "space_drag" | "rmb_mid"
   zoomMode: "scroll", // "scroll" | "ctrl_scroll"
@@ -69,11 +73,14 @@ export class BattleMapController {
     this._fogPatternCache = { key: "", canvas: null };
 
     // On-demand render scheduler & Low Detail Mode state (0% idle CPU/GPU!)
+    this.isPopout = Boolean(ctx?.isPopout);
     this.lowDetail = Boolean(ctx?.getLowDetail?.());
     this._viewWidth = 900;
     this._viewHeight = 600;
     this._rafId = null;
     this._idleAnimTimer = null;
+    this._lastDrawTs = 0;
+    this._frameCapTimer = null;
 
     // Live Pointer Mode state (ephemeral real-time cursor beacons)
     this.remotePointers = new Map(); // id -> { id, map_id, x, y, drawX, drawY, label, color, updatedAt, active, pulses }
@@ -308,7 +315,22 @@ export class BattleMapController {
   _bindEvents() {
     window.addEventListener("resize", () => this.resizeCanvas());
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) this.requestRender();
+      if (document.hidden) {
+        if (this._rafId) {
+          cancelAnimationFrame(this._rafId);
+          this._rafId = null;
+        }
+        if (this._idleAnimTimer) {
+          clearTimeout(this._idleAnimTimer);
+          this._idleAnimTimer = null;
+        }
+        if (this._frameCapTimer) {
+          clearTimeout(this._frameCapTimer);
+          this._frameCapTimer = null;
+        }
+      } else {
+        this.requestRender();
+      }
     });
     this.resizeCanvas();
 
@@ -486,10 +508,24 @@ export class BattleMapController {
     this._viewWidth = rect.width;
     this._viewHeight = rect.height;
     const rawDpr = window.devicePixelRatio || 1;
-    const dpr = this.lowDetail ? 1 : Math.min(rawDpr, 2);
-    this.canvas.width = Math.max(1, Math.floor(rect.width * dpr));
-    this.canvas.height = Math.max(1, Math.floor(rect.height * dpr));
-    this.g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (this.isPopout) {
+      const baseDpr = this.lowDetail ? 1 : Math.min(rawDpr, 2);
+      const capScale = Math.min(
+        POPOUT_MAX_WIDTH / Math.max(1, rect.width),
+        POPOUT_MAX_HEIGHT / Math.max(1, rect.height)
+      );
+      const renderScale = Math.min(baseDpr, capScale);
+      this.canvas.width = Math.max(1, Math.min(POPOUT_MAX_WIDTH, Math.round(rect.width * renderScale)));
+      this.canvas.height = Math.max(1, Math.min(POPOUT_MAX_HEIGHT, Math.round(rect.height * renderScale)));
+      const scaleX = this.canvas.width / Math.max(1, rect.width);
+      const scaleY = this.canvas.height / Math.max(1, rect.height);
+      this.g.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+    } else {
+      const dpr = this.lowDetail ? 1 : Math.min(rawDpr, 2);
+      this.canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+      this.canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+      this.g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
     this.requestRender();
   }
 
@@ -2321,7 +2357,7 @@ export class BattleMapController {
       (dm && (this.noGoTool === "brush" || this.noGoTool === "erase" || (map.fog_enabled && (this.fogTool === "reveal" || this.fogTool === "hide")) || this.fogPolyPoints.length > 0))
     ) {
       this.requestRender();
-    } else if (!this.lowDetail && this.getMapPortals().length > 0) {
+    } else if (!this.lowDetail && !this.isPopout && this.getMapPortals().length > 0) {
       const hitDoor = this.hitTestPortal(world.x, world.y, true);
       const hitId = hitDoor ? hitDoor.id : null;
       if (hitId !== this._lastHoverPortalId) {
@@ -3269,6 +3305,11 @@ export class BattleMapController {
       });
     }
     this.hiddenOverlay.classList.toggle("hidden", !state.map_hidden);
+    if (this.isPopout) {
+      this._updateCursor();
+      this.requestRender();
+      return;
+    }
     this.renderNavBreadcrumb();
     this.renderFogSubbar();
     this.renderQuickbar();
@@ -4047,18 +4088,48 @@ export class BattleMapController {
     return null;
   }
 
+  _scheduleRaf() {
+    if (this._rafId || document.hidden) return;
+    this._rafId = requestAnimationFrame((now) => {
+      this._rafId = null;
+      if (this.isPopout && this._lastDrawTs > 0) {
+        const elapsed = now - this._lastDrawTs;
+        if (elapsed < POPOUT_FRAME_MS - 2) {
+          const waitMs = Math.max(1, Math.ceil(POPOUT_FRAME_MS - elapsed));
+          if (!this._frameCapTimer) {
+            this._frameCapTimer = setTimeout(() => {
+              this._frameCapTimer = null;
+              this._scheduleRaf();
+            }, waitMs);
+          }
+          return;
+        }
+      }
+      this._lastDrawTs = now;
+      this._draw(now);
+      this._scheduleNextFrameIfNeeded(now);
+    });
+  }
+
   requestRender() {
     if (document.hidden) return;
     if (this._idleAnimTimer) {
       clearTimeout(this._idleAnimTimer);
       this._idleAnimTimer = null;
     }
-    if (this._rafId) return;
-    this._rafId = requestAnimationFrame((now) => {
-      this._rafId = null;
-      this._draw(now);
-      this._scheduleNextFrameIfNeeded(now);
-    });
+    if (this._rafId || this._frameCapTimer) return;
+    if (this.isPopout && this._lastDrawTs > 0) {
+      const elapsed = performance.now() - this._lastDrawTs;
+      if (elapsed < POPOUT_FRAME_MS - 1) {
+        const waitMs = Math.max(1, Math.ceil(POPOUT_FRAME_MS - elapsed));
+        this._frameCapTimer = setTimeout(() => {
+          this._frameCapTimer = null;
+          this._scheduleRaf();
+        }, waitMs);
+        return;
+      }
+    }
+    this._scheduleRaf();
   }
 
   _startLoop() {
@@ -4113,13 +4184,14 @@ export class BattleMapController {
     }
 
     // Throttle subtle ambient animations (torches, turn pulse, hidden door shimmer) to ~14 FPS
-    // instead of burning 60 FPS continuously; Low Detail skips ambient wakeups altogether (0% idle CPU)!
+    // (10 FPS on pop-out TV displays); Low Detail skips ambient wakeups altogether (0% idle CPU)!
     if (!this.lowDetail && this._hasAmbientAnimations(state, map)) {
       if (!this._idleAnimTimer) {
+        const delayMs = this.isPopout ? 100 : 72;
         this._idleAnimTimer = setTimeout(() => {
           this._idleAnimTimer = null;
           this.requestRender();
-        }, 72);
+        }, delayMs);
       }
     }
   }
@@ -4187,9 +4259,9 @@ export class BattleMapController {
     g.translate(this.panX, this.panY);
     g.scale(this.zoom, this.zoom);
 
-    // Map Frame Shadow (skipped blur in Low Detail Mode)
+    // Map Frame Shadow (skipped blur in Low Detail Mode & Pop-Out Display)
     g.save();
-    if (!this.lowDetail) {
+    if (!this.lowDetail && !this.isPopout) {
       g.shadowColor = isLight ? "rgba(15,23,42,0.22)" : "rgba(0,0,0,0.58)";
       g.shadowBlur = 30;
       g.shadowOffsetY = 10;
@@ -5655,7 +5727,7 @@ export class BattleMapController {
   }
 
   _renderFogLayer(g, map, isDM) {
-    const scale = this.lowDetail ? 0.25 : 0.5;
+    const scale = this.lowDetail ? 0.25 : (this.isPopout ? 0.35 : 0.5);
     const fw = Math.max(1, Math.round(map.width * scale));
     const fh = Math.max(1, Math.round(map.height * scale));
     const strokes = map.fog_strokes || [];

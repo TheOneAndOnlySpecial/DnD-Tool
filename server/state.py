@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import math
 import random
 import re
@@ -123,11 +124,14 @@ class ClientConnection:
         ws: WebSocket,
         role: str,
         player_id: str | None = None,
+        is_popout: bool = False,
     ) -> None:
         self.ws = ws
         self.role = role  # "dm" | "player"
         self.player_id = player_id
         self.preview_as_player_id: str | None = None
+        self.is_popout = bool(is_popout)
+        self._last_popout_state_sig: str | None = None
 
 
 class CampaignManager:
@@ -365,6 +369,8 @@ class CampaignManager:
     ) -> None:
         dead: list[ClientConnection] = []
         for conn in list(self.connections):
+            if conn.is_popout:
+                continue
             if target_role and conn.role != target_role:
                 continue
             if target_player_id and conn.player_id != target_player_id:
@@ -406,7 +412,13 @@ class CampaignManager:
                 role=conn.role,
                 player_id=conn.player_id,
                 preview_as_player_id=conn.preview_as_player_id,
+                is_popout=conn.is_popout,
             )
+            if conn.is_popout:
+                sig = json.dumps(view, sort_keys=True, separators=(",", ":"))
+                if sig == conn._last_popout_state_sig:
+                    continue
+                conn._last_popout_state_sig = sig
             ok = await self.send_to_conn(conn, {"type": "state", "data": view})
             if not ok:
                 dead.append(conn)
@@ -518,11 +530,11 @@ class CampaignManager:
         role: str,
         player_id: str | None = None,
         preview_as_player_id: str | None = None,
+        is_popout: bool = False,
     ) -> dict[str, Any]:
         """Build a filtered snapshot tailored strictly to the viewer's role and DM permissions."""
         settings = copy.deepcopy(self.state["settings"])
         online_ids = self.connected_player_ids()
-        saved_chars = self.db.list_saved_characters()
 
         effective_role = role
         effective_player_id = player_id
@@ -532,8 +544,59 @@ class CampaignManager:
             effective_player_id = preview_as_player_id
             is_preview = True
 
+        popout_slim = bool(is_popout or effective_player_id == "__table_display__")
+        saved_chars = [] if popout_slim else self.db.list_saved_characters()
+
+        def _slim_players() -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": p["id"],
+                    "name": p["name"],
+                    "color": p["color"],
+                    "connected": p["id"] in online_ids,
+                    "sheet": {
+                        "character_name": (p.get("sheet") or {}).get("character_name", ""),
+                    },
+                }
+                for p in self.state["players"]
+            ]
+
         # --- DM Full View ---
         if effective_role == "dm":
+            if popout_slim:
+                players_out = _slim_players()
+                return {
+                    "viewer": {
+                        "role": "dm",
+                        "player_id": None,
+                        "is_preview": False,
+                        "dm_online": self.dm_connected_count() > 0,
+                    },
+                    "settings": settings,
+                    "active_map_id": self.state["active_map_id"],
+                    "dm_viewport": copy.deepcopy(self.dm_viewport) if settings.get("master_control_active") else None,
+                    "map_hidden": False,
+                    "maps": copy.deepcopy(self.state["maps"]),
+                    "tokens": copy.deepcopy(self.state["tokens"]),
+                    "chests": copy.deepcopy(self.state.get("chests", [])),
+                    "players": players_out,
+                    "shared_inventories": [],
+                    "saved_rooms": [],
+                    "enemy_templates": [],
+                    "item_templates": [],
+                    "encounter_packs": [],
+                    "handouts": [],
+                    "active_spotlight": copy.deepcopy(self.state.get("active_spotlight")),
+                    "shops": [],
+                    "roll_prompts": [],
+                    "presaved_updates": [],
+                    "dm_threads": [],
+                    "initiative": copy.deepcopy(self.state["initiative"]),
+                    "approvals": [],
+                    "rolls": [],
+                    "saved_characters": [],
+                }
+
             players_out = []
             for p in self.state["players"]:
                 pc = copy.deepcopy(p)
@@ -744,58 +807,62 @@ class CampaignManager:
                             it["description"] = "Unidentified item — ask your DM."
                 chests_out.append(chc)
 
-        # Filter players & sheets
-        can_see_others = bool(
-            settings.get("allow_players_view_other_sheets", True)
-            and my_perms.get("can_view_other_sheets", True)
-        )
-        players_out = []
-        for p in self.state["players"]:
-            is_self = p["id"] == effective_player_id
-            if is_self or can_see_others:
-                pc = copy.deepcopy(p)
-                pc["connected"] = p["id"] in online_ids
-                pc.pop("session_token", None)
-                if not is_self:
-                    # Hide other players' personal notes? Keep sheet readable as teammates
-                    pc["is_readonly"] = True
+        # Filter players & sheets (slimmed for pop-out TV displays)
+        if popout_slim:
+            players_out = _slim_players()
+            shared_out = []
+        else:
+            can_see_others = bool(
+                settings.get("allow_players_view_other_sheets", True)
+                and my_perms.get("can_view_other_sheets", True)
+            )
+            players_out = []
+            for p in self.state["players"]:
+                is_self = p["id"] == effective_player_id
+                if is_self or can_see_others:
+                    pc = copy.deepcopy(p)
+                    pc["connected"] = p["id"] in online_ids
+                    pc.pop("session_token", None)
+                    if not is_self:
+                        # Hide other players' personal notes? Keep sheet readable as teammates
+                        pc["is_readonly"] = True
+                    else:
+                        pc["is_readonly"] = not bool(my_perms.get("can_edit_sheet", True))
+                    players_out.append(pc)
                 else:
-                    pc["is_readonly"] = not bool(my_perms.get("can_edit_sheet", True))
-                players_out.append(pc)
-            else:
-                players_out.append(
-                    {
-                        "id": p["id"],
-                        "name": p["name"],
-                        "color": p["color"],
-                        "connected": p["id"] in online_ids,
-                        "sheet_hidden": True,
-                        "sheet": {
-                            "character_name": p["sheet"].get("character_name", p["name"]),
-                            "class_name": p["sheet"].get("class_name", ""),
-                            "level": p["sheet"].get("level", 1),
-                        },
-                    }
-                )
+                    players_out.append(
+                        {
+                            "id": p["id"],
+                            "name": p["name"],
+                            "color": p["color"],
+                            "connected": p["id"] in online_ids,
+                            "sheet_hidden": True,
+                            "sheet": {
+                                "character_name": p["sheet"].get("character_name", p["name"]),
+                                "class_name": p["sheet"].get("class_name", ""),
+                                "level": p["sheet"].get("level", 1),
+                            },
+                        }
+                    )
 
-        # Filter shared inventories
-        shared_out = []
-        if my_perms.get("can_access_shared_inventory", True):
-            for inv in self.state["shared_inventories"]:
-                if not inv.get("visible_to_players", True):
-                    continue
-                ic = copy.deepcopy(inv)
-                filtered_items = []
-                for item in ic.get("items", []):
-                    if item.get("hidden"):
+            # Filter shared inventories
+            shared_out = []
+            if my_perms.get("can_access_shared_inventory", True):
+                for inv in self.state["shared_inventories"]:
+                    if not inv.get("visible_to_players", True):
                         continue
-                    itc = copy.deepcopy(item)
-                    if itc.get("unidentified"):
-                        itc["description"] = "Unidentified item — ask your DM to inspect."
-                        itc["rarity"] = "Unknown"
-                    filtered_items.append(itc)
-                ic["items"] = filtered_items
-                shared_out.append(ic)
+                    ic = copy.deepcopy(inv)
+                    filtered_items = []
+                    for item in ic.get("items", []):
+                        if item.get("hidden"):
+                            continue
+                        itc = copy.deepcopy(item)
+                        if itc.get("unidentified"):
+                            itc["description"] = "Unidentified item — ask your DM to inspect."
+                            itc["rarity"] = "Unknown"
+                        filtered_items.append(itc)
+                    ic["items"] = filtered_items
+                    shared_out.append(ic)
 
         # Filter initiative
         init_raw = self.state["initiative"]
@@ -813,91 +880,117 @@ class CampaignManager:
                 ec["name"] = "Unknown Foe"
             init_entries.append(ec)
 
-        # Filter pending approvals to only this player's own requests
-        my_approvals = [
-            copy.deepcopy(a)
-            for a in self.state["approvals"]
-            if a.get("player_id") == effective_player_id
-        ]
+        if popout_slim:
+            my_approvals = []
+            public_rolls = []
+            my_threads = []
+            prompts_out = []
+            handouts_out = []
+            shops_out = []
+        else:
+            # Filter pending approvals to only this player's own requests
+            my_approvals = [
+                copy.deepcopy(a)
+                for a in self.state["approvals"]
+                if a.get("player_id") == effective_player_id
+            ]
 
-        # Filter rolls (strip secret DM rolls)
-        public_rolls = [
-            copy.deepcopy(r)
-            for r in self.state["rolls"][-40:]
-            if not r.get("secret_dm")
-        ]
+            # Filter rolls (strip secret DM rolls)
+            public_rolls = [
+                copy.deepcopy(r)
+                for r in self.state["rolls"][-40:]
+                if not r.get("secret_dm")
+            ]
 
-        # Filter DM-initiated secret message threads strictly to threads this player belongs to
-        my_threads = []
-        if effective_player_id:
-            for thr in self.state.get("dm_threads", []):
-                members = thr.get("member_player_ids") or []
-                if effective_player_id not in members:
-                    continue
-                tc = copy.deepcopy(thr)
-                rmode = tc.get("reply_mode", "dm_only")
-                allowed_ids = tc.get("reply_allowed_player_ids") or []
-                can_reply = (
-                    not bool(tc.get("closed", False))
-                    and (
-                        rmode == "all_members"
-                        or (rmode == "selected" and effective_player_id in allowed_ids)
+            # Filter DM-initiated secret message threads strictly to threads this player belongs to
+            my_threads = []
+            if effective_player_id:
+                for thr in self.state.get("dm_threads", []):
+                    members = thr.get("member_player_ids") or []
+                    if effective_player_id not in members:
+                        continue
+                    tc = copy.deepcopy(thr)
+                    rmode = tc.get("reply_mode", "dm_only")
+                    allowed_ids = tc.get("reply_allowed_player_ids") or []
+                    can_reply = (
+                        not bool(tc.get("closed", False))
+                        and (
+                            rmode == "all_members"
+                            or (rmode == "selected" and effective_player_id in allowed_ids)
+                        )
                     )
-                )
-                tc["can_reply"] = can_reply
-                my_threads.append(tc)
+                    tc["can_reply"] = can_reply
+                    my_threads.append(tc)
 
-        # Filter Group Roll Prompts for player (NEVER leak hidden DC or blind roll results!)
-        prompts_out = []
-        for pr in self.state.get("roll_prompts", [])[-15:]:
-            targets = pr.get("target_player_ids") or []
-            if targets and effective_player_id not in targets:
-                continue
-            pc_pr = {
-                "id": pr["id"],
-                "kind": pr.get("kind", "skill"),
-                "key": pr.get("key", "perception"),
-                "label": pr.get("label", "Check"),
-                "blind": bool(pr.get("blind", False)),
-                "note": pr.get("note", ""),
-                "target_player_ids": list(targets),
-                "active": bool(pr.get("active", True)),
-                "created_at": pr.get("created_at"),
-                "responses": {},
-            }
-            for pid_k, resp in (pr.get("responses") or {}).items():
-                if pr.get("blind"):
-                    pc_pr["responses"][pid_k] = {
-                        "player_id": pid_k,
-                        "player_name": resp.get("player_name", ""),
-                        "responded": True,
-                        "blind": True,
-                        "timestamp": resp.get("timestamp"),
-                    }
-                else:
-                    pc_pr["responses"][pid_k] = {
-                        "player_id": pid_k,
-                        "player_name": resp.get("player_name", ""),
-                        "responded": True,
-                        "blind": False,
-                        "source": resp.get("source", "digital"),
-                        "total": resp.get("total"),
-                        "details": resp.get("details", ""),
-                        "timestamp": resp.get("timestamp"),
-                    }
-            prompts_out.append(pc_pr)
+            # Filter Group Roll Prompts for player (NEVER leak hidden DC or blind roll results!)
+            prompts_out = []
+            for pr in self.state.get("roll_prompts", [])[-15:]:
+                targets = pr.get("target_player_ids") or []
+                if targets and effective_player_id not in targets:
+                    continue
+                pc_pr = {
+                    "id": pr["id"],
+                    "kind": pr.get("kind", "skill"),
+                    "key": pr.get("key", "perception"),
+                    "label": pr.get("label", "Check"),
+                    "blind": bool(pr.get("blind", False)),
+                    "note": pr.get("note", ""),
+                    "target_player_ids": list(targets),
+                    "active": bool(pr.get("active", True)),
+                    "created_at": pr.get("created_at"),
+                    "responses": {},
+                }
+                for pid_k, resp in (pr.get("responses") or {}).items():
+                    if pr.get("blind"):
+                        pc_pr["responses"][pid_k] = {
+                            "player_id": pid_k,
+                            "player_name": resp.get("player_name", ""),
+                            "responded": True,
+                            "blind": True,
+                            "timestamp": resp.get("timestamp"),
+                        }
+                    else:
+                        pc_pr["responses"][pid_k] = {
+                            "player_id": pid_k,
+                            "player_name": resp.get("player_name", ""),
+                            "responded": True,
+                            "blind": False,
+                            "source": resp.get("source", "digital"),
+                            "total": resp.get("total"),
+                            "details": resp.get("details", ""),
+                            "timestamp": resp.get("timestamp"),
+                        }
+                prompts_out.append(pc_pr)
 
-        # Filter Handouts & Party Codex strictly by visibility and strip dm_notes
-        handouts_out = []
-        for h in self.state.get("handouts", []):
-            vis = h.get("visibility", "hidden")
-            vis_ids = h.get("visible_player_ids") or []
-            is_visible = vis == "all" or (vis == "selected" and effective_player_id in vis_ids)
-            if not is_visible:
-                continue
-            hc = copy.deepcopy(h)
-            hc.pop("dm_notes", None)
-            handouts_out.append(hc)
+            # Filter Handouts & Party Codex strictly by visibility and strip dm_notes
+            handouts_out = []
+            for h in self.state.get("handouts", []):
+                vis = h.get("visibility", "hidden")
+                vis_ids = h.get("visible_player_ids") or []
+                is_visible = vis == "all" or (vis == "selected" and effective_player_id in vis_ids)
+                if not is_visible:
+                    continue
+                hc = copy.deepcopy(h)
+                hc.pop("dm_notes", None)
+                handouts_out.append(hc)
+
+            # Filter Merchant Shops (players only see currently open shops)
+            shops_out = []
+            for sh in self.state.get("shops", []):
+                if not sh.get("is_open", False):
+                    continue
+                shc = copy.deepcopy(sh)
+                filtered_stock = []
+                for st in shc.get("stock", []):
+                    if st.get("hidden"):
+                        continue
+                    stc = copy.deepcopy(st)
+                    if stc.get("unidentified"):
+                        stc["description"] = "Mysterious item — inspect with the merchant or DM."
+                        stc["rarity"] = "Unknown"
+                    filtered_stock.append(stc)
+                shc["stock"] = filtered_stock
+                shops_out.append(shc)
 
         # Filter Active Scene Spotlight (supports Pop-Out TV __table_display__ as well as players)
         spotlight_out = None
@@ -910,24 +1003,6 @@ class CampaignManager:
                     spotlight_out = copy.deepcopy(raw_spot)
             elif s_target == "all" or (s_target == "selected" and effective_player_id in s_pids):
                 spotlight_out = copy.deepcopy(raw_spot)
-
-        # Filter Merchant Shops (players only see currently open shops)
-        shops_out = []
-        for sh in self.state.get("shops", []):
-            if not sh.get("is_open", False):
-                continue
-            shc = copy.deepcopy(sh)
-            filtered_stock = []
-            for st in shc.get("stock", []):
-                if st.get("hidden"):
-                    continue
-                stc = copy.deepcopy(st)
-                if stc.get("unidentified"):
-                    stc["description"] = "Mysterious item — inspect with the merchant or DM."
-                    stc["rarity"] = "Unknown"
-                filtered_stock.append(stc)
-            shc["stock"] = filtered_stock
-            shops_out.append(shc)
 
         return {
             "viewer": {
@@ -1162,11 +1237,15 @@ class CampaignManager:
                 if conn.role != "dm":
                     return {"ok": False, "error": "Only the DM can toggle preview mode."}
                 conn.preview_as_player_id = payload.get("player_id") or None
+                conn._last_popout_state_sig = None
                 view = self.build_view_for(
                     role=conn.role,
                     player_id=conn.player_id,
                     preview_as_player_id=conn.preview_as_player_id,
+                    is_popout=conn.is_popout,
                 )
+                if conn.is_popout:
+                    conn._last_popout_state_sig = json.dumps(view, sort_keys=True, separators=(",", ":"))
                 await self.send_to_conn(conn, {"type": "state", "data": view})
                 return {"ok": True}
 

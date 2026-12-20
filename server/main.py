@@ -1005,18 +1005,24 @@ async def websocket_endpoint(
     role: str = Query("player"),
     token: str = Query(""),
     player_id: str = Query(""),
+    popout: str = Query(""),
+    view: str = Query(""),
 ) -> None:
     if not _check_ws_origin(ws):
         await ws.accept()
         await ws.close(code=4403, reason="Cross-origin WebSocket rejected")
         return
 
+    is_popout = popout == "1"
+
     if role == "dm":
         if not _is_valid_dm_token(token):
             await ws.accept()
             await ws.close(code=4401, reason="Invalid DM session")
             return
-        conn = ClientConnection(ws=ws, role="dm", player_id=None)
+        conn = ClientConnection(ws=ws, role="dm", player_id=None, is_popout=is_popout)
+        if is_popout and view != "dm":
+            conn.preview_as_player_id = "__table_display__"
     else:
         player = manager.find_player(player_id)
         expected_tok = str(player.get("session_token") or "") if player else ""
@@ -1024,7 +1030,7 @@ async def websocket_endpoint(
             await ws.accept()
             await ws.close(code=4401, reason="Invalid player session")
             return
-        conn = ClientConnection(ws=ws, role="player", player_id=player["id"])
+        conn = ClientConnection(ws=ws, role="player", player_id=player["id"], is_popout=is_popout)
 
     await ws.accept()
     await manager.register_connection(conn)
