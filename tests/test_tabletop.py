@@ -2060,6 +2060,12 @@ class TabletopEndToEndTest(unittest.TestCase):
             eb_js = resp.read().decode("utf-8")
         self.assertIn("EncounterBuilderController", eb_js)
 
+        with urllib.request.urlopen(f"{BASE_URL}/static/js/app.js", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            app_js = resp.read().decode("utf-8")
+        self.assertIn('document.getElementById("rail-btn-encounter-builder")?.classList.toggle("hidden"', app_js)
+        self.assertIn('document.getElementById("btn-top-close-combat")?.classList.toggle("hidden"', app_js)
+
         # 2. Full End-to-End WebSocket workflow
         _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
         dm_token = dm_auth["token"]

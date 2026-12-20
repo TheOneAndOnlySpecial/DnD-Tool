@@ -606,7 +606,7 @@ class TabletopApp {
       this.state = null;
       this.mapCtrl.selectedTokenId = null;
       this.mapCtrl.renderQuickbar();
-      this.closePanel();
+      this.closePanel(true);
       if (this.ws) {
         this.ws.onclose = null;
         this.ws.close();
@@ -722,10 +722,14 @@ class TabletopApp {
     }
   }
 
-  closePanel() {
+  closePanel(clearBody = false) {
     this.activePanel = null;
     this._lastRenderSigs.panel = "";
     document.getElementById("side-panel")?.classList.remove("open");
+    if (clearBody) {
+      const body = document.getElementById("side-panel-body");
+      if (body) body.innerHTML = "";
+    }
     const stage = document.querySelector(".workspace-stage");
     stage?.classList.remove("panel-open");
     if (stage) stage.scrollLeft = 0;
@@ -892,7 +896,7 @@ class TabletopApp {
       if (ev.code === 4401) {
         sessionStorage.removeItem(SESSION_KEY);
         this.auth = null;
-        this.closePanel();
+        this.closePanel(true);
         this.showLobbyView();
         this.refreshLobby();
         this.showToast("Session reset — please select your seat again.", "warning");
@@ -1067,9 +1071,18 @@ class TabletopApp {
       initBtn.classList.toggle("active", Boolean(this.state.settings?.initiative_enabled));
     }
 
+    // Encounter Builder rail button & DM Close Combat topbar button
+    const isEncounterBuilder = !isDM && Boolean(viewer.permissions?.is_encounter_builder);
+    document.getElementById("rail-btn-encounter-builder")?.classList.toggle("hidden", !isEncounterBuilder);
+    const activeCombat = this.state.active_builder_combat || null;
+    document.getElementById("btn-top-close-combat")?.classList.toggle("hidden", !isDM || !activeCombat);
+    if (this.activePanel === "encounter-builder" && !isDM && !isEncounterBuilder) {
+      this.closePanel(true);
+    }
+
     // Close DM-only panel if entering player preview
     const dmOnly = new Set(["roll-calls", "upgrades", "players", "map-builder", "room-builder", "enemies", "items", "dictionary", "fog", "settings"]);
-    if (!isDM && dmOnly.has(this.activePanel)) this.closePanel();
+    if (!isDM && dmOnly.has(this.activePanel)) this.closePanel(true);
 
     // Preview banner (never shown in Pop-Out Map mode)
     const previewBanner = document.getElementById("preview-banner");

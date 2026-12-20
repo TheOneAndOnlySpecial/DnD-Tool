@@ -2390,6 +2390,18 @@ body.pointer-mode-player #map-canvas {
   color: #86efac;
   border: 1px solid rgba(74, 222, 128, 0.45);
 }
+[data-theme="light"] .badge-eb {
+  background: rgba(22, 163, 74, 0.14);
+  color: #15803d;
+  border-color: rgba(22, 163, 74, 0.45);
+}
+.eb-perm-active {
+  color: #86efac;
+  font-weight: 500;
+}
+[data-theme="light"] .eb-perm-active {
+  color: #15803d;
+}
 
 .eb-live-card {
   border-color: rgba(74, 222, 128, 0.45) !important;
