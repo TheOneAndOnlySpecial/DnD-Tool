@@ -103,8 +103,21 @@ def default_settings(dm_pin: str = "1234") -> dict[str, Any]:
         "allow_players_view_other_sheets": True,
         "allow_active_player_next_turn": True,
         "allow_player_big_map_view": True,
+        "auto_center_active_turn": True,
         "initiative_enabled": False,
     }
+
+
+TOKEN_RING_PALETTE: list[str] = [
+    "#ef4444",
+    "#3b82f6",
+    "#f59e0b",
+    "#a855f7",
+    "#10b981",
+    "#ec4899",
+    "#06b6d4",
+    "#f97316",
+]
 
 
 def default_permissions() -> dict[str, Any]:
@@ -270,7 +283,7 @@ def make_starter_map() -> dict[str, Any]:
         "grid_offset_x": 0,
         "grid_offset_y": 0,
         "grid_opacity": 0.22,
-        "snap_to_grid": True,
+        "snap_to_grid": False,
         "fog_enabled": False,
         "fog_default_hidden": True,
         "fog_strokes": [],
@@ -295,7 +308,7 @@ def make_dungeon_map() -> dict[str, Any]:
         "grid_offset_x": 0,
         "grid_offset_y": 0,
         "grid_opacity": 0.22,
-        "snap_to_grid": True,
+        "snap_to_grid": False,
         "fog_enabled": False,
         "fog_default_hidden": True,
         "fog_strokes": [],

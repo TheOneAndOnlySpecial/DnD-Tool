@@ -10,6 +10,7 @@ venv/
 # Runtime SQLite database, local migration pointers & user-uploaded maps
 .dnd_linked_venv
 data_backup_*/
+data/backups/
 data/*.db
 data/*.db-shm
 data/*.db-wal

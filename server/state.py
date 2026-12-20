@@ -8,6 +8,8 @@ import json
 import math
 import random
 import re
+import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ from .models import (
     ENCOUNTER_BUILDER_BACKGROUNDS,
     PLAYER_COLORS,
     SKILL_LIST,
+    TOKEN_RING_PALETTE,
     TOKEN_SIZE_SCALES,
     add_cp_to_currency,
     build_demo_players_and_tokens,
@@ -144,11 +147,196 @@ class CampaignManager:
         self._lock = asyncio.Lock()
         self.dm_viewport: dict[str, Any] | None = None
         self.active_pointers: dict[str, dict[str, Any]] = {}
+        self._undo_stack: list[dict[str, Any]] = []
+        self._redo_stack: list[dict[str, Any]] = []
+        self._undo_limit = 30
         self.state = self._load_or_init(dm_pin)
+
+    def _backups_dir(self) -> Path:
+        return self.db.db_path.parent / "backups"
+
+    def _snapshot_editable(self) -> dict[str, Any]:
+        return {
+            "maps": copy.deepcopy(self.state.get("maps", [])),
+            "tokens": copy.deepcopy(self.state.get("tokens", [])),
+            "chests": copy.deepcopy(self.state.get("chests", [])),
+            "active_map_id": self.state.get("active_map_id"),
+            "aoe_templates": copy.deepcopy(self.state.get("aoe_templates", [])),
+        }
+
+    def _push_undo(self, label: str = "Edit") -> None:
+        self._undo_stack.append({"label": label[:60], "snap": self._snapshot_editable()})
+        if len(self._undo_stack) > self._undo_limit:
+            self._undo_stack = self._undo_stack[-self._undo_limit :]
+        self._redo_stack.clear()
+
+    def create_backup_snapshot(self, reason: str = "auto") -> dict[str, Any] | None:
+        if not self.db.db_path.is_file():
+            return None
+        bdir = self._backups_dir()
+        bdir.mkdir(parents=True, exist_ok=True)
+        clean_reason = re.sub(r"[^a-z0-9_-]+", "_", str(reason or "auto").lower()).strip("_")[:24] or "auto"
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        fname = f"snap_{stamp}_{clean_reason}.db"
+        dest = bdir / fname
+        idx = 1
+        while dest.exists():
+            fname = f"snap_{stamp}_{idx}_{clean_reason}.db"
+            dest = bdir / fname
+            idx += 1
+        try:
+            src_conn = sqlite3.connect(str(self.db.db_path))
+            dst_conn = sqlite3.connect(str(dest))
+            try:
+                src_conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+                src_conn.close()
+        except Exception:
+            return None
+
+        # Keep at most 10 rolling snapshots
+        snaps = sorted(
+            [p for p in bdir.glob("snap_*.db") if p.is_file() and not p.is_symlink()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old in snaps[10:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        stat = dest.stat()
+        return {
+            "filename": fname,
+            "reason": clean_reason,
+            "created_at": round(stat.st_mtime, 1),
+            "size_bytes": stat.st_size,
+        }
+
+    def list_backup_snapshots(self) -> list[dict[str, Any]]:
+        bdir = self._backups_dir()
+        if not bdir.is_dir():
+            return []
+        out: list[dict[str, Any]] = []
+        for p in sorted(
+            [x for x in bdir.glob("snap_*.db") if x.is_file() and not x.is_symlink()],
+            key=lambda x: x.stat().st_mtime,
+            reverse=True,
+        )[:10]:
+            m = re.fullmatch(r"snap_[0-9_]+_([a-z0-9_-]+)\.db", p.name)
+            reason = m.group(1) if m else "backup"
+            st = p.stat()
+            out.append(
+                {
+                    "filename": p.name,
+                    "reason": reason,
+                    "created_at": round(st.st_mtime, 1),
+                    "size_bytes": st.st_size,
+                }
+            )
+        return out
+
+    def restore_backup_snapshot(self, filename: str) -> dict[str, Any]:
+        fname = str(filename or "").strip()
+        if not re.fullmatch(r"snap_[0-9_]+_[a-z0-9_-]+\.db", fname):
+            return {"ok": False, "error": "Invalid backup filename."}
+        bdir = self._backups_dir().resolve()
+        src = (bdir / fname).resolve()
+        if src.parent != bdir or not src.is_file() or src.is_symlink():
+            return {"ok": False, "error": "Backup snapshot not found."}
+        self.create_backup_snapshot("pre_restore")
+        current_pin = str(self.state.get("settings", {}).get("dm_pin") or "1234")
+        try:
+            src_conn = sqlite3.connect(str(src))
+            dst_conn = sqlite3.connect(str(self.db.db_path))
+            try:
+                src_conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+                src_conn.close()
+        except Exception as e:
+            return {"ok": False, "error": f"Restore failed: {e}"}
+        self.state = self._load_or_init(current_pin)
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        return {"ok": True, "restored": fname}
+
+    def _next_numbered_name_and_ring(
+        self, map_id: str, base_name: str, faction: str, force_number: bool = False
+    ) -> tuple[str, str | None]:
+        clean = str(base_name or "Token").strip() or "Token"
+        if faction == "player":
+            return clean, None
+        root = re.sub(r"\s+\d+$", "", clean).strip() or clean
+        pat = re.compile(rf"^{re.escape(root)}(?:\s+(\d+))?$", re.IGNORECASE)
+        matches = []
+        used_nums: set[int] = set()
+        used_rings: list[str] = []
+        for t in self.state.get("tokens", []):
+            if t.get("map_id") != map_id or t.get("faction") != faction:
+                continue
+            m = pat.match(str(t.get("name") or "").strip())
+            if m:
+                matches.append(t)
+                if m.group(1):
+                    used_nums.add(int(m.group(1)))
+                else:
+                    used_nums.add(1)
+                if t.get("ring_color"):
+                    used_rings.append(str(t["ring_color"]))
+        if not matches and not force_number:
+            return clean, None
+        # Assign ring color to the first uncolored matching token so pairs stand out cleanly
+        if matches and not matches[0].get("ring_color"):
+            matches[0]["ring_color"] = TOKEN_RING_PALETTE[0]
+            used_rings.append(TOKEN_RING_PALETTE[0])
+        num = 1
+        while num in used_nums:
+            num += 1
+        ring = TOKEN_RING_PALETTE[len(used_rings) % len(TOKEN_RING_PALETTE)]
+        for c in TOKEN_RING_PALETTE:
+            if c not in used_rings:
+                ring = c
+                break
+        return f"{root} {num}"[:48], ring
+
+    def _find_adjacent_spot(
+        self, map_obj: dict[str, Any] | None, x: float, y: float, step: float = 64.0
+    ) -> tuple[float, float]:
+        mw = float(map_obj.get("width", 1400)) if map_obj else 1400.0
+        mh = float(map_obj.get("height", 900)) if map_obj else 900.0
+        mid = map_obj.get("id") if map_obj else None
+        existing = [
+            (float(t["x"]), float(t["y"]))
+            for t in self.state.get("tokens", [])
+            if t.get("map_id") == mid
+        ]
+        offsets = [
+            (step, 0),
+            (0, step),
+            (step, step),
+            (-step, 0),
+            (0, -step),
+            (-step, step),
+            (step, -step),
+            (-step, -step),
+            (step * 2, 0),
+            (0, step * 2),
+            (-step * 2, 0),
+            (0, -step * 2),
+        ]
+        for dx, dy in offsets:
+            cx = max(24.0, min(mw - 24.0, x + dx))
+            cy = max(24.0, min(mh - 24.0, y + dy))
+            if all(math.hypot(cx - ex, cy - ey) > step * 0.45 for ex, ey in existing):
+                return round(cx, 1), round(cy, 1)
+        return round(max(24.0, min(mw - 24.0, x + step)), 1), round(max(24.0, min(mh - 24.0, y)), 1)
 
     def _load_or_init(self, dm_pin: str) -> dict[str, Any]:
         loaded = self.db.load_state()
         if loaded:
+            self.create_backup_snapshot("startup")
             # Ensure newer keys exist if upgrading
             defaults = self._fresh_state(dm_pin)
             for k, v in defaults.items():
@@ -157,6 +345,8 @@ class CampaignManager:
             for k, v in defaults["settings"].items():
                 if k not in loaded["settings"]:
                     loaded["settings"][k] = v
+            for m in loaded.get("maps") or []:
+                m.setdefault("camera_bookmarks", [])
             def_perms = default_permissions()
             for p in loaded.get("players") or []:
                 perms = p.setdefault("permissions", {})
@@ -242,6 +432,10 @@ class CampaignManager:
             "encounter_packs": default_encounter_packs(),
             "builder_encounters": [],
             "active_builder_combat": None,
+            "aoe_templates": [],
+            "dm_scratchpad": {"content": "", "updated_at": 0},
+            "party_notepad": {"content": "", "updated_at": 0, "updated_by": ""},
+            "saved_decorations": [],
             "handouts": default_handouts(),
             "active_spotlight": None,
             "shops": default_shops(),
@@ -328,6 +522,14 @@ class CampaignManager:
                 return t
         return None
 
+    def find_chest(self, chest_id: str | None) -> dict[str, Any] | None:
+        if not chest_id:
+            return None
+        for ch in self.state.get("chests", []):
+            if ch["id"] == chest_id:
+                return ch
+        return None
+
     def find_shared_inv(self, inv_id: str | None) -> dict[str, Any] | None:
         if not inv_id:
             return None
@@ -410,7 +612,9 @@ class CampaignManager:
             if d in self.connections:
                 self.connections.remove(d)
 
-    async def broadcast_ping(self, x: float, y: float, map_id: str, label: str, color: str) -> None:
+    async def broadcast_ping(
+        self, x: float, y: float, map_id: str, label: str, color: str, recenter: bool = False
+    ) -> None:
         dead: list[ClientConnection] = []
         for conn in list(self.connections):
             ok = await self.send_to_conn(
@@ -422,6 +626,7 @@ class CampaignManager:
                     "map_id": map_id,
                     "label": label,
                     "color": color,
+                    "recenter": bool(recenter),
                 },
             )
             if not ok:
@@ -613,6 +818,7 @@ class CampaignManager:
                     "builder_encounters": [],
                     "active_builder_combat": copy.deepcopy(self.state.get("active_builder_combat")),
                     "encounter_builder_backgrounds": [],
+                    "aoe_templates": copy.deepcopy(self.state.get("aoe_templates", [])),
                     "handouts": [],
                     "active_spotlight": copy.deepcopy(self.state.get("active_spotlight")),
                     "shops": [],
@@ -656,6 +862,13 @@ class CampaignManager:
                 "builder_encounters": copy.deepcopy(self.state.get("builder_encounters", [])),
                 "active_builder_combat": copy.deepcopy(self.state.get("active_builder_combat")),
                 "encounter_builder_backgrounds": ENCOUNTER_BUILDER_BACKGROUNDS,
+                "aoe_templates": copy.deepcopy(self.state.get("aoe_templates", [])),
+                "dm_scratchpad": copy.deepcopy(self.state.get("dm_scratchpad") or {"content": "", "updated_at": 0}),
+                "party_notepad": copy.deepcopy(self.state.get("party_notepad") or {"content": "", "updated_at": 0, "updated_by": ""}),
+                "saved_decorations": copy.deepcopy(self.state.get("saved_decorations", [])),
+                "backups": self.list_backup_snapshots(),
+                "undo_count": len(self._undo_stack),
+                "redo_count": len(self._redo_stack),
                 "handouts": copy.deepcopy(self.state.get("handouts", [])),
                 "active_spotlight": copy.deepcopy(self.state.get("active_spotlight")),
                 "shops": copy.deepcopy(self.state.get("shops", [])),
@@ -1091,6 +1304,16 @@ class CampaignManager:
             ),
             "active_builder_combat": copy.deepcopy(self.state.get("active_builder_combat")),
             "encounter_builder_backgrounds": ENCOUNTER_BUILDER_BACKGROUNDS if is_eb else [],
+            "aoe_templates": [
+                copy.deepcopy(a)
+                for a in self.state.get("aoe_templates", [])
+                if a.get("map_id") in {m["id"] for m in maps_out}
+            ] if map_visible else [],
+            "party_notepad": (
+                {"content": "", "updated_at": 0, "updated_by": ""}
+                if popout_slim
+                else copy.deepcopy(self.state.get("party_notepad") or {"content": "", "updated_at": 0, "updated_by": ""})
+            ),
             "dm_threads": my_threads,
             "roll_prompts": prompts_out,
             "handouts": handouts_out,
@@ -1305,6 +1528,24 @@ class CampaignManager:
             player_id = override_player_id if override_player_id is not None else conn.player_id
             is_dm = role == "dm" or bypass_permissions
 
+            if is_dm and action in (
+                "add_chest",
+                "delete_chest",
+                "add_map_decoration",
+                "update_map_decoration",
+                "delete_map_decoration",
+                "add_map_marker",
+                "update_map_marker",
+                "delete_map_marker",
+                "add_map_annotation",
+                "delete_map_annotation",
+                "add_map_zone",
+                "delete_map_zone",
+                "add_map_portal",
+                "delete_map_portal",
+            ):
+                self._push_undo(action.replace("_", " ").title())
+
             # --- Preview as Player (DM only) ---
             if action == "set_preview_mode":
                 if conn.role != "dm":
@@ -1409,6 +1650,7 @@ class CampaignManager:
                 x = float(payload.get("x", 0))
                 y = float(payload.get("y", 0))
                 map_id = str(payload.get("map_id") or self.state["active_map_id"])
+                recenter = bool(is_dm and payload.get("recenter", False))
                 if is_dm:
                     label = "DM"
                     color = "#d97706"
@@ -1416,8 +1658,8 @@ class CampaignManager:
                     p = self.find_player(player_id)
                     label = p["sheet"].get("character_name") if p else "Player"
                     color = p["color"] if p else "#2563eb"
-                await self.broadcast_ping(x, y, map_id, label, color)
-                return {"ok": True}
+                await self.broadcast_ping(x, y, map_id, label, color, recenter=recenter)
+                return {"ok": True, "recenter": recenter}
 
             # --- Settings (DM only) ---
             if action == "update_settings":
@@ -1500,6 +1742,9 @@ class CampaignManager:
                 m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
                 if not m:
                     return {"ok": False, "error": "Map not found."}
+                self._push_undo(f"Update map: {m.get('name', 'Map')}")
+                old_w = float(m.get("width") or 1)
+                old_h = float(m.get("height") or 1)
                 allowed_fields = (
                     "name",
                     "map_kind",
@@ -1524,13 +1769,68 @@ class CampaignManager:
                         if f == "fog_texture_opacity":
                             m[f] = max(0.0, min(1.0, round(float(payload[f]), 2)))
                         elif f in ("width", "height"):
-                            m[f] = max(320, min(6000, int(payload[f])))
+                            m[f] = max(320 if f == "width" else 240, min(12000, int(payload[f])))
+                        elif f == "grid_size":
+                            m[f] = max(8.0, min(512.0, round(float(payload[f]), 2)))
+                        elif f in ("grid_offset_x", "grid_offset_y"):
+                            m[f] = max(-512.0, min(512.0, round(float(payload[f]), 2)))
+                        elif f == "grid_opacity":
+                            m[f] = max(0.05, min(0.95, round(float(payload[f]), 2)))
                         elif f == "map_kind":
                             m[f] = "room" if payload[f] == "room" else "world"
-                        elif f in ("player_unlocked", "no_go_visible_to_players"):
+                        elif f in ("player_unlocked", "no_go_visible_to_players", "grid_enabled", "snap_to_grid", "fog_enabled", "fog_default_hidden", "exploration_mode"):
                             m[f] = bool(payload[f])
                         else:
                             m[f] = payload[f]
+                new_w = float(m.get("width") or old_w)
+                new_h = float(m.get("height") or old_h)
+                if payload.get("scale_objects") and old_w > 0 and old_h > 0 and (new_w != old_w or new_h != old_h):
+                    sx = new_w / old_w
+                    sy = new_h / old_h
+                    mid = m["id"]
+                    for tok in self.state.get("tokens", []):
+                        if tok.get("map_id") == mid:
+                            tok["x"] = round(float(tok["x"]) * sx, 1)
+                            tok["y"] = round(float(tok["y"]) * sy, 1)
+                    for ch in self.state.get("chests", []):
+                        if ch.get("map_id") == mid:
+                            ch["x"] = round(float(ch["x"]) * sx, 1)
+                            ch["y"] = round(float(ch["y"]) * sy, 1)
+                    for dec in m.get("decorations") or []:
+                        dec["x"] = round(float(dec["x"]) * sx, 1)
+                        dec["y"] = round(float(dec["y"]) * sy, 1)
+                    for mk in m.get("markers") or []:
+                        mk["x"] = round(float(mk["x"]) * sx, 1)
+                        mk["y"] = round(float(mk["y"]) * sy, 1)
+                    for z in m.get("zones") or []:
+                        z["x"] = round(float(z["x"]) * sx, 1)
+                        z["y"] = round(float(z["y"]) * sy, 1)
+                        z["w"] = round(float(z["w"]) * sx, 1)
+                        z["h"] = round(float(z["h"]) * sy, 1)
+                    for prt in m.get("portals") or []:
+                        prt["x"] = round(float(prt["x"]) * sx, 1)
+                        prt["y"] = round(float(prt["y"]) * sy, 1)
+                        if "w" in prt and prt["w"] is not None:
+                            prt["w"] = round(float(prt["w"]) * sx, 1)
+                        if "h" in prt and prt["h"] is not None:
+                            prt["h"] = round(float(prt["h"]) * sy, 1)
+                    for ann in m.get("annotations") or []:
+                        if "x" in ann:
+                            ann["x"] = round(float(ann["x"]) * sx, 1)
+                        if "y" in ann:
+                            ann["y"] = round(float(ann["y"]) * sy, 1)
+                        if "x2" in ann:
+                            ann["x2"] = round(float(ann["x2"]) * sx, 1)
+                        if "y2" in ann:
+                            ann["y2"] = round(float(ann["y2"]) * sy, 1)
+                    for aoe in self.state.get("aoe_templates", []):
+                        if aoe.get("map_id") == mid:
+                            aoe["x"] = round(float(aoe["x"]) * sx, 1)
+                            aoe["y"] = round(float(aoe["y"]) * sy, 1)
+                            if "tx" in aoe and aoe["tx"] is not None:
+                                aoe["tx"] = round(float(aoe["tx"]) * sx, 1)
+                            if "ty" in aoe and aoe["ty"] is not None:
+                                aoe["ty"] = round(float(aoe["ty"]) * sy, 1)
                 self.save()
                 await self.broadcast_state()
                 return {"ok": True}
@@ -1644,9 +1944,9 @@ class CampaignManager:
                     payload.get("image_url"),
                     default="/static/assets/default-dungeon-map.png",
                 )
-                w = max(320, min(4000, int(payload.get("width") or 1152)))
-                h = max(240, min(4000, int(payload.get("height") or 704)))
-                grid_sz = max(20, min(240, int(payload.get("grid_size") or 64)))
+                w = max(320, min(12000, int(payload.get("width") or 1152)))
+                h = max(240, min(12000, int(payload.get("height") or 704)))
+                grid_sz = max(8.0, min(512.0, round(float(payload.get("grid_size") or 64), 2)))
                 new_room = {
                     "id": room_id,
                     "name": name,
@@ -1660,7 +1960,8 @@ class CampaignManager:
                     "grid_offset_x": 0,
                     "grid_offset_y": 0,
                     "grid_opacity": 0.22,
-                    "snap_to_grid": True,
+                    "snap_to_grid": False,
+                    "camera_bookmarks": [],
                     "fog_enabled": bool(payload.get("fog_enabled", False)),
                     "fog_default_hidden": True,
                     "fog_strokes": [],
@@ -1922,6 +2223,8 @@ class CampaignManager:
                 mid = payload.get("map_id")
                 if len(self.state["maps"]) <= 1:
                     return {"ok": False, "error": "Keep at least one map in the campaign."}
+                self.create_backup_snapshot("pre_delete_map")
+                self._push_undo("Delete map")
                 self.state["maps"] = [m for m in self.state["maps"] if m["id"] != mid]
                 # Unlink portals pointing to the deleted map
                 for m in self.state["maps"]:
@@ -1945,10 +2248,14 @@ class CampaignManager:
                     return {"ok": False, "error": "Map not found."}
                 op = payload.get("op", "stroke")
                 if op == "reveal_all":
+                    self.create_backup_snapshot("pre_fog_reveal")
+                    self._push_undo("Reveal all fog")
                     m["fog_default_hidden"] = False
                     m["fog_strokes"] = []
                     m["fog_redo"] = []
                 elif op == "cover_all":
+                    self.create_backup_snapshot("pre_fog_cover")
+                    self._push_undo("Cover all fog")
                     m["fog_default_hidden"] = True
                     m["fog_strokes"] = []
                     m["fog_redo"] = []
@@ -2172,6 +2479,7 @@ class CampaignManager:
                 m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
                 if not m:
                     return {"ok": False, "error": "No active map."}
+                self._push_undo("Add token")
                 faction = payload.get("faction", "enemy")
                 if faction not in ("enemy", "ally", "player"):
                     faction = "enemy"
@@ -2183,10 +2491,12 @@ class CampaignManager:
                 max_hp = max(1, int(payload.get("max_hp", max(hp, 20))))
                 raw_hp_vis = payload.get("hp_bar_visible", None)
                 hp_bar_vis = raw_hp_vis if isinstance(raw_hp_vis, bool) else None
+                raw_name = str(payload.get("name") or ("Enemy" if faction == "enemy" else "Ally")).strip()
+                final_name, auto_ring = self._next_numbered_name_and_ring(m["id"], raw_name, faction)
                 token = {
                     "id": new_id("tok"),
                     "map_id": m["id"],
-                    "name": str(payload.get("name") or ("Enemy" if faction == "enemy" else "Ally")).strip(),
+                    "name": final_name,
                     "faction": faction,
                     "owner_player_id": payload.get("owner_player_id") or None,
                     "size": size,
@@ -2210,6 +2520,7 @@ class CampaignManager:
                     "hp_bar_visible": hp_bar_vis,
                     "conditions": list(payload.get("conditions") or []),
                     "color": payload.get("color") or default_color,
+                    "ring_color": payload.get("ring_color") or auto_ring,
                     "notes": str(payload.get("notes") or ""),
                 }
                 self.state["tokens"].append(token)
@@ -2247,6 +2558,8 @@ class CampaignManager:
                             "ok": False,
                             "error": "Out of bounds — the DM marked this area as a No-Go Zone.",
                         }
+                if is_dm:
+                    self._push_undo(f"Move {tok['name']}")
                 tok["x"] = round(nx, 1)
                 tok["y"] = round(ny, 1)
                 self.save()
@@ -2259,6 +2572,9 @@ class CampaignManager:
                 tok = self.find_token(payload.get("token_id"))
                 if not tok:
                     return {"ok": False, "error": "Token not found."}
+                self._push_undo(f"Update {tok['name']}")
+                old_hp = int(tok.get("hp") or 0)
+                old_temp = int(tok.get("temp_hp") or 0)
                 for field in (
                     "name",
                     "faction",
@@ -2266,6 +2582,7 @@ class CampaignManager:
                     "hidden",
                     "conditions",
                     "color",
+                    "ring_color",
                     "notes",
                     "owner_player_id",
                     "cr",
@@ -2277,6 +2594,16 @@ class CampaignManager:
                         if field == "size" and payload[field] not in TOKEN_SIZE_SCALES:
                             continue
                         tok[field] = payload[field]
+                if payload.get("toggle_condition"):
+                    cname = str(payload["toggle_condition"]).strip()[:40]
+                    if cname:
+                        conds = list(tok.get("conditions") or [])
+                        existing_idx = next((i for i, c in enumerate(conds) if str(c).lower() == cname.lower()), None)
+                        if existing_idx is not None:
+                            conds.pop(existing_idx)
+                        else:
+                            conds.append(cname)
+                        tok["conditions"] = conds
                 if "hp_bar_visible" in payload:
                     raw_vis = payload["hp_bar_visible"]
                     tok["hp_bar_visible"] = raw_vis if isinstance(raw_vis, bool) else None
@@ -2313,11 +2640,24 @@ class CampaignManager:
                 self.sync_token_hp_to_player(tok)
                 self.save()
                 await self.broadcast_state()
-                return {"ok": True}
+                total_dmg = max(0, (old_hp + old_temp) - (int(tok.get("hp") or 0) + int(tok.get("temp_hp") or 0)))
+                is_conc = any(str(c).lower() == "concentrating" for c in (tok.get("conditions") or []))
+                conc_dc = None
+                if total_dmg > 0 and is_conc:
+                    conc_dc = max(10, total_dmg // 2)
+                    msg = f"{tok['name']} took {total_dmg} dmg — Roll Concentration (CON) Save DC {conc_dc}!"
+                    await self.send_toast(msg, level="warning", target_role="dm")
+                    if tok.get("owner_player_id"):
+                        await self.send_toast(msg, level="warning", target_player_id=tok["owner_player_id"])
+                out: dict[str, Any] = {"ok": True}
+                if conc_dc is not None:
+                    out["concentration_dc"] = conc_dc
+                return out
 
             if action == "delete_token":
                 if not is_dm:
                     return {"ok": False, "error": "Only the DM can remove tokens."}
+                self._push_undo("Delete token")
                 tid = payload.get("token_id")
                 self.state["tokens"] = [t for t in self.state["tokens"] if t["id"] != tid]
                 self.state["initiative"]["entries"] = [
@@ -2398,7 +2738,9 @@ class CampaignManager:
                 sheet = target_player["sheet"]
                 mode = payload.get("mode", "damage")  # "damage" | "heal" | "temp"
                 amount = max(0, int(payload.get("amount", 0)))
+                total_dmg = 0
                 if mode == "damage":
+                    old_total = int(sheet.get("hp") or 0) + int(sheet.get("temp_hp") or 0)
                     rem = amount
                     temp = int(sheet.get("temp_hp") or 0)
                     if temp > 0:
@@ -2406,6 +2748,7 @@ class CampaignManager:
                         sheet["temp_hp"] = temp - absorbed
                         rem -= absorbed
                     sheet["hp"] = max(0, int(sheet.get("hp") or 0) - rem)
+                    total_dmg = max(0, old_total - (int(sheet.get("hp") or 0) + int(sheet.get("temp_hp") or 0)))
                 elif mode == "heal":
                     new_hp = int(sheet.get("hp") or 0) + amount
                     max_hp = int(sheet.get("max_hp") or 1)
@@ -2428,7 +2771,17 @@ class CampaignManager:
                 self.sync_player_sheet_to_tokens(target_player)
                 self.save()
                 await self.broadcast_state()
-                return {"ok": True}
+                conc_dc = None
+                is_conc = any(str(c).lower() == "concentrating" for c in (sheet.get("conditions") or []))
+                if total_dmg > 0 and is_conc:
+                    conc_dc = max(10, total_dmg // 2)
+                    msg = f"{sheet.get('character_name') or target_player['name']} took {total_dmg} dmg — Roll Concentration (CON) Save DC {conc_dc}!"
+                    await self.send_toast(msg, level="warning", target_role="dm")
+                    await self.send_toast(msg, level="warning", target_player_id=target_pid)
+                out_qh: dict[str, Any] = {"ok": True}
+                if conc_dc is not None:
+                    out_qh["concentration_dc"] = conc_dc
+                return out_qh
 
             if action == "rest_character":
                 target_pid = payload.get("player_id") or player_id
@@ -2910,6 +3263,21 @@ class CampaignManager:
                 init["active_index"] = next_idx
                 self.save()
                 await self.broadcast_state()
+                active_entry = entries[next_idx]
+                if active_entry.get("player_id"):
+                    await self.send_toast(
+                        f"It's YOUR turn! ({active_entry.get('name', 'Player')})",
+                        level="success",
+                        target_player_id=active_entry["player_id"],
+                    )
+                if len(entries) > 1:
+                    on_deck = entries[(next_idx + 1) % len(entries)]
+                    if on_deck.get("player_id") and on_deck.get("player_id") != active_entry.get("player_id"):
+                        await self.send_toast(
+                            f"On Deck — you're up next after {active_entry.get('name', 'active turn')}!",
+                            level="info",
+                            target_player_id=on_deck["player_id"],
+                        )
                 return {"ok": True}
 
             if action == "initiative_prev":
@@ -3071,6 +3439,7 @@ class CampaignManager:
             if action == "populate_test_data":
                 if not is_dm:
                     return {"ok": False, "error": "Only the DM can load test campaign data."}
+                self.create_backup_snapshot("pre_demo")
                 self.populate_test_data()
                 await self.broadcast_state()
                 return {"ok": True}
@@ -3078,6 +3447,7 @@ class CampaignManager:
             if action == "reset_campaign":
                 if not is_dm:
                     return {"ok": False, "error": "Only the DM can reset the campaign."}
+                self.create_backup_snapshot("pre_reset")
                 self.reset_campaign()
                 await self.broadcast_state()
                 return {"ok": True}
@@ -3302,6 +3672,7 @@ class CampaignManager:
                 room = next((r for r in self.state.get("saved_rooms", []) if r["id"] == rid), None)
                 if not room:
                     return {"ok": False, "error": "Saved room not found."}
+                self.create_backup_snapshot("pre_load_room")
 
                 map_id = f"loaded_{room['id']}"
                 existing_map = self.find_map(map_id)
@@ -3316,7 +3687,8 @@ class CampaignManager:
                     "grid_offset_x": 0,
                     "grid_offset_y": 0,
                     "grid_opacity": 0.22,
-                    "snap_to_grid": True,
+                    "snap_to_grid": False,
+                    "camera_bookmarks": [],
                     "fog_enabled": False,
                     "fog_default_hidden": True,
                     "fog_strokes": [],
@@ -3521,13 +3893,23 @@ class CampaignManager:
                 tok = self.find_token(payload.get("token_id"))
                 if not tok:
                     return {"ok": False, "error": "Token not found."}
+                self._push_undo(f"Duplicate {tok['name']}")
                 clone = copy.deepcopy(tok)
                 clone["id"] = new_id("tok")
                 clone["owner_player_id"] = None
                 if clone["faction"] == "player":
                     clone["faction"] = "ally"
-                clone["x"] = round(clone["x"] + 48, 1)
-                clone["y"] = round(clone["y"] + 48, 1)
+                clone_name, clone_ring = self._next_numbered_name_and_ring(
+                    clone["map_id"], clone["name"], clone["faction"], force_number=True
+                )
+                clone["name"] = clone_name
+                if clone_ring:
+                    clone["ring_color"] = clone_ring
+                m_obj = self.find_map(clone["map_id"])
+                step = float((m_obj or {}).get("grid_size") or 64.0)
+                nx, ny = self._find_adjacent_spot(m_obj, float(tok["x"]), float(tok["y"]), step=max(44.0, min(96.0, step)))
+                clone["x"] = nx
+                clone["y"] = ny
                 self.state["tokens"].append(clone)
                 self.save()
                 await self.broadcast_state()
@@ -5574,7 +5956,8 @@ class CampaignManager:
                     "grid_opacity": 0.2,
                     "grid_offset_x": 0,
                     "grid_offset_y": 0,
-                    "snap_to_grid": True,
+                    "snap_to_grid": False,
+                    "camera_bookmarks": [],
                     "fog_enabled": False,
                     "fog_default_hidden": False,
                     "fog_texture_opacity": 0.65,
@@ -5835,6 +6218,464 @@ class CampaignManager:
                     level="info",
                 )
                 return {"ok": True, "return_map_id": return_map["id"]}
+
+            # =========================================================
+            # v2.2 QUALITY-OF-LIFE ACTIONS
+            # Undo/Redo, Rolling Auto-Backups, Adjacent Duplicate & Save to Compendium,
+            # Batch Multi-Select, Spell AoE Templates, Camera Bookmarks, Notepads
+            # =========================================================
+            if action == "undo_action":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can undo tabletop edits."}
+                if not self._undo_stack:
+                    return {"ok": False, "error": "Nothing to undo."}
+                entry = self._undo_stack.pop()
+                self._redo_stack.append({"label": entry["label"], "snap": self._snapshot_editable()})
+                for k, v in entry["snap"].items():
+                    self.state[k] = copy.deepcopy(v)
+                self.save()
+                await self.broadcast_state()
+                return {
+                    "ok": True,
+                    "label": entry["label"],
+                    "undo_count": len(self._undo_stack),
+                    "redo_count": len(self._redo_stack),
+                }
+
+            if action == "redo_action":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can redo tabletop edits."}
+                if not self._redo_stack:
+                    return {"ok": False, "error": "Nothing to redo."}
+                entry = self._redo_stack.pop()
+                self._undo_stack.append({"label": entry["label"], "snap": self._snapshot_editable()})
+                for k, v in entry["snap"].items():
+                    self.state[k] = copy.deepcopy(v)
+                self.save()
+                await self.broadcast_state()
+                return {
+                    "ok": True,
+                    "label": entry["label"],
+                    "undo_count": len(self._undo_stack),
+                    "redo_count": len(self._redo_stack),
+                }
+
+            if action == "list_backups":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can view backups."}
+                return {"ok": True, "backups": self.list_backup_snapshots()}
+
+            if action == "create_backup_now":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can create backups."}
+                snap = self.create_backup_snapshot(str(payload.get("reason") or "manual"))
+                if not snap:
+                    return {"ok": False, "error": "Could not create backup snapshot."}
+                await self.broadcast_state()
+                return {"ok": True, "backup": snap, "backups": self.list_backup_snapshots()}
+
+            if action == "restore_backup":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can restore backups."}
+                res = self.restore_backup_snapshot(str(payload.get("filename") or ""))
+                if not res.get("ok"):
+                    return res
+                await self.broadcast_state()
+                await self.send_toast(f"Restored backup snapshot: {res['restored']}", level="success")
+                return res
+
+            if action == "duplicate_chest":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can duplicate chests."}
+                ch = self.find_chest(payload.get("chest_id"))
+                if not ch:
+                    return {"ok": False, "error": "Chest not found."}
+                self._push_undo(f"Duplicate {ch['name']}")
+                m_obj = self.find_map(ch.get("map_id"))
+                nx, ny = self._find_adjacent_spot(m_obj, float(ch.get("x", 100)), float(ch.get("y", 100)), step=56.0)
+                clone = copy.deepcopy(ch)
+                clone["id"] = new_id("chst")
+                clone["name"] = f"{ch['name']} (Copy)"[:60]
+                clone["x"] = nx
+                clone["y"] = ny
+                for itm in clone.get("items") or []:
+                    itm["id"] = new_id("itm")
+                self.state.setdefault("chests", []).append(clone)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "chest": clone}
+
+            if action == "duplicate_map_decoration":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can duplicate props."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                dec = next((d for d in (m.get("decorations") or []) if d.get("id") == payload.get("decoration_id")), None)
+                if not dec:
+                    return {"ok": False, "error": "Decoration not found."}
+                self._push_undo("Duplicate prop")
+                clone = copy.deepcopy(dec)
+                clone["id"] = new_id("dec")
+                clone["x"] = round(max(16.0, min(float(m["width"]) - 16.0, float(dec.get("x", 100)) + 48.0)), 1)
+                clone["y"] = round(max(16.0, min(float(m["height"]) - 16.0, float(dec.get("y", 100)) + 28.0)), 1)
+                m.setdefault("decorations", []).append(clone)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "decoration": clone}
+
+            if action == "duplicate_map_marker":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can duplicate markers."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                mk = next((x for x in (m.get("markers") or []) if x.get("id") == payload.get("marker_id")), None)
+                if not mk:
+                    return {"ok": False, "error": "Marker not found."}
+                self._push_undo("Duplicate marker")
+                clone = copy.deepcopy(mk)
+                clone["id"] = new_id("mrk")
+                clone["label"] = f"{mk.get('label', 'Marker')} (Copy)"[:60]
+                clone["x"] = round(max(16.0, min(float(m["width"]) - 16.0, float(mk.get("x", 100)) + 46.0)), 1)
+                clone["y"] = round(max(16.0, min(float(m["height"]) - 16.0, float(mk.get("y", 100)) + 28.0)), 1)
+                m.setdefault("markers", []).append(clone)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "marker": clone}
+
+            if action == "save_map_entity_to_compendium":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can save entities to the compendium."}
+                etype = str(payload.get("entity_type") or "").strip().lower()
+                eid = str(payload.get("entity_id") or "").strip()
+                if etype == "token":
+                    tok = self.find_token(eid)
+                    if not tok:
+                        return {"ok": False, "error": "Token not found."}
+                    base_name = re.sub(r"\s+\d+$", "", str(tok.get("name") or "Creature")).strip() or "Creature"
+                    tpl = {
+                        "id": new_id("et"),
+                        "name": base_name[:60],
+                        "size": tok.get("size", "medium"),
+                        "hp": max(1, int(tok.get("max_hp") or tok.get("hp") or 10)),
+                        "ac": max(1, int(tok.get("ac") or 12)),
+                        "cr": str(tok.get("cr") or ""),
+                        "speed": str(tok.get("speed") or "30 ft"),
+                        "creature_type": str(tok.get("creature_type") or ""),
+                        "abilities": copy.deepcopy(tok.get("abilities") or {"str": 10, "dex": 10, "con": 10, "int": 10, "wis": 10, "cha": 10}),
+                        "attacks": copy.deepcopy(tok.get("attacks") or []),
+                        "traits": str(tok.get("traits") or ""),
+                        "notes": str(tok.get("notes") or ""),
+                        "color": str(tok.get("color") or "#dc2626"),
+                    }
+                    templates = self.state.setdefault("enemy_templates", [])
+                    existing = next((t for t in templates if str(t.get("name", "")).lower() == base_name.lower()), None)
+                    if existing:
+                        tpl["id"] = existing["id"]
+                        existing.update(tpl)
+                    else:
+                        templates.insert(0, tpl)
+                    self.save()
+                    await self.broadcast_state()
+                    return {"ok": True, "entity_type": "token", "name": tpl["name"], "template": tpl}
+
+                if etype == "chest":
+                    ch = self.find_chest(eid)
+                    if not ch:
+                        return {"ok": False, "error": "Chest not found."}
+                    templates = self.state.setdefault("item_templates", [])
+                    existing_names = {str(t.get("name", "")).lower() for t in templates}
+                    saved_count = 0
+                    for itm in ch.get("items") or []:
+                        nm = str(itm.get("name") or "").strip()
+                        if not nm or nm.lower() in existing_names:
+                            continue
+                        tpl = normalize_item(itm)
+                        tpl["id"] = new_id("itpl")
+                        tpl["qty"] = 1
+                        templates.insert(0, tpl)
+                        existing_names.add(nm.lower())
+                        saved_count += 1
+                    self.save()
+                    await self.broadcast_state()
+                    return {"ok": True, "entity_type": "chest", "saved_count": saved_count}
+
+                if etype == "decoration":
+                    m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                    if not m:
+                        return {"ok": False, "error": "Map not found."}
+                    dec = next((d for d in (m.get("decorations") or []) if d.get("id") == eid), None)
+                    if not dec:
+                        return {"ok": False, "error": "Decoration not found."}
+                    saved = self.state.setdefault("saved_decorations", [])
+                    rec = {
+                        "id": new_id("sdec"),
+                        "name": str(dec.get("label") or dec.get("kind") or "Prop")[:48],
+                        "kind": str(dec.get("kind") or "crate"),
+                        "label": str(dec.get("label") or "")[:48],
+                        "scale": float(dec.get("scale") or 1.0),
+                        "rotation": float(dec.get("rotation") or 0.0),
+                    }
+                    saved.insert(0, rec)
+                    self.state["saved_decorations"] = saved[:60]
+                    self.save()
+                    await self.broadcast_state()
+                    return {"ok": True, "entity_type": "decoration", "decoration": rec}
+
+                return {"ok": False, "error": "Unsupported entity type."}
+
+            if action == "batch_move_tokens":
+                moves = payload.get("moves") or []
+                if not isinstance(moves, list) or not moves:
+                    return {"ok": False, "error": "No token moves supplied."}
+                if len(moves) > 40:
+                    return {"ok": False, "error": "Too many tokens in a single batch move."}
+                validated: list[tuple[dict[str, Any], float, float]] = []
+                for mv in moves:
+                    if not isinstance(mv, dict):
+                        continue
+                    tok = self.find_token(mv.get("token_id"))
+                    if not tok:
+                        continue
+                    if not is_dm and not self.can_player_move_token(player_id, tok):
+                        return {"ok": False, "error": f"You don't have permission to move {tok['name']}."}
+                    m_obj = self.find_map(tok["map_id"])
+                    nx = float(mv.get("x", tok["x"]))
+                    ny = float(mv.get("y", tok["y"]))
+                    if m_obj:
+                        nx = max(10.0, min(float(m_obj["width"]) - 10.0, nx))
+                        ny = max(10.0, min(float(m_obj["height"]) - 10.0, ny))
+                        if not is_dm and self.is_point_in_no_go_zone(m_obj, nx, ny):
+                            return {"ok": False, "error": "One or more tokens would land in a No-Go Zone."}
+                    validated.append((tok, round(nx, 1), round(ny, 1)))
+                if not validated:
+                    return {"ok": False, "error": "No movable tokens matched."}
+                if is_dm:
+                    self._push_undo(f"Move {len(validated)} tokens")
+                for tok, nx, ny in validated:
+                    tok["x"] = nx
+                    tok["y"] = ny
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "moved": len(validated)}
+
+            if action == "batch_update_tokens":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can batch-update tokens."}
+                tids = payload.get("token_ids") or []
+                patch = payload.get("patch") or {}
+                if not tids or not isinstance(patch, dict):
+                    return {"ok": False, "error": "Invalid batch update payload."}
+                self._push_undo(f"Update {len(tids)} tokens")
+                count = 0
+                for tid in tids[:40]:
+                    tok = self.find_token(tid)
+                    if not tok:
+                        continue
+                    if "hidden" in patch:
+                        tok["hidden"] = bool(patch["hidden"])
+                    if "hp_delta" in patch:
+                        delta = int(patch["hp_delta"])
+                        if delta < 0:
+                            dmg = abs(delta)
+                            temp = int(tok.get("temp_hp") or 0)
+                            if temp > 0:
+                                absorbed = min(temp, dmg)
+                                tok["temp_hp"] = temp - absorbed
+                                dmg -= absorbed
+                            tok["hp"] = max(0, int(tok.get("hp") or 0) - dmg)
+                        else:
+                            tok["hp"] = max(0, int(tok.get("hp") or 0) + delta)
+                        self.sync_token_hp_to_player(tok)
+                    if patch.get("add_condition"):
+                        c = str(patch["add_condition"]).strip()[:40]
+                        if c and c not in (tok.get("conditions") or []):
+                            tok.setdefault("conditions", []).append(c)
+                    if patch.get("remove_condition"):
+                        rc = str(patch["remove_condition"]).strip().lower()
+                        tok["conditions"] = [x for x in (tok.get("conditions") or []) if str(x).lower() != rc]
+                    count += 1
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "updated": count}
+
+            if action == "batch_duplicate_tokens":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can duplicate tokens."}
+                tids = payload.get("token_ids") or []
+                if not tids:
+                    return {"ok": False, "error": "No tokens selected."}
+                self._push_undo(f"Duplicate {len(tids)} tokens")
+                clones: list[dict[str, Any]] = []
+                for tid in tids[:20]:
+                    tok = self.find_token(tid)
+                    if not tok or tok.get("faction") == "player":
+                        continue
+                    clone = copy.deepcopy(tok)
+                    clone["id"] = new_id("tok")
+                    clone["owner_player_id"] = None
+                    clone_name, clone_ring = self._next_numbered_name_and_ring(
+                        clone["map_id"], clone["name"], clone["faction"], force_number=True
+                    )
+                    clone["name"] = clone_name
+                    if clone_ring:
+                        clone["ring_color"] = clone_ring
+                    m_obj = self.find_map(clone["map_id"])
+                    step = float((m_obj or {}).get("grid_size") or 64.0)
+                    nx, ny = self._find_adjacent_spot(m_obj, float(tok["x"]), float(tok["y"]), step=max(44.0, min(96.0, step)))
+                    clone["x"] = nx
+                    clone["y"] = ny
+                    self.state["tokens"].append(clone)
+                    clones.append(clone)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "tokens": clones, "duplicated": len(clones)}
+
+            if action == "batch_delete_tokens":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can delete tokens."}
+                tids = {str(x) for x in (payload.get("token_ids") or [])}
+                if not tids:
+                    return {"ok": False, "error": "No tokens selected."}
+                self._push_undo("Delete selected tokens")
+                removed_ids = {
+                    t["id"] for t in self.state.get("tokens", []) if t["id"] in tids and t.get("faction") != "player"
+                }
+                if not removed_ids:
+                    return {"ok": False, "error": "No non-player tokens selected to delete."}
+                self.state["tokens"] = [t for t in self.state.get("tokens", []) if t["id"] not in removed_ids]
+                self.state["initiative"]["entries"] = [
+                    e for e in self.state["initiative"].get("entries", []) if e.get("token_id") not in removed_ids
+                ]
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "deleted": len(removed_ids)}
+
+            if action == "add_aoe_template":
+                if not is_dm and self.state["settings"].get("pointer_mode_active", False):
+                    return {"ok": False, "error": "Pointer Mode is active."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                shape = str(payload.get("shape") or "circle").strip().lower()
+                if shape not in ("circle", "cone", "cube", "line"):
+                    shape = "circle"
+                templates = self.state.setdefault("aoe_templates", [])
+                if len(templates) >= 30:
+                    templates.pop(0)
+                if is_dm:
+                    self._push_undo(f"Add {shape} AoE")
+                color = str(payload.get("color") or "#f97316")[:16]
+                if not re.fullmatch(r"#[0-9a-fA-F]{3,8}", color):
+                    color = "#f97316"
+                aoe = {
+                    "id": new_id("aoe"),
+                    "map_id": m["id"],
+                    "shape": shape,
+                    "x": round(float(payload.get("x", 0)), 1),
+                    "y": round(float(payload.get("y", 0)), 1),
+                    "tx": round(float(payload["tx"]), 1) if payload.get("tx") is not None else None,
+                    "ty": round(float(payload["ty"]), 1) if payload.get("ty") is not None else None,
+                    "radius_ft": max(5.0, min(180.0, float(payload.get("radius_ft") or 20))),
+                    "width_ft": max(5.0, min(60.0, float(payload.get("width_ft") or 5))),
+                    "color": color,
+                    "label": str(payload.get("label") or "")[:40],
+                    "created_by_role": role,
+                    "created_by_player_id": player_id,
+                }
+                templates.append(aoe)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "template": aoe}
+
+            if action == "delete_aoe_template":
+                tid = str(payload.get("template_id") or "")
+                templates = self.state.get("aoe_templates", [])
+                target = next((a for a in templates if a["id"] == tid), None)
+                if not target:
+                    return {"ok": False, "error": "AoE template not found."}
+                if not is_dm and target.get("created_by_player_id") != player_id:
+                    return {"ok": False, "error": "Only the DM or creator can remove this template."}
+                if is_dm:
+                    self._push_undo("Delete AoE template")
+                self.state["aoe_templates"] = [a for a in templates if a["id"] != tid]
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "clear_aoe_templates":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can clear all AoE templates."}
+                self._push_undo("Clear AoE templates")
+                mid = payload.get("map_id")
+                if mid:
+                    self.state["aoe_templates"] = [a for a in self.state.get("aoe_templates", []) if a.get("map_id") != mid]
+                else:
+                    self.state["aoe_templates"] = []
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "add_camera_bookmark":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can save camera bookmarks."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                bms = m.setdefault("camera_bookmarks", [])
+                if len(bms) >= 12:
+                    return {"ok": False, "error": "Maximum of 12 camera bookmarks per map."}
+                bm = {
+                    "id": new_id("cbm"),
+                    "name": str(payload.get("name") or f"View {len(bms) + 1}").strip()[:40] or f"View {len(bms) + 1}",
+                    "x": round(float(payload.get("x", 0)), 1),
+                    "y": round(float(payload.get("y", 0)), 1),
+                    "zoom": max(0.15, min(3.5, round(float(payload.get("zoom", 1.0)), 3))),
+                }
+                bms.append(bm)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "bookmark": bm}
+
+            if action == "delete_camera_bookmark":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can delete camera bookmarks."}
+                m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
+                if not m:
+                    return {"ok": False, "error": "Map not found."}
+                bid = str(payload.get("bookmark_id") or "")
+                m["camera_bookmarks"] = [b for b in (m.get("camera_bookmarks") or []) if b.get("id") != bid]
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "update_dm_scratchpad":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can access the private DM scratchpad."}
+                content = str(payload.get("content") or "")[:50000]
+                self.state["dm_scratchpad"] = {"content": content, "updated_at": now_ts()}
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "dm_scratchpad": self.state["dm_scratchpad"]}
+
+            if action == "update_party_notepad":
+                if not is_dm and self.state["settings"].get("pointer_mode_active", False):
+                    return {"ok": False, "error": "Pointer Mode is active."}
+                content = str(payload.get("content") or "")[:50000]
+                if is_dm:
+                    editor = "DM"
+                else:
+                    p = self.find_player(player_id)
+                    editor = ((p.get("sheet") or {}).get("character_name") or p["name"]) if p else "Player"
+                self.state["party_notepad"] = {
+                    "content": content,
+                    "updated_at": now_ts(),
+                    "updated_by": str(editor)[:48],
+                }
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "party_notepad": self.state["party_notepad"]}
 
             return {"ok": False, "error": f"Unknown action: {action}"}
 

@@ -93,6 +93,21 @@ class SlidingWindowLimiter:
 dm_pin_fail_limiter = SlidingWindowLimiter(max_hits=8, window_sec=60.0)
 player_auth_limiter = SlidingWindowLimiter(max_hits=30, window_sec=60.0)
 import_limiter = SlidingWindowLimiter(max_hits=20, window_sec=60.0)
+api_rate_limiter = SlidingWindowLimiter(max_hits=180, window_sec=15.0)
+ws_ip_limiter = SlidingWindowLimiter(max_hits=150, window_sec=5.0)
+HEAVY_WS_ACTIONS = frozenset(
+    {
+        "roll_dice",
+        "map_ping",
+        "request_approval",
+        "builder_request_load_encounter",
+        "send_dm_message",
+        "update_party_notepad",
+        "duplicate_token",
+        "add_token",
+        "add_aoe_template",
+    }
+)
 
 
 def _client_ip(request: Request) -> str:
@@ -212,6 +227,17 @@ async def add_security_headers(request: Request, call_next):
         limit = MAX_CHAR_JSON_BYTES if request.url.path == "/api/characters/import-json" else MAX_HTTP_BODY_BYTES
         if cl_val > limit:
             return JSONResponse(status_code=413, content={"detail": "Request payload exceeds maximum allowed size."})
+
+    # Per-IP rate limit on general /api/* routes (auth routes use stricter dedicated limiters)
+    req_path = request.url.path
+    if req_path.startswith("/api/") and req_path not in ("/api/auth/dm", "/api/auth/player"):
+        allowed, retry_after = api_rate_limiter.check_and_record(_client_ip(request))
+        if not allowed:
+            return JSONResponse(
+                status_code=429,
+                headers={"Retry-After": str(retry_after)},
+                content={"detail": f"Too many requests — slow down slightly (retry in {retry_after}s)."},
+            )
 
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -470,8 +496,8 @@ async def upload_map(
     dest_name, width, height = _validate_and_save_raster_image(content, prefix="map")
     map_id = Path(dest_name).stem
 
-    final_w = max(320, min(6000, int(target_width))) if target_width else width
-    final_h = max(240, min(6000, int(target_height))) if target_height else height
+    final_w = max(320, min(12000, int(target_width))) if target_width else width
+    final_h = max(240, min(12000, int(target_height))) if target_height else height
     kind = "room" if map_kind == "room" else "world"
 
     new_map = {
@@ -483,11 +509,12 @@ async def upload_map(
         "width": final_w,
         "height": final_h,
         "grid_enabled": True,
-        "grid_size": max(20, min(300, int(grid_size or 64))),
+        "grid_size": max(8.0, min(512.0, round(float(grid_size or 64), 2))),
         "grid_offset_x": 0,
         "grid_offset_y": 0,
         "grid_opacity": 0.22,
-        "snap_to_grid": True,
+        "snap_to_grid": False,
+        "camera_bookmarks": [],
         "fog_enabled": False,
         "fog_default_hidden": True,
         "fog_strokes": [],
@@ -587,7 +614,7 @@ async def crop_room_from_big_map(
         raise HTTPException(status_code=400, detail=f"Could not crop room image: {e}")
 
     room_name = str(body.get("name") or "Cropped Room").strip()[:80] or "Cropped Room"
-    grid_sz = max(20, min(240, int(body.get("grid_size") or src_map.get("grid_size") or 64)))
+    grid_sz = max(8.0, min(512.0, round(float(body.get("grid_size") or src_map.get("grid_size") or 64), 2)))
 
     new_room = {
         "id": room_id,
@@ -602,7 +629,8 @@ async def crop_room_from_big_map(
         "grid_offset_x": 0,
         "grid_offset_y": 0,
         "grid_opacity": 0.22,
-        "snap_to_grid": True,
+        "snap_to_grid": False,
+        "camera_bookmarks": [],
         "fog_enabled": bool(body.get("fog_enabled", False)),
         "fog_default_hidden": True,
         "fog_strokes": [],
@@ -711,6 +739,7 @@ async def import_campaign(
         raise HTTPException(status_code=400, detail="Invalid campaign backup JSON.")
 
     current_pin = manager.state["settings"].get("dm_pin", "1234")
+    manager.create_backup_snapshot("pre_import")
     imported_state["settings"].setdefault("dm_pin", current_pin)
     manager.state = imported_state
     manager.save()
@@ -1035,9 +1064,12 @@ async def websocket_endpoint(
     await ws.accept()
     await manager.register_connection(conn)
 
-    # Per-connection anti-flood limiters (regular actions vs lightweight live pointer stream)
-    ws_limiter = SlidingWindowLimiter(max_hits=75, window_sec=5.0)
-    pointer_limiter = SlidingWindowLimiter(max_hits=180, window_sec=5.0)
+    # Per-connection & tiered anti-flood limiters so spam cannot crawl the host or table
+    client_ip = (ws.client.host if ws.client else "unknown") or "unknown"
+    is_dm_conn = role == "dm"
+    ws_limiter = SlidingWindowLimiter(max_hits=90 if is_dm_conn else 45, window_sec=5.0)
+    heavy_ws_limiter = SlidingWindowLimiter(max_hits=60 if is_dm_conn else 15, window_sec=5.0)
+    pointer_limiter = SlidingWindowLimiter(max_hits=120, window_sec=5.0)
 
     try:
         while True:
@@ -1064,7 +1096,7 @@ async def websocket_endpoint(
                 await ws.send_json({"type": "pong", "id": msg_id})
                 continue
 
-            if action == "player_pointer":
+            if action in ("player_pointer", "dm_viewport"):
                 allowed, _ = pointer_limiter.check_and_record("ptr")
                 if not allowed:
                     continue
@@ -1073,10 +1105,49 @@ async def websocket_endpoint(
                     await ws.send_json({"type": "ack", "id": msg_id, **result})
                 continue
 
-            allowed, _ = ws_limiter.check_and_record("ws")
+            allowed, retry_after = ws_limiter.check_and_record("ws")
             if not allowed:
-                await ws.send_json({"type": "ack", "ok": False, "error": "Too many rapid actions — slow down slightly."})
+                await ws.send_json(
+                    {
+                        "type": "ack",
+                        "id": msg_id,
+                        "ok": False,
+                        "throttled": True,
+                        "retry_after": retry_after,
+                        "error": f"Rate limit reached — please wait {retry_after}s.",
+                    }
+                )
                 continue
+
+            if action in HEAVY_WS_ACTIONS:
+                h_ok, h_retry = heavy_ws_limiter.check_and_record("heavy")
+                if not h_ok:
+                    await ws.send_json(
+                        {
+                            "type": "ack",
+                            "id": msg_id,
+                            "ok": False,
+                            "throttled": True,
+                            "retry_after": h_retry,
+                            "error": f"Too many rapid actions — please wait {h_retry}s.",
+                        }
+                    )
+                    continue
+
+            if not is_dm_conn:
+                ip_ok, ip_retry = ws_ip_limiter.check_and_record(client_ip)
+                if not ip_ok:
+                    await ws.send_json(
+                        {
+                            "type": "ack",
+                            "id": msg_id,
+                            "ok": False,
+                            "throttled": True,
+                            "retry_after": ip_retry,
+                            "error": f"Network rate limit reached — please wait {ip_retry}s.",
+                        }
+                    )
+                    continue
 
             result = await manager.dispatch(conn=conn, action=action, payload=payload)
             await ws.send_json({"type": "ack", "id": msg_id, **result})

@@ -18,6 +18,7 @@ const DEFAULT_CONTROLS = {
   zoomMode: "scroll", // "scroll" | "ctrl_scroll"
   fogScrollBrushSize: true,
   zoomSpeed: "normal", // "slow" | "normal" | "fast"
+  zoomSensitivity: 1.0, // 0.25 .. 2.5 multiplier
   invertZoom: false,
 };
 
@@ -90,9 +91,30 @@ export class BattleMapController {
 
     // Interaction state
     this.selectedTokenId = null;
+    this.selectedTokenIds = new Set();
     this.selectedDecorationId = null;
+    this.selectedChestId = null;
+    this.selectedMarkerId = null;
     this.selectedPortalId = null;
     this.selectedNoGoId = null;
+    this.selectedAoEId = null;
+    this.lockProps = (() => {
+      try {
+        return localStorage.getItem("dnd_lock_props_v22") === "1";
+      } catch {
+        return false;
+      }
+    })();
+    this.rulerMode = false;
+    this._rulerDrag = null;
+    this.aoeTool = "off"; // "off" | "circle" | "cone" | "cube" | "line"
+    this.aoePresetFt = 20;
+    this.aoeColor = "#f97316";
+    this._aoeDrag = null;
+    this.gridAlignMode = false;
+    this._gridAlignDrag = null;
+    this._marqueeBox = null;
+    this.selectBoxMode = false;
     this.draggingToken = null;
     this.draggingChest = null;
     this.draggingMarker = null;
@@ -378,11 +400,26 @@ export class BattleMapController {
         this._updateCursor();
       }
       if (isTyping) return;
+      const map = this.getActiveMap();
+      if (e.altKey && /^Digit[1-5]$/.test(e.code) && this.isDM() && map) {
+        const idx = Number(e.code.replace("Digit", "")) - 1;
+        const bm = (map.camera_bookmarks || [])[idx];
+        if (bm) {
+          e.preventDefault();
+          this.animateCameraTo(bm.x, bm.y, bm.zoom);
+          this.ctx.showToast(`Jumped to bookmark: ${bm.name}`, "info");
+        }
+        return;
+      }
       if (e.key === "Escape") {
         this.hideContextMenu();
         if (this.zoneDrawMode) this.setZoneDrawMode(false);
         if (this.portalDrawMode !== "off") this.setPortalDrawMode("off");
         if (this.noGoTool !== "off") this.setNoGoTool("off");
+        if (this.rulerMode) this.toggleRulerMode(false);
+        if (this.aoeTool !== "off") this.setAoeTool("off");
+        if (this.gridAlignMode) this.setGridAlignMode(false);
+        if (this.selectBoxMode) this.toggleSelectBoxMode(false);
         if (this.fogPolyPoints.length) {
           this.fogPolyPoints = [];
           this._lastFogBarSig = "";
@@ -391,19 +428,51 @@ export class BattleMapController {
         if (this.annotationTool !== "off") this.setAnnotationTool("off");
         this.selectedPortalId = null;
         this.selectedNoGoId = null;
+        this.selectedAoEId = null;
+        this.selectedChestId = null;
+        this.selectedMarkerId = null;
+        this.selectedTokenIds.clear();
+        this.selectedTokenId = null;
+        this.selectedDecorationId = null;
+        this.renderQuickbar();
         this._updateCursor();
+        this.requestRender();
       } else if (e.key === "Enter" && this.fogPolyPoints.length >= 3) {
         this.commitFogPolygon();
-      } else if ((e.key === "r" || e.key === "R") && this.isDM() && this.selectedDecorationId) {
-        const map = this.getActiveMap();
-        const dec = this.getMapDecorations().find((d) => d.id === this.selectedDecorationId);
-        if (map && dec) {
-          this.ctx.sendAction("update_map_decoration", {
-            map_id: map.id,
-            decoration_id: dec.id,
-            rotation: ((Number(dec.rotation || 0) + 45) % 360),
-          });
+      } else if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (this.activateSelectedEntity()) {
+          e.preventDefault();
         }
+      } else if ((e.key === "Backspace" || e.key === "Delete") && !e.ctrlKey && !e.metaKey) {
+        if (this.deleteSelectedObject()) {
+          e.preventDefault();
+        }
+      } else if ((e.key === "r" || e.key === "R") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (this.isDM() && this.selectedDecorationId && map) {
+          const dec = this.getMapDecorations().find((d) => d.id === this.selectedDecorationId);
+          if (dec) {
+            this.ctx.sendAction("update_map_decoration", {
+              map_id: map.id,
+              decoration_id: dec.id,
+              rotation: ((Number(dec.rotation || 0) + 45) % 360),
+            });
+          }
+        } else {
+          this.toggleRulerMode();
+        }
+      } else if ((e.key === "f" || e.key === "F") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        this.fitToScreen();
+      } else if ((e.key === "p" || e.key === "P") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        this.focusParty();
+      } else if ((e.key === "l" || e.key === "L") && !e.ctrlKey && !e.metaKey && !e.altKey && this.isDM()) {
+        this.toggleLockProps();
+      } else if ((e.key === "g" || e.key === "G") && !e.ctrlKey && !e.metaKey && !e.altKey && this.isDM() && map) {
+        this.ctx.sendAction("update_map", { map_id: map.id, grid_enabled: !map.grid_enabled });
+        this.ctx.showToast(`Grid ${!map.grid_enabled ? "shown" : "hidden"}.`, "info");
+      } else if ((e.key === "+" || e.key === "=") && !e.ctrlKey && !e.metaKey) {
+        this.zoomBy(1.18);
+      } else if ((e.key === "-" || e.key === "_") && !e.ctrlKey && !e.metaKey) {
+        this.zoomBy(1 / 1.18);
       }
     });
     window.addEventListener("keyup", (e) => {
@@ -542,7 +611,395 @@ export class BattleMapController {
 
   addPing(ping) {
     this.pings.push({ ...ping, startTs: performance.now() });
+    const map = this.getActiveMap();
+    if (
+      ping.recenter &&
+      (!this.isDM() || this.isPopout) &&
+      !this.isMasterControlLockedForViewer() &&
+      map &&
+      (!ping.map_id || ping.map_id === map.id)
+    ) {
+      this.focusOnWorldPoint(Number(ping.x || 0), Number(ping.y || 0), Math.max(this.zoom, 0.9));
+    }
     this.requestRender();
+  }
+
+  animateCameraTo(cx, cy, targetZoom = null) {
+    const z = Math.max(0.15, Math.min(3.5, targetZoom ?? this.zoom));
+    const vw = this._viewWidth || 900;
+    const vh = this._viewHeight || 600;
+    this._camAnim = {
+      startTs: performance.now(),
+      duration: this.lowDetail ? 120 : 360,
+      fromPanX: this.panX,
+      fromPanY: this.panY,
+      fromZoom: this.zoom,
+      toPanX: vw / 2 - cx * z,
+      toPanY: vh / 2 - cy * z,
+      toZoom: z,
+    };
+    this.requestRender();
+  }
+
+  zoomBy(factor) {
+    if (this.isMasterControlLockedForViewer()) return;
+    const vw = this._viewWidth || 900;
+    const vh = this._viewHeight || 600;
+    const wx = (vw / 2 - this.panX) / this.zoom;
+    const wy = (vh / 2 - this.panY) / this.zoom;
+    const nextZoom = Math.max(0.15, Math.min(3.5, this.zoom * (Number(factor) || 1)));
+    this.zoom = nextZoom;
+    this.panX = vw / 2 - wx * nextZoom;
+    this.panY = vh / 2 - wy * nextZoom;
+    this._maybeBroadcastDMViewport(true);
+    this.requestRender();
+  }
+
+  focusOnWorldPoint(wx, wy, targetZoom = null) {
+    this.animateCameraTo(wx, wy, targetZoom ?? Math.max(this.zoom, 0.95));
+  }
+
+  focusParty() {
+    const map = this.getActiveMap();
+    if (!map) return;
+    const partyToks = this.getMapTokens().filter((t) => t.faction === "player" || t.owner_player_id);
+    if (!partyToks.length) {
+      this.fitToScreen();
+      return;
+    }
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const t of partyToks) {
+      minX = Math.min(minX, t.x - 64);
+      minY = Math.min(minY, t.y - 64);
+      maxX = Math.max(maxX, t.x + 64);
+      maxY = Math.max(maxY, t.y + 64);
+    }
+    const bw = Math.max(220, maxX - minX);
+    const bh = Math.max(220, maxY - minY);
+    const vw = this._viewWidth || 900;
+    const vh = this._viewHeight || 600;
+    const z = Math.max(0.25, Math.min(1.6, Math.min((vw - 140) / bw, (vh - 140) / bh)));
+    this.animateCameraTo((minX + maxX) / 2, (minY + maxY) / 2, z);
+  }
+
+  toggleLockProps(forceState = null) {
+    this.lockProps = forceState === null ? !this.lockProps : Boolean(forceState);
+    try {
+      localStorage.setItem("dnd_lock_props_v22", this.lockProps ? "1" : "0");
+    } catch {
+      // ignore
+    }
+    this.ctx.onToolModeChanged?.();
+    this.ctx.showToast(this.lockProps ? "Props & layers locked (click-through to tokens)." : "Props & layers unlocked.", "info");
+    this.requestRender();
+  }
+
+  toggleRulerMode(forceState = null) {
+    this.rulerMode = forceState === null ? !this.rulerMode : Boolean(forceState);
+    if (this.rulerMode) {
+      this.aoeTool = "off";
+      this.gridAlignMode = false;
+      this.selectBoxMode = false;
+      this.fogTool = "off";
+      this.noGoTool = "off";
+      this.portalDrawMode = "off";
+      this.zoneDrawMode = false;
+      this.annotationTool = "off";
+    }
+    this._rulerDrag = null;
+    this.ctx.onToolModeChanged?.();
+    this._updateCursor();
+    this.requestRender();
+  }
+
+  setAoeTool(shape) {
+    this.aoeTool = shape || "off";
+    if (this.aoeTool !== "off") {
+      this.rulerMode = false;
+      this.gridAlignMode = false;
+      this.selectBoxMode = false;
+      this.fogTool = "off";
+      this.noGoTool = "off";
+      this.portalDrawMode = "off";
+      this.zoneDrawMode = false;
+      this.annotationTool = "off";
+    }
+    this._aoeDrag = null;
+    this.ctx.onToolModeChanged?.();
+    this._updateCursor();
+    this.requestRender();
+  }
+
+  setGridAlignMode(enabled) {
+    this.gridAlignMode = Boolean(enabled);
+    if (this.gridAlignMode) {
+      this.rulerMode = false;
+      this.aoeTool = "off";
+      this.selectBoxMode = false;
+      this.fogTool = "off";
+      this.noGoTool = "off";
+      this.portalDrawMode = "off";
+      this.zoneDrawMode = false;
+      this.annotationTool = "off";
+      this.ctx.showToast("Drag a box across 1 square on the map's pre-drawn grid to align!", "info");
+    }
+    this._gridAlignDrag = null;
+    this.ctx.onToolModeChanged?.();
+    this._updateCursor();
+    this.requestRender();
+  }
+
+  toggleSelectBoxMode(forceState = null) {
+    this.selectBoxMode = forceState === null ? !this.selectBoxMode : Boolean(forceState);
+    if (this.selectBoxMode) {
+      this.rulerMode = false;
+      this.aoeTool = "off";
+      this.gridAlignMode = false;
+    }
+    this._marqueeBox = null;
+    this.ctx.onToolModeChanged?.();
+    this._updateCursor();
+    this.requestRender();
+  }
+
+  activateSelectedEntity() {
+    const map = this.getActiveMap();
+    if (!map) return false;
+    if (this.selectedPortalId) {
+      const prt = this.getMapPortals().find((p) => p.id === this.selectedPortalId);
+      if (prt) {
+        this.activatePortal(prt, map);
+        return true;
+      }
+    }
+    if (this.selectedMarkerId) {
+      const mk = this.getMapMarkers().find((m) => m.id === this.selectedMarkerId);
+      if (mk && mk.linked_room_id && mk.linked_room_type !== "none") {
+        this.triggerMarkerLinkedRoom(mk);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  deleteSelectedObject() {
+    const map = this.getActiveMap();
+    const dm = this.isDM();
+    if (!map) return false;
+    if (this.selectedTokenIds.size > 1 && dm) {
+      const ids = Array.from(this.selectedTokenIds);
+      this.ctx.sendAction("batch_delete_tokens", { token_ids: ids });
+      this.selectedTokenIds.clear();
+      this.selectedTokenId = null;
+      this.renderQuickbar();
+      return true;
+    }
+    if (this.selectedAoEId) {
+      this.ctx.sendAction("delete_aoe_template", { template_id: this.selectedAoEId });
+      this.selectedAoEId = null;
+      this.requestRender();
+      return true;
+    }
+    if (!dm) {
+      const isEB = Boolean(this.ctx.getState()?.viewer?.permissions?.is_encounter_builder);
+      if (isEB && map.map_kind === "builder_encounter" && this.selectedTokenId) {
+        const tok = this.getMapTokens().find((t) => t.id === this.selectedTokenId);
+        if (tok && tok.faction === "enemy") {
+          this.ctx.sendAction("builder_live_remove_token", { token_id: tok.id });
+          this.selectedTokenId = null;
+          this.selectedTokenIds.clear();
+          this.renderQuickbar();
+          return true;
+        }
+      }
+      return false;
+    }
+    if (this.selectedTokenId) {
+      const tok = this.getMapTokens().find((t) => t.id === this.selectedTokenId);
+      if (tok && tok.faction !== "player") {
+        this.ctx.sendAction("delete_token", { token_id: tok.id });
+        this.selectedTokenId = null;
+        this.selectedTokenIds.clear();
+        this.renderQuickbar();
+        return true;
+      }
+    }
+    if (this.selectedDecorationId) {
+      this.ctx.sendAction("delete_map_decoration", { map_id: map.id, decoration_id: this.selectedDecorationId });
+      this.selectedDecorationId = null;
+      this.renderQuickbar();
+      return true;
+    }
+    if (this.selectedChestId) {
+      this.ctx.sendAction("delete_chest", { chest_id: this.selectedChestId });
+      this.selectedChestId = null;
+      this.renderQuickbar();
+      return true;
+    }
+    if (this.selectedMarkerId) {
+      this.ctx.sendAction("delete_map_marker", { map_id: map.id, marker_id: this.selectedMarkerId });
+      this.selectedMarkerId = null;
+      this.renderQuickbar();
+      return true;
+    }
+    if (this.selectedPortalId) {
+      this.ctx.sendAction("delete_map_portal", { map_id: map.id, portal_id: this.selectedPortalId });
+      this.selectedPortalId = null;
+      this.renderQuickbar();
+      return true;
+    }
+    return false;
+  }
+
+  _drawAoELayer(g, map) {
+    const state = this.ctx.getState();
+    const list = (state?.aoe_templates || []).filter((a) => a.map_id === map.id);
+    const active = this._aoeDrag
+      ? [
+          ...list,
+          {
+            id: "__preview__",
+            shape: this.aoeTool,
+            x: this._aoeDrag.startX,
+            y: this._aoeDrag.startY,
+            tx: this._aoeDrag.curX,
+            ty: this._aoeDrag.curY,
+            radius_ft: this.aoePresetFt,
+            width_ft: 5,
+            color: this.aoeColor,
+            label: `${this.aoePresetFt} ft`,
+          },
+        ]
+      : list;
+    if (!active.length) return;
+    const gs = Number(map.grid_size || 64);
+    for (const a of active) {
+      const col = a.color || "#f97316";
+      const rPx = Math.max(12, ((Number(a.radius_ft || 20) / 5) * gs));
+      const ang = a.tx !== null && a.tx !== undefined ? Math.atan2(a.ty - a.y, a.tx - a.x) : 0;
+      const dist = a.tx !== null && a.tx !== undefined ? Math.hypot(a.tx - a.x, a.ty - a.y) : rPx;
+      g.save();
+      g.globalAlpha = a.id === "__preview__" ? 0.65 : 0.85;
+      g.fillStyle = col + "38";
+      g.strokeStyle = col;
+      g.lineWidth = (this.selectedAoEId === a.id ? 3.5 : 2.2) / Math.max(0.4, this.zoom);
+      g.setLineDash(a.id === "__preview__" ? [8 / Math.max(0.4, this.zoom), 5 / Math.max(0.4, this.zoom)] : []);
+      if (a.shape === "circle") {
+        const rad = a.id === "__preview__" && dist > 18 ? dist : rPx;
+        g.beginPath();
+        g.arc(a.x, a.y, rad, 0, Math.PI * 2);
+        g.fill();
+        g.stroke();
+      } else if (a.shape === "cube") {
+        const side = a.id === "__preview__" && dist > 18 ? dist : rPx;
+        g.fillRect(a.x, a.y, side, side);
+        g.strokeRect(a.x, a.y, side, side);
+      } else if (a.shape === "cone") {
+        const len = a.id === "__preview__" && dist > 18 ? dist : rPx;
+        const halfSpread = Math.atan(0.5); // 53° D&D 5e cone width == length
+        g.beginPath();
+        g.moveTo(a.x, a.y);
+        g.arc(a.x, a.y, len, ang - halfSpread, ang + halfSpread);
+        g.closePath();
+        g.fill();
+        g.stroke();
+      } else if (a.shape === "line") {
+        const len = a.id === "__preview__" && dist > 18 ? dist : rPx;
+        const hw = Math.max(10, ((Number(a.width_ft || 5) / 5) * gs) / 2);
+        g.translate(a.x, a.y);
+        g.rotate(ang);
+        g.fillRect(0, -hw, len, hw * 2);
+        g.strokeRect(0, -hw, len, hw * 2);
+      }
+      g.restore();
+    }
+  }
+
+  _drawRulerPreview(g, map) {
+    if (!this._rulerDrag) return;
+    const { startX, startY, curX, curY } = this._rulerDrag;
+    const gs = Math.max(8, Number(map.grid_size || 64));
+    const pxDist = Math.hypot(curX - startX, curY - startY);
+    const squares = pxDist / gs;
+    const feet = Math.round(squares * 5);
+    const label = `${feet} ft · ${squares.toFixed(1)} sq`;
+    g.save();
+    g.strokeStyle = "#fbbf24";
+    g.lineWidth = 3 / Math.max(0.4, this.zoom);
+    g.setLineDash([8 / Math.max(0.4, this.zoom), 5 / Math.max(0.4, this.zoom)]);
+    g.beginPath();
+    g.moveTo(startX, startY);
+    g.lineTo(curX, curY);
+    g.stroke();
+    g.setLineDash([]);
+    g.fillStyle = "#fbbf24";
+    g.beginPath();
+    g.arc(startX, startY, 5 / Math.max(0.4, this.zoom), 0, Math.PI * 2);
+    g.arc(curX, curY, 5 / Math.max(0.4, this.zoom), 0, Math.PI * 2);
+    g.fill();
+    const mx = (startX + curX) / 2;
+    const my = (startY + curY) / 2 - 14 / Math.max(0.4, this.zoom);
+    const fs = Math.max(11, Math.round(13 / Math.max(0.5, this.zoom)));
+    g.font = `600 ${fs}px "Google Sans", sans-serif`;
+    const tw = g.measureText(label).width + 14;
+    g.fillStyle = "rgba(15, 23, 42, 0.92)";
+    g.beginPath();
+    g.roundRect(mx - tw / 2, my - fs * 0.7, tw, fs + 8, 6);
+    g.fill();
+    g.strokeStyle = "#fbbf24";
+    g.lineWidth = 1.4 / Math.max(0.4, this.zoom);
+    g.stroke();
+    g.fillStyle = "#fef3c7";
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.fillText(label, mx, my + 2);
+    g.restore();
+  }
+
+  _drawGridAlignPreview(g) {
+    if (!this._gridAlignDrag) return;
+    const d = this._gridAlignDrag;
+    const x = Math.min(d.startX, d.curX);
+    const y = Math.min(d.startY, d.curY);
+    const w = Math.abs(d.curX - d.startX);
+    const h = Math.abs(d.curY - d.startY);
+    g.save();
+    g.fillStyle = "rgba(56, 189, 248, 0.22)";
+    g.fillRect(x, y, w, h);
+    g.strokeStyle = "#38bdf8";
+    g.lineWidth = 2.4 / Math.max(0.4, this.zoom);
+    g.strokeRect(x, y, w, h);
+    const est = Math.round(((w + h) / 2) * 10) / 10;
+    const fs = Math.max(11, Math.round(12 / Math.max(0.5, this.zoom)));
+    g.font = `600 ${fs}px "Google Sans", sans-serif`;
+    const txt = `1 sq ≈ ${est}px`;
+    const tw = g.measureText(txt).width + 12;
+    g.fillStyle = "rgba(12, 74, 110, 0.92)";
+    g.beginPath();
+    g.roundRect(x, Math.max(0, y - fs - 10), tw, fs + 8, 5);
+    g.fill();
+    g.fillStyle = "#e0f2fe";
+    g.textAlign = "left";
+    g.textBaseline = "middle";
+    g.fillText(txt, x + 6, Math.max(0, y - fs - 10) + (fs + 8) / 2);
+    g.restore();
+  }
+
+  _drawMarqueeBox(g) {
+    if (!this._marqueeBox) return;
+    const mb = this._marqueeBox;
+    const x = Math.min(mb.startX, mb.curX);
+    const y = Math.min(mb.startY, mb.curY);
+    const w = Math.abs(mb.curX - mb.startX);
+    const h = Math.abs(mb.curY - mb.startY);
+    g.save();
+    g.fillStyle = "rgba(96, 165, 250, 0.16)";
+    g.fillRect(x, y, w, h);
+    g.strokeStyle = "#60a5fa";
+    g.lineWidth = 2 / Math.max(0.4, this.zoom);
+    g.setLineDash([6 / Math.max(0.4, this.zoom), 4 / Math.max(0.4, this.zoom)]);
+    g.strokeRect(x, y, w, h);
+    g.restore();
   }
 
   getServerActiveMap() {
@@ -1083,7 +1540,7 @@ export class BattleMapController {
 
         <div class="form-row">
           <div>
-            <label class="field-label">Zoom Speed</label>
+            <label class="field-label">Zoom Speed Preset</label>
             <select id="ctrl-zoom-speed" class="select" style="width:100%;">
               <option value="slow" ${c.zoomSpeed === "slow" ? "selected" : ""}>Smooth / Slow</option>
               <option value="normal" ${c.zoomSpeed === "normal" ? "selected" : ""}>Balanced (Default)</option>
@@ -1095,10 +1552,27 @@ export class BattleMapController {
           </div>
         </div>
 
+        <div>
+          <label class="field-label" style="display:flex; justify-content:space-between;">
+            <span>Zoom Sensitivity Slider (Wheel &amp; Pinch)</span>
+            <span id="ctrl-zoom-sens-val" class="mono">${Number(c.zoomSensitivity || 1).toFixed(2)}×</span>
+          </label>
+          <input id="ctrl-zoom-sens" type="range" min="0.25" max="2.5" step="0.05" value="${Number(c.zoomSensitivity || 1)}" style="width:100%;" />
+        </div>
+
         <label class="switch">
           <input id="ctrl-fog-scroll" type="checkbox" ${c.fogScrollBrushSize !== false ? "checked" : ""} />
           <span>In Fog of War / No-Go Brush Mode, Scroll Wheel Resizes Brush (Instead of Zoom)</span>
         </label>
+
+        ${
+          this.isDM()
+            ? `<label class="switch">
+                <input id="ctrl-lock-props" type="checkbox" ${this.lockProps ? "checked" : ""} />
+                <span>Lock Props &amp; Map Layers (Click-Through to Tokens)</span>
+              </label>`
+            : ""
+        }
 
         <div style="padding:10px; border-radius:9px; background:var(--bg-input); border:1px solid var(--border);">
           <label class="switch">
@@ -1125,6 +1599,11 @@ export class BattleMapController {
         </div>
       </form>`,
       (root) => {
+        const sensInput = root.querySelector("#ctrl-zoom-sens");
+        const sensVal = root.querySelector("#ctrl-zoom-sens-val");
+        sensInput?.addEventListener("input", () => {
+          if (sensVal) sensVal.textContent = `${Number(sensInput.value).toFixed(2)}×`;
+        });
         root.querySelector("#modal-cancel").addEventListener("click", () => this.ctx.closeModal());
         root.querySelector("#controls-prefs-form").addEventListener("submit", (e) => {
           e.preventDefault();
@@ -1132,9 +1611,12 @@ export class BattleMapController {
             panMode: root.querySelector("#ctrl-pan-mode").value,
             zoomMode: root.querySelector("#ctrl-zoom-mode").value,
             zoomSpeed: root.querySelector("#ctrl-zoom-speed").value,
+            zoomSensitivity: Math.max(0.25, Math.min(2.5, Number(sensInput?.value) || 1.0)),
             invertZoom: root.querySelector("#ctrl-invert-zoom").checked,
             fogScrollBrushSize: root.querySelector("#ctrl-fog-scroll").checked,
           });
+          const lpEl = root.querySelector("#ctrl-lock-props");
+          if (lpEl) this.toggleLockProps(lpEl.checked);
           const nextLowDetail = root.querySelector("#ctrl-low-detail").checked;
           if (this.ctx.setLowDetail) this.ctx.setLowDetail(nextLowDetail);
           else this.setLowDetail(nextLowDetail);
@@ -1887,6 +2369,34 @@ export class BattleMapController {
       }
     }
 
+    // v2.2 Pre-Drawn Grid Aligner (1-Square Sizer Tool)
+    if (this.gridAlignMode && this.isDM()) {
+      this._gridAlignDrag = { startX: world.x, startY: world.y, curX: world.x, curY: world.y };
+      this.requestRender();
+      return;
+    }
+
+    // v2.2 Distance Ruler
+    if (this.rulerMode) {
+      this._rulerDrag = { startX: world.x, startY: world.y, curX: world.x, curY: world.y };
+      this.requestRender();
+      return;
+    }
+
+    // v2.2 Spell AoE Template Placement
+    if (this.aoeTool !== "off") {
+      this._aoeDrag = { startX: world.x, startY: world.y, curX: world.x, curY: world.y };
+      this.requestRender();
+      return;
+    }
+
+    // v2.2 Marquee Multi-Select Box
+    if (this.selectBoxMode) {
+      this._marqueeBox = { startX: world.x, startY: world.y, curX: world.x, curY: world.y };
+      this.requestRender();
+      return;
+    }
+
     // DM Token Resize Handle
     const resizeTok = this.hitTestResizeHandle(world.x, world.y, map);
     if (resizeTok) {
@@ -1896,16 +2406,26 @@ export class BattleMapController {
     }
 
     // DM Room Box / No-Go Rect Corner Resize Handle
-    const resizeBoxH = this.hitTestBoxResizeHandle(world.x, world.y, map);
-    if (resizeBoxH) {
-      this.resizingBox = { ...resizeBoxH };
-      this._updateCursor(e);
-      return;
+    if (!this.lockProps || !this.isDM()) {
+      const resizeBoxH = this.hitTestBoxResizeHandle(world.x, world.y, map);
+      if (resizeBoxH) {
+        this.resizingBox = { ...resizeBoxH };
+        this._updateCursor(e);
+        return;
+      }
     }
 
-    // Hit Room Marker (LMB: DM drags or clicks for linked room quick actions; Player clicks to view label)
-    const hitMk = this.hitTestMarker(world.x, world.y);
+    // Hit Room Marker (skipped when DM enables Lock Props so tokens on top always grab cleanly)
+    const hitMk = (this.isDM() && this.lockProps) ? null : this.hitTestMarker(world.x, world.y);
     if (hitMk) {
+      if (this.isDM()) {
+        this.selectedMarkerId = hitMk.id;
+        this.selectedChestId = null;
+        this.selectedTokenId = null;
+        this.selectedTokenIds.clear();
+        this.selectedDecorationId = null;
+        this.renderQuickbar();
+      }
       this.draggingMarker = {
         markerId: hitMk.id,
         offsetX: world.x - hitMk.x,
@@ -1920,10 +2440,11 @@ export class BattleMapController {
       return;
     }
 
-    // Hit Door / Hidden Door pin (LMB: DM can drag doors; Player clicking door opens/enters or asks DM!)
-    const hitDoor = this.hitTestPortal(world.x, world.y, true);
+    // Hit Door / Hidden Door pin
+    const hitDoor = (this.isDM() && this.lockProps) ? null : this.hitTestPortal(world.x, world.y, true);
     if (hitDoor && hitDoor.kind !== "room_box") {
       if (this.isDM()) {
+        this.selectedPortalId = hitDoor.id;
         this.draggingPortal = {
           portalId: hitDoor.id,
           offsetX: world.x - hitDoor.x,
@@ -1942,14 +2463,48 @@ export class BattleMapController {
       }
     }
 
-    // Hit Token (LMB)
+    // Hit Token (LMB — Shift+Click toggles multi-select!)
     const hitTok = this.hitTestToken(world.x, world.y, map);
     if (hitTok) {
+      if (e.shiftKey) {
+        if (this.selectedTokenIds.has(hitTok.id)) {
+          this.selectedTokenIds.delete(hitTok.id);
+          this.selectedTokenId = this.selectedTokenIds.size ? Array.from(this.selectedTokenIds).at(-1) : null;
+        } else {
+          if (this.selectedTokenId && !this.selectedTokenIds.has(this.selectedTokenId)) {
+            this.selectedTokenIds.add(this.selectedTokenId);
+          }
+          this.selectedTokenIds.add(hitTok.id);
+          this.selectedTokenId = hitTok.id;
+        }
+        this.selectedDecorationId = null;
+        this.selectedChestId = null;
+        this.selectedMarkerId = null;
+        this.renderQuickbar();
+        this.requestRender();
+        return;
+      }
+
+      if (!this.selectedTokenIds.has(hitTok.id) || this.selectedTokenIds.size <= 1) {
+        this.selectedTokenIds.clear();
+        this.selectedTokenIds.add(hitTok.id);
+      }
       this.selectedTokenId = hitTok.id;
       this.selectedDecorationId = null;
+      this.selectedChestId = null;
+      this.selectedMarkerId = null;
       this.selectedPortalId = null;
       this.selectedNoGoId = null;
       this.renderQuickbar();
+
+      const groupOrigins = {};
+      if (this.selectedTokenIds.size > 1) {
+        for (const t of this.getMapTokens()) {
+          if (this.selectedTokenIds.has(t.id) && (this.isDM() || t.can_move)) {
+            groupOrigins[t.id] = { x: t.x, y: t.y };
+          }
+        }
+      }
       this.draggingToken = {
         tokenId: hitTok.id,
         offsetX: world.x - hitTok.x,
@@ -1958,15 +2513,24 @@ export class BattleMapController {
         startY: hitTok.y,
         curX: hitTok.x,
         curY: hitTok.y,
+        groupOrigins: Object.keys(groupOrigins).length > 1 ? groupOrigins : null,
         moved: false,
       };
       this._updateCursor(e);
       return;
     }
 
-    // Hit Chest (LMB: DM drags or clicks to open; Player clicks to inspect/loot!)
+    // Hit Chest (LMB: DM selects/drags; Player clicks to inspect/loot!)
     const hitChest = this.hitTestChest(world.x, world.y);
     if (hitChest) {
+      if (this.isDM()) {
+        this.selectedChestId = hitChest.id;
+        this.selectedTokenId = null;
+        this.selectedTokenIds.clear();
+        this.selectedDecorationId = null;
+        this.selectedMarkerId = null;
+        this.renderQuickbar();
+      }
       this.draggingChest = {
         chestId: hitChest.id,
         offsetX: world.x - hitChest.x,
@@ -1981,12 +2545,15 @@ export class BattleMapController {
       return;
     }
 
-    // Hit Decoration / Annotation / Selectable Room Box or No-Go Rect (DM)
-    if (this.isDM()) {
+    // Hit Decoration / Annotation / Selectable Room Box or No-Go Rect (DM, skipped when Lock Props is ON)
+    if (this.isDM() && !this.lockProps) {
       const hitDec = this.hitTestDecoration(world.x, world.y);
       if (hitDec) {
         this.selectedDecorationId = hitDec.id;
         this.selectedTokenId = null;
+        this.selectedTokenIds.clear();
+        this.selectedChestId = null;
+        this.selectedMarkerId = null;
         this.selectedPortalId = null;
         this.selectedNoGoId = null;
         this.renderQuickbar();
@@ -2026,7 +2593,10 @@ export class BattleMapController {
         this.selectedPortalId = hitDoor.id;
         this.selectedNoGoId = null;
         this.selectedTokenId = null;
+        this.selectedTokenIds.clear();
         this.selectedDecorationId = null;
+        this.selectedChestId = null;
+        this.selectedMarkerId = null;
         this.renderQuickbar();
       } else {
         const hitNg = [...(map.no_go_strokes || [])]
@@ -2036,7 +2606,10 @@ export class BattleMapController {
           this.selectedNoGoId = hitNg.id;
           this.selectedPortalId = null;
           this.selectedTokenId = null;
+          this.selectedTokenIds.clear();
           this.selectedDecorationId = null;
+          this.selectedChestId = null;
+          this.selectedMarkerId = null;
           this.renderQuickbar();
         } else {
           this.selectedPortalId = null;
@@ -2045,10 +2618,20 @@ export class BattleMapController {
       }
     }
 
+    // Shift+Drag on empty map -> marquee box multi-select!
+    if (e.shiftKey) {
+      this._marqueeBox = { startX: world.x, startY: world.y, curX: world.x, curY: world.y };
+      this.requestRender();
+      return;
+    }
+
     // Empty map LMB -> deselect & pan (if allowed by user's pan control option!)
-    const hadSelection = Boolean(this.selectedTokenId || this.selectedDecorationId);
+    const hadSelection = Boolean(this.selectedTokenId || this.selectedTokenIds.size || this.selectedDecorationId || this.selectedChestId || this.selectedMarkerId);
     this.selectedDecorationId = null;
+    this.selectedChestId = null;
+    this.selectedMarkerId = null;
     this.selectedTokenId = null;
+    this.selectedTokenIds.clear();
     if (hadSelection) {
       this.renderQuickbar();
     }
@@ -2075,7 +2658,9 @@ export class BattleMapController {
         const curDist = Math.max(12, Math.hypot(p2.x - p1.x, p2.y - p1.y));
         const midX = (p1.x + p2.x) / 2;
         const midY = (p1.y + p2.y) / 2;
-        const scale = curDist / this._pinchState.startDist;
+        const rawScale = curDist / this._pinchState.startDist;
+        const sens = Math.max(0.25, Math.min(2.5, Number(this.controls.zoomSensitivity || 1)));
+        const scale = Math.pow(rawScale, sens);
         const nextZoom = Math.max(0.2, Math.min(3.5, this._pinchState.startZoom * scale));
 
         this.zoom = nextZoom;
@@ -2111,6 +2696,31 @@ export class BattleMapController {
     const world = this.screenToWorld(e.clientX, e.clientY);
     this.hoverWorld = world;
     this._lastPointerClient = { x: e.clientX, y: e.clientY };
+
+    if (this._gridAlignDrag) {
+      this._gridAlignDrag.curX = world.x;
+      this._gridAlignDrag.curY = world.y;
+      this.requestRender();
+      return;
+    }
+    if (this._rulerDrag) {
+      this._rulerDrag.curX = world.x;
+      this._rulerDrag.curY = world.y;
+      this.requestRender();
+      return;
+    }
+    if (this._aoeDrag) {
+      this._aoeDrag.curX = world.x;
+      this._aoeDrag.curY = world.y;
+      this.requestRender();
+      return;
+    }
+    if (this._marqueeBox) {
+      this._marqueeBox.curX = world.x;
+      this._marqueeBox.curY = world.y;
+      this.requestRender();
+      return;
+    }
 
     if (this.rmbDown) {
       const dx = e.clientX - this.rmbDown.clientX;
@@ -2463,6 +3073,94 @@ export class BattleMapController {
       }
     }
 
+    if (this._gridAlignDrag && map) {
+      const d = this._gridAlignDrag;
+      this._gridAlignDrag = null;
+      this.gridAlignMode = false;
+      const x = Math.min(d.startX, d.curX);
+      const y = Math.min(d.startY, d.curY);
+      const w = Math.abs(d.curX - d.startX);
+      const h = Math.abs(d.curY - d.startY);
+      if (w >= 8 && h >= 8) {
+        const cell = Math.max(8, Math.min(512, Math.round(((w + h) / 2) * 100) / 100));
+        const ox = Math.round((((x % cell) + cell) % cell) * 100) / 100;
+        const oy = Math.round((((y % cell) + cell) % cell) * 100) / 100;
+        await this.ctx.sendAction("update_map", {
+          map_id: map.id,
+          grid_size: cell,
+          grid_offset_x: ox,
+          grid_offset_y: oy,
+          grid_enabled: true,
+        });
+        this.ctx.showToast(`Grid aligned to ${cell}px (offset ${ox}, ${oy}).`, "success");
+      } else {
+        this.ctx.showToast("Drag across a full grid square to align.", "warning");
+      }
+      this.ctx.onToolModeChanged?.();
+      this._updateCursor(e);
+      this.requestRender();
+      return;
+    }
+
+    if (this._rulerDrag) {
+      this._rulerDrag = null;
+      this.requestRender();
+      return;
+    }
+
+    if (this._aoeDrag && map) {
+      const ad = this._aoeDrag;
+      this._aoeDrag = null;
+      const dist = Math.hypot(ad.curX - ad.startX, ad.curY - ad.startY);
+      const gs = Math.max(8, Number(map.grid_size || 64));
+      const estFt = dist >= 18 ? Math.max(5, Math.min(180, Math.round((dist / gs) * 5 / 5) * 5)) : this.aoePresetFt;
+      await this.ctx.sendAction("add_aoe_template", {
+        map_id: map.id,
+        shape: this.aoeTool,
+        x: Math.round(ad.startX),
+        y: Math.round(ad.startY),
+        tx: Math.round(ad.curX),
+        ty: Math.round(ad.curY),
+        radius_ft: estFt,
+        width_ft: 5,
+        color: this.aoeColor,
+      });
+      this.aoeTool = "off";
+      this.ctx.onToolModeChanged?.();
+      this._updateCursor(e);
+      this.requestRender();
+      return;
+    }
+
+    if (this._marqueeBox && map) {
+      const mb = this._marqueeBox;
+      this._marqueeBox = null;
+      const minX = Math.min(mb.startX, mb.curX);
+      const maxX = Math.max(mb.startX, mb.curX);
+      const minY = Math.min(mb.startY, mb.curY);
+      const maxY = Math.max(mb.startY, mb.curY);
+      this.selectedTokenIds.clear();
+      if (maxX - minX >= 8 || maxY - minY >= 8) {
+        for (const t of this.getMapTokens()) {
+          if (t.x >= minX && t.x <= maxX && t.y >= minY && t.y <= maxY && (this.isDM() || t.can_move)) {
+            this.selectedTokenIds.add(t.id);
+          }
+        }
+      }
+      this.selectedTokenId = this.selectedTokenIds.size ? Array.from(this.selectedTokenIds).at(-1) : null;
+      this.selectedDecorationId = null;
+      this.selectedChestId = null;
+      this.selectedMarkerId = null;
+      if (this.selectBoxMode) {
+        this.selectBoxMode = false;
+        this.ctx.onToolModeChanged?.();
+      }
+      this.renderQuickbar();
+      this._updateCursor(e);
+      this.requestRender();
+      return;
+    }
+
     if (this.resizingBox && map) {
       const rb = this.resizingBox;
       this.resizingBox = null;
@@ -2795,7 +3493,18 @@ export class BattleMapController {
         return;
       }
 
-      await this.ctx.sendAction("move_token", { token_id: drag.tokenId, x: Math.round(fx), y: Math.round(fy) });
+      if (drag.groupOrigins) {
+        const dx = fx - drag.startX;
+        const dy = fy - drag.startY;
+        const moves = Object.entries(drag.groupOrigins).map(([tid, orig]) => ({
+          token_id: tid,
+          x: Math.round(orig.x + dx),
+          y: Math.round(orig.y + dy),
+        }));
+        await this.ctx.sendAction("batch_move_tokens", { moves });
+      } else {
+        await this.ctx.sendAction("move_token", { token_id: drag.tokenId, x: Math.round(fx), y: Math.round(fy) });
+      }
       this._updateCursor(e);
     }
     this.requestRender();
@@ -2856,7 +3565,9 @@ export class BattleMapController {
     let zoomingOut = e.deltaY > 0;
     if (this.controls.invertZoom) zoomingOut = !zoomingOut;
 
-    const speedStep = this.controls.zoomSpeed === "slow" ? 0.07 : this.controls.zoomSpeed === "fast" ? 0.2 : 0.12;
+    const baseStep = this.controls.zoomSpeed === "slow" ? 0.07 : this.controls.zoomSpeed === "fast" ? 0.2 : 0.12;
+    const sens = Math.max(0.25, Math.min(2.5, Number(this.controls.zoomSensitivity || 1)));
+    const speedStep = baseStep * sens;
     const factor = zoomingOut ? 1 / (1 + speedStep) : 1 + speedStep;
     const nextZoom = Math.max(0.2, Math.min(3.5, this.zoom * factor));
 
@@ -3058,6 +3769,8 @@ export class BattleMapController {
             : []),
           { label: mk.above_fog ? "Move Under Fog of War" : "Show Above Fog of War", hint: "Fog", onClick: () => this.ctx.sendAction("update_map_marker", { map_id: map.id, marker_id: mk.id, above_fog: !mk.above_fog }) },
           { label: mk.hidden ? "Reveal Marker to Players" : "Make Marker DM-Only", onClick: () => this.ctx.sendAction("update_map_marker", { map_id: map.id, marker_id: mk.id, hidden: !mk.hidden }) },
+          { label: "Duplicate Marker (Adjacent)", onClick: () => this.ctx.sendAction("duplicate_map_marker", { map_id: map.id, marker_id: mk.id }) },
+          { label: "Ping & Recenter Players Here", hint: "Show", onClick: () => this.ctx.sendAction("map_ping", { x: mk.x, y: mk.y, map_id: map.id, recenter: true }) },
           { label: "Edit Marker", onClick: () => this.openEditMarkerModal(mk) },
           "---",
           { label: "Delete Marker", danger: true, onClick: () => this.ctx.sendAction("delete_map_marker", { map_id: map.id, marker_id: mk.id }) },
@@ -3083,6 +3796,7 @@ export class BattleMapController {
             : []),
           { label: doorPin.locked ? "Unlock Door" : "Lock Door", onClick: () => this.ctx.sendAction("update_map_portal", { map_id: map.id, portal_id: doorPin.id, locked: !doorPin.locked }) },
           { label: doorPin.above_fog ? "Hide Under Fog of War" : "Show Above Fog of War", onClick: () => this.ctx.sendAction("update_map_portal", { map_id: map.id, portal_id: doorPin.id, above_fog: !doorPin.above_fog }) },
+          { label: "Ping & Recenter Players Here", hint: "Show", onClick: () => this.ctx.sendAction("map_ping", { x: doorPin.x, y: doorPin.y, map_id: map.id, recenter: true }) },
           { label: "Edit Door / Link Room", onClick: () => this.openEditPortalModal(doorPin, map) },
           "---",
           { label: "Delete Door", danger: true, onClick: () => this.ctx.sendAction("delete_map_portal", { map_id: map.id, portal_id: doorPin.id }) },
@@ -3100,6 +3814,10 @@ export class BattleMapController {
     const tok = this.hitTestToken(wx, wy, map);
     if (tok) {
       this.selectedTokenId = tok.id;
+      if (!this.selectedTokenIds.has(tok.id)) {
+        this.selectedTokenIds.clear();
+        this.selectedTokenIds.add(tok.id);
+      }
       this.renderQuickbar();
       if (dm) {
         const barShown = tok.faction === "enemy" ? this._isEnemyBarVisibleToPlayers(tok, state) : true;
@@ -3107,6 +3825,7 @@ export class BattleMapController {
           { label: "Damage −5 HP", hint: "HP", onClick: () => this.ctx.sendAction("update_token", { token_id: tok.id, hp_delta: -5 }) },
           { label: "Heal +5 HP", hint: "HP", onClick: () => this.ctx.sendAction("update_token", { token_id: tok.id, hp_delta: 5 }) },
           { label: "Status Effects…", hint: `${(tok.conditions || []).length || "Fire/Ice/Poison"}`, onClick: () => this.openStatusEffectsModal(tok) },
+          { label: "Ping & Recenter Players Here", hint: "Show", onClick: () => this.ctx.sendAction("map_ping", { x: tok.x, y: tok.y, map_id: map.id, recenter: true }) },
           "---",
           { label: "Resize → Medium (1×)", onClick: () => this.ctx.sendAction("update_token", { token_id: tok.id, size: "medium" }) },
           { label: "Resize → Large (2×)", onClick: () => this.ctx.sendAction("update_token", { token_id: tok.id, size: "large" }) },
@@ -3124,9 +3843,22 @@ export class BattleMapController {
             },
           },
           ...(tok.owner_player_id ? [{ label: "Open Character Sheet", onClick: () => this.ctx.openPanel("sheet", { playerId: tok.owner_player_id }) }] : []),
-          { label: "Edit Marker Details", onClick: () => this.openEditTokenModal(tok) },
-          ...(tok.faction !== "player" ? [{ label: "Duplicate Marker", onClick: () => this.ctx.sendAction("duplicate_token", { token_id: tok.id }) }] : []),
-          ...(tok.faction !== "player" ? ["---", { label: "Delete Marker", danger: true, onClick: () => { this.ctx.sendAction("delete_token", { token_id: tok.id }); this.selectedTokenId = null; } }] : []),
+          { label: "Edit Token Details", onClick: () => this.openEditTokenModal(tok) },
+          ...(tok.faction !== "player"
+            ? [
+                {
+                  label: "Save to Compendium",
+                  hint: "Bestiary",
+                  onClick: async () => {
+                    const r = await this.ctx.sendAction("save_map_entity_to_compendium", { entity_type: "token", entity_id: tok.id });
+                    if (r?.ok) this.ctx.showToast(`Saved "${r.name || tok.name}" to Enemy Compendium!`, "success");
+                  },
+                },
+                { label: "Duplicate (Adjacent)", onClick: () => this.ctx.sendAction("duplicate_token", { token_id: tok.id }) },
+                "---",
+                { label: "Delete Token", danger: true, onClick: () => { this.ctx.sendAction("delete_token", { token_id: tok.id }); this.selectedTokenId = null; this.selectedTokenIds.clear(); this.renderQuickbar(); } },
+              ]
+            : []),
         ];
         this._showContextMenuAt(clientX, clientY, `${tok.name} (${tok.size})`, items);
       } else {
@@ -3157,7 +3889,17 @@ export class BattleMapController {
               "---",
               { label: chest.locked ? "Unlock Chest" : "Lock Chest", onClick: () => this.ctx.sendAction("update_chest", { chest_id: chest.id, locked: !chest.locked }) },
               { label: chest.hidden ? "Reveal Chest" : "Hide Chest", onClick: () => this.ctx.sendAction("update_chest", { chest_id: chest.id, hidden: !chest.hidden }) },
-              { label: "Delete Chest", danger: true, onClick: () => this.ctx.sendAction("delete_chest", { chest_id: chest.id }) },
+              {
+                label: "Save Loot to Compendium",
+                hint: "Items",
+                onClick: async () => {
+                  const r = await this.ctx.sendAction("save_map_entity_to_compendium", { entity_type: "chest", entity_id: chest.id });
+                  if (r?.ok) this.ctx.showToast(`Saved ${r.saved_count || 0} item(s) to Item Compendium!`, "success");
+                },
+              },
+              { label: "Duplicate (Adjacent)", onClick: () => this.ctx.sendAction("duplicate_chest", { chest_id: chest.id }) },
+              { label: "Ping & Recenter Players Here", hint: "Show", onClick: () => this.ctx.sendAction("map_ping", { x: chest.x, y: chest.y, map_id: map.id, recenter: true }) },
+              { label: "Delete Chest", danger: true, onClick: () => { this.ctx.sendAction("delete_chest", { chest_id: chest.id }); this.selectedChestId = null; this.renderQuickbar(); } },
             ]
           : []),
       ];
@@ -3177,7 +3919,28 @@ export class BattleMapController {
         { label: "Scale Larger (+0.25×)", onClick: () => this.ctx.sendAction("update_map_decoration", { map_id: map.id, decoration_id: dec.id, scale: Math.min(3.0, Number(dec.scale || 1) + 0.25) }) },
         { label: dec.hidden ? "Reveal to Players" : "Hide from Players", onClick: () => this.ctx.sendAction("update_map_decoration", { map_id: map.id, decoration_id: dec.id, hidden: !dec.hidden }) },
         "---",
-        { label: "Delete Decoration", danger: true, onClick: () => this.ctx.sendAction("delete_map_decoration", { map_id: map.id, decoration_id: dec.id }) },
+        {
+          label: "Save to Compendium",
+          hint: "Props",
+          onClick: async () => {
+            const r = await this.ctx.sendAction("save_map_entity_to_compendium", { entity_type: "decoration", map_id: map.id, entity_id: dec.id });
+            if (r?.ok) this.ctx.showToast(`Saved "${dec.label || meta?.name || dec.kind}" to Saved Props!`, "success");
+          },
+        },
+        { label: "Duplicate (Adjacent)", onClick: () => this.ctx.sendAction("duplicate_map_decoration", { map_id: map.id, decoration_id: dec.id }) },
+        { label: "Ping & Recenter Players Here", hint: "Show", onClick: () => this.ctx.sendAction("map_ping", { x: dec.x, y: dec.y, map_id: map.id, recenter: true }) },
+        "---",
+        { label: "Delete Decoration", danger: true, onClick: () => { this.ctx.sendAction("delete_map_decoration", { map_id: map.id, decoration_id: dec.id }); this.selectedDecorationId = null; this.renderQuickbar(); } },
+      ]);
+      return;
+    }
+
+    // 2a2. Right-click on Spell AoE Template
+    const hitAoe = (state?.aoe_templates || []).find((a) => a.map_id === map.id && Math.hypot(wx - a.x, wy - a.y) <= 46);
+    if (hitAoe && (dm || hitAoe.created_by_player_id === state.viewer?.player_id)) {
+      this._showContextMenuAt(clientX, clientY, `AoE: ${hitAoe.shape} (${hitAoe.radius_ft} ft)`, [
+        { label: "Remove AoE Template", danger: true, onClick: () => this.ctx.sendAction("delete_aoe_template", { template_id: hitAoe.id }) },
+        ...(dm ? [{ label: "Clear All AoE Templates", danger: true, onClick: () => this.ctx.sendAction("clear_aoe_templates", { map_id: map.id }) }] : []),
       ]);
       return;
     }
@@ -3204,6 +3967,7 @@ export class BattleMapController {
           { label: "Edit / Link Room", onClick: () => this.openEditPortalModal(roomBox, map) },
           ...(!target ? [{ label: "Crop This Box into New Room", hint: "PNG", onClick: () => this.openCropRoomModal(map, roomBox.x, roomBox.y, roomBox.w, roomBox.h, roomBox.id) }] : []),
           { label: roomBox.above_fog ? "Hide Box Under Fog" : "Show Box Above Fog", onClick: () => this.ctx.sendAction("update_map_portal", { map_id: map.id, portal_id: roomBox.id, above_fog: !roomBox.above_fog }) },
+          { label: "Ping & Recenter Players Here", hint: "Show", onClick: () => this.ctx.sendAction("map_ping", { x: roomBox.x + roomBox.w / 2, y: roomBox.y + roomBox.h / 2, map_id: map.id, recenter: true }) },
           "---",
           { label: "Delete Interaction Box", danger: true, onClick: () => this.ctx.sendAction("delete_map_portal", { map_id: map.id, portal_id: roomBox.id }) },
         ]);
@@ -3232,6 +3996,7 @@ export class BattleMapController {
         { label: "Add Blue Ally Here", onClick: () => this.openAddTokenModal("ally", wx, wy) },
         { label: "Place Chest Here", onClick: () => this.openAddChestModal(wx, wy) },
         { label: "Ping Location", onClick: () => this.ctx.sendAction("map_ping", { x: wx, y: wy, map_id: map.id }) },
+        { label: "Ping & Recenter Players Here", hint: "Show", onClick: () => this.ctx.sendAction("map_ping", { x: wx, y: wy, map_id: map.id, recenter: true }) },
         "---",
         { label: "Delete Room Zone", danger: true, onClick: () => this.ctx.sendAction("delete_map_zone", { map_id: map.id, zone_id: zone.id }) },
       ]);
@@ -3242,6 +4007,9 @@ export class BattleMapController {
     if (dm) {
       const parentMap = this.getParentBigMap(map);
       this._showContextMenuAt(clientX, clientY, map.name, [
+        { label: "Ping & Show Players (Recenter Camera)", hint: "Show", onClick: () => this.ctx.sendAction("map_ping", { x: wx, y: wy, map_id: map.id, recenter: true }) },
+        { label: "Ping Location", onClick: () => this.ctx.sendAction("map_ping", { x: wx, y: wy, map_id: map.id }) },
+        "---",
         { label: "Add Red Enemy Here", onClick: () => this.openAddTokenModal("enemy", wx, wy) },
         { label: "Add Blue Ally Here", onClick: () => this.openAddTokenModal("ally", wx, wy) },
         { label: "Place Treasure Chest Here", onClick: () => this.openAddChestModal(wx, wy) },
@@ -3255,8 +4023,7 @@ export class BattleMapController {
         { label: "Add Text Annotation Here", onClick: () => this.openAddAnnotationModal(wx, wy) },
         ...(parentMap ? [{ label: `↑ Zoom Out to ${parentMap.name}`, onClick: () => this.zoomOutToParentMap() }] : []),
         "---",
-        { label: "Ping Location", onClick: () => this.ctx.sendAction("map_ping", { x: wx, y: wy, map_id: map.id }) },
-        { label: "Fit Map to Screen", onClick: () => this.fitToScreen() },
+        { label: "Fit Map to Screen", hint: "F", onClick: () => this.fitToScreen() },
       ]);
     } else {
       const parentMap = this.getParentBigMap(map);
@@ -3588,7 +4355,117 @@ export class BattleMapController {
     const hintPill = document.getElementById("map-hint-pill");
     const dm = this.isDM();
 
-    // DM Decoration touch quickbar (rotate/scale/hide/delete props without needing keyboard 'R' or RMB!)
+    // Multi-Select Token Quickbar (2+ tokens selected)
+    if (state && map && this.selectedTokenIds && this.selectedTokenIds.size > 1) {
+      const ids = Array.from(this.selectedTokenIds).filter((id) => this.getMapTokens().some((t) => t.id === id));
+      if (ids.length > 1) {
+        const mSig = JSON.stringify({ multi: ids.sort(), dm });
+        if (mSig === this._lastQuickbarSig) return;
+        this._lastQuickbarSig = mSig;
+        this.quickbar.classList.remove("hidden");
+        hintPill?.classList.add("hidden");
+        this.quickbar.innerHTML = `
+          <span class="badge badge-accent">${ids.length} SELECTED</span>
+          <strong>Group Move Ready</strong>
+          ${dm ? `<button id="btn-ms-hide" class="btn btn-xs" type="button">Hide All</button>
+                  <button id="btn-ms-show" class="btn btn-xs" type="button">Reveal All</button>
+                  <button id="btn-ms-dup" class="btn btn-xs" type="button">Duplicate All</button>
+                  <button id="btn-ms-del" class="btn btn-xs btn-danger-ghost" type="button">Delete All</button>` : ""}
+          <button id="btn-close-qbar" class="btn btn-ghost btn-xs" type="button" aria-label="Clear selection">✕</button>
+        `;
+        this.quickbar.querySelector("#btn-ms-hide")?.addEventListener("click", () => this.ctx.sendAction("batch_update_tokens", { token_ids: ids, patch: { hidden: true } }));
+        this.quickbar.querySelector("#btn-ms-show")?.addEventListener("click", () => this.ctx.sendAction("batch_update_tokens", { token_ids: ids, patch: { hidden: false } }));
+        this.quickbar.querySelector("#btn-ms-dup")?.addEventListener("click", () => this.ctx.sendAction("batch_duplicate_tokens", { token_ids: ids }));
+        this.quickbar.querySelector("#btn-ms-del")?.addEventListener("click", () => {
+          this.ctx.sendAction("batch_delete_tokens", { token_ids: ids });
+          this.selectedTokenIds.clear();
+          this.selectedTokenId = null;
+          this.renderQuickbar();
+          this.requestRender();
+        });
+        this.quickbar.querySelector("#btn-close-qbar")?.addEventListener("click", () => {
+          this.selectedTokenIds.clear();
+          this.selectedTokenId = null;
+          this.renderQuickbar();
+          this.requestRender();
+        });
+        return;
+      }
+    }
+
+    // DM Chest Quickbar with 3-dot (⋮) menu
+    if (state && map && dm && !this.selectedTokenId && !this.selectedDecorationId && this.selectedChestId) {
+      const ch = this.getMapChests().find((c) => c.id === this.selectedChestId);
+      if (ch) {
+        const cSig = JSON.stringify({ chest: ch.id, name: ch.name, locked: !!ch.locked, hidden: !!ch.hidden });
+        if (cSig === this._lastQuickbarSig) return;
+        this._lastQuickbarSig = cSig;
+        this.quickbar.classList.remove("hidden");
+        hintPill?.classList.add("hidden");
+        this.quickbar.innerHTML = `
+          <span class="badge">CHEST</span>
+          <strong>${esc(ch.name)}</strong>
+          <button id="btn-ch-open" class="btn btn-primary btn-xs" type="button">Open</button>
+          <button id="btn-ch-lock" class="btn btn-xs" type="button">${ch.locked ? "Unlock" : "Lock"}</button>
+          <button id="btn-ch-hide" class="btn btn-xs btn-toggle ${ch.hidden ? "active" : ""}" type="button">${ch.hidden ? "Hidden" : "Visible"}</button>
+          <button id="btn-ch-more" class="btn btn-xs btn-kebab" type="button" aria-label="More chest actions" title="More actions">⋮</button>
+          <button id="btn-ch-del" class="btn btn-xs btn-danger-ghost" type="button">Delete</button>
+          <button id="btn-close-qbar" class="btn btn-ghost btn-xs" type="button" aria-label="Close quickbar">✕</button>
+        `;
+        this.quickbar.querySelector("#btn-ch-open")?.addEventListener("click", () => this.openChestModal(ch));
+        this.quickbar.querySelector("#btn-ch-lock")?.addEventListener("click", () => this.ctx.sendAction("update_chest", { chest_id: ch.id, locked: !ch.locked }));
+        this.quickbar.querySelector("#btn-ch-hide")?.addEventListener("click", () => this.ctx.sendAction("update_chest", { chest_id: ch.id, hidden: !ch.hidden }));
+        this.quickbar.querySelector("#btn-ch-more")?.addEventListener("click", (ev) => {
+          const r = ev.currentTarget.getBoundingClientRect();
+          this._openContextMenu(r.left, Math.max(12, r.top - 220), ch.x, ch.y, map);
+        });
+        this.quickbar.querySelector("#btn-ch-del")?.addEventListener("click", () => {
+          this.ctx.sendAction("delete_chest", { chest_id: ch.id });
+          this.selectedChestId = null;
+          this.renderQuickbar();
+        });
+        this.quickbar.querySelector("#btn-close-qbar")?.addEventListener("click", () => { this.selectedChestId = null; this.renderQuickbar(); });
+        return;
+      }
+      this.selectedChestId = null;
+    }
+
+    // DM Marker Quickbar with 3-dot (⋮) menu
+    if (state && map && dm && !this.selectedTokenId && !this.selectedDecorationId && !this.selectedChestId && this.selectedMarkerId) {
+      const mk = this.getMapMarkers().find((m) => m.id === this.selectedMarkerId);
+      if (mk) {
+        const mkSig = JSON.stringify({ mk: mk.id, label: mk.label, hidden: !!mk.hidden, linked: mk.linked_room_id });
+        if (mkSig === this._lastQuickbarSig) return;
+        this._lastQuickbarSig = mkSig;
+        this.quickbar.classList.remove("hidden");
+        hintPill?.classList.add("hidden");
+        this.quickbar.innerHTML = `
+          <span class="badge">MARKER</span>
+          <strong>${esc(mk.label)}</strong>
+          ${mk.linked_room_id && mk.linked_room_type !== "none" ? `<button id="btn-mk-enter" class="btn btn-primary btn-xs" type="button">Enter Room</button>` : ""}
+          <button id="btn-mk-edit" class="btn btn-xs" type="button">Edit</button>
+          <button id="btn-mk-more" class="btn btn-xs btn-kebab" type="button" aria-label="More marker actions" title="More actions">⋮</button>
+          <button id="btn-mk-del" class="btn btn-xs btn-danger-ghost" type="button">Delete</button>
+          <button id="btn-close-qbar" class="btn btn-ghost btn-xs" type="button" aria-label="Close quickbar">✕</button>
+        `;
+        this.quickbar.querySelector("#btn-mk-enter")?.addEventListener("click", () => this.triggerMarkerLinkedRoom(mk));
+        this.quickbar.querySelector("#btn-mk-edit")?.addEventListener("click", () => this.openEditMarkerModal(mk));
+        this.quickbar.querySelector("#btn-mk-more")?.addEventListener("click", (ev) => {
+          const r = ev.currentTarget.getBoundingClientRect();
+          this._openContextMenu(r.left, Math.max(12, r.top - 220), mk.x, mk.y, map);
+        });
+        this.quickbar.querySelector("#btn-mk-del")?.addEventListener("click", () => {
+          this.ctx.sendAction("delete_map_marker", { map_id: map.id, marker_id: mk.id });
+          this.selectedMarkerId = null;
+          this.renderQuickbar();
+        });
+        this.quickbar.querySelector("#btn-close-qbar")?.addEventListener("click", () => { this.selectedMarkerId = null; this.renderQuickbar(); });
+        return;
+      }
+      this.selectedMarkerId = null;
+    }
+
+    // DM Decoration touch quickbar with 3-dot (⋮) menu (Save to Compendium / Duplicate Adjacent!)
     if (state && map && dm && !this.selectedTokenId && this.selectedDecorationId) {
       const dec = this.getMapDecorations().find((d) => d.id === this.selectedDecorationId);
       if (dec) {
@@ -3611,6 +4488,7 @@ export class BattleMapController {
           <button id="btn-dec-sm" class="btn btn-xs" type="button">− Size</button>
           <button id="btn-dec-lg" class="btn btn-xs" type="button">+ Size</button>
           <button id="btn-dec-hide" class="btn btn-xs btn-toggle ${dec.hidden ? "active" : ""}" type="button">${dec.hidden ? "Hidden" : "Visible"}</button>
+          <button id="btn-dec-more" class="btn btn-xs btn-kebab" type="button" aria-label="More prop actions" title="More actions">⋮</button>
           <button id="btn-dec-del" class="btn btn-xs btn-danger-ghost" type="button">Delete</button>
           <button id="btn-close-qbar" class="btn btn-ghost btn-xs" type="button" aria-label="Close quickbar">✕</button>
         `;
@@ -3625,6 +4503,10 @@ export class BattleMapController {
         });
         this.quickbar.querySelector("#btn-dec-hide")?.addEventListener("click", () => {
           this.ctx.sendAction("update_map_decoration", { map_id: map.id, decoration_id: dec.id, hidden: !dec.hidden });
+        });
+        this.quickbar.querySelector("#btn-dec-more")?.addEventListener("click", (ev) => {
+          const r = ev.currentTarget.getBoundingClientRect();
+          this._openContextMenu(r.left, Math.max(12, r.top - 240), dec.x, dec.y, map);
         });
         this.quickbar.querySelector("#btn-dec-del")?.addEventListener("click", () => {
           this.ctx.sendAction("delete_map_decoration", { map_id: map.id, decoration_id: dec.id });
@@ -3660,6 +4542,9 @@ export class BattleMapController {
       return;
     }
 
+    const conds = Array.isArray(tok.conditions) ? tok.conditions : [];
+    const isConc = conds.some((c) => String(c).toLowerCase() === "concentrating");
+    const isDead = conds.some((c) => String(c).toLowerCase() === "dead");
     const barShown = tok.faction === "enemy" ? this._isEnemyBarVisibleToPlayers(tok, state) : true;
     const qSig = JSON.stringify({
       dm,
@@ -3674,6 +4559,8 @@ export class BattleMapController {
       hp_bar_visible: tok.hp_bar_visible,
       barShown,
       hidden: tok.hidden,
+      isConc,
+      isDead,
       owner: tok.owner_player_id,
       me: state.viewer?.player_id,
     });
@@ -3685,7 +4572,7 @@ export class BattleMapController {
 
     const openTokCtx = (btnEl) => {
       const r = btnEl.getBoundingClientRect();
-      this._openContextMenu(r.left, Math.max(12, r.top - 220), tok.x, tok.y, map);
+      this._openContextMenu(r.left, Math.max(12, r.top - 280), tok.x, tok.y, map);
     };
 
     if (!dm) {
@@ -3701,7 +4588,7 @@ export class BattleMapController {
         ${hpText ? `<span class="mono" style="color:var(--text-secondary);">${esc(hpText)}</span>` : ""}
         ${showSheetBtn ? `<button id="btn-open-tok-sheet" class="btn btn-primary btn-xs" type="button">${isMine ? "Edit My Stats" : "View Sheet"}</button>` : ""}
         ${canRemoveLiveEnemy ? `<button id="btn-eb-del-tok" class="btn btn-xs btn-danger-ghost" type="button">Remove</button>` : ""}
-        <button id="btn-tok-more" class="btn btn-xs" type="button" aria-label="More token actions">⋯</button>
+        <button id="btn-tok-more" class="btn btn-xs btn-kebab" type="button" aria-label="More token actions" title="More actions">⋮</button>
         <button id="btn-close-qbar" class="btn btn-ghost btn-xs" type="button" aria-label="Close quickbar">✕</button>
       `;
       this.quickbar.querySelector("#btn-open-tok-sheet")?.addEventListener("click", () => this.ctx.openPanel("sheet", { playerId: tok.owner_player_id }));
@@ -3711,7 +4598,7 @@ export class BattleMapController {
         this.renderQuickbar();
       });
       this.quickbar.querySelector("#btn-tok-more")?.addEventListener("click", (ev) => openTokCtx(ev.currentTarget));
-      this.quickbar.querySelector("#btn-close-qbar")?.addEventListener("click", () => { this.selectedTokenId = null; this.renderQuickbar(); });
+      this.quickbar.querySelector("#btn-close-qbar")?.addEventListener("click", () => { this.selectedTokenId = null; this.selectedTokenIds.clear(); this.renderQuickbar(); });
       return;
     }
 
@@ -3728,9 +4615,12 @@ export class BattleMapController {
         <span class="mono" style="padding:0 5px;">${tok.hp ?? 0}/${tok.max_hp ?? 1}${tok.temp_hp ? ` +${tok.temp_hp}` : ""}</span>
         <button class="btn btn-xs" data-hp-delta="1" type="button">+1</button>
         <button class="btn btn-xs" data-hp-delta="5" type="button">+5</button>
+        <input id="tok-hp-math" class="input input-xs mono tok-hp-math" type="text" placeholder="±HP" title="Type e.g. -12 or +8 and press Enter" />
       </div>
       <div class="size-segmented">${sizeBtns}</div>
       <div style="display:flex; align-items:center; gap:4px;">
+        <button id="btn-tok-conc" class="btn btn-xs btn-toggle ${isConc ? "active" : ""}" title="Toggle Concentrating (auto-prompts CON save DC when damaged)" type="button">Conc</button>
+        <button id="btn-tok-dead" class="btn btn-xs btn-toggle ${isDead ? "active btn-danger-ghost" : ""}" title="Toggle Dead X-mark overlay" type="button">Dead</button>
         <button id="btn-tok-hide" class="btn btn-xs btn-toggle ${tok.hidden ? "active" : ""}" data-help="Hide or reveal this token completely on player screens." type="button">${tok.hidden ? "Hidden" : "Visible"}</button>
         ${
           tok.faction === "enemy"
@@ -3740,13 +4630,29 @@ export class BattleMapController {
         <button id="btn-tok-init" class="btn btn-xs" type="button">+ Init</button>
         ${tok.owner_player_id ? `<button id="btn-tok-sheet" class="btn btn-primary btn-xs" type="button">Sheet</button>` : ""}
         <button id="btn-tok-edit" class="btn btn-xs" type="button">Edit</button>
-        <button id="btn-tok-more" class="btn btn-xs" type="button" aria-label="More token actions">⋯</button>
+        <button id="btn-tok-more" class="btn btn-xs btn-kebab" type="button" aria-label="More token actions" title="More actions (Save to Compendium, Duplicate, Ping & Recenter)">⋮</button>
         ${tok.faction !== "player" ? `<button id="btn-tok-del" class="btn btn-xs btn-danger-ghost" type="button">Delete</button>` : ""}
         <button id="btn-close-qbar" class="btn btn-ghost btn-xs" type="button" aria-label="Close quickbar">✕</button>
       </div>
     `;
 
     this.quickbar.querySelectorAll("[data-hp-delta]").forEach((btn) => btn.addEventListener("click", () => this.ctx.sendAction("update_token", { token_id: tok.id, hp_delta: Number(btn.dataset.hpDelta) })));
+    const hpMathEl = this.quickbar.querySelector("#tok-hp-math");
+    hpMathEl?.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter") return;
+      ev.preventDefault();
+      const raw = hpMathEl.value.trim();
+      const m = raw.match(/^([+-]?\d+)$/);
+      if (!m) {
+        this.ctx.showToast("Enter a signed or plain number, e.g. -12 or +8.", "warning");
+        return;
+      }
+      const delta = Number(m[1]);
+      hpMathEl.value = "";
+      this.ctx.sendAction("update_token", { token_id: tok.id, hp_delta: delta });
+    });
+    this.quickbar.querySelector("#btn-tok-conc")?.addEventListener("click", () => this.ctx.sendAction("update_token", { token_id: tok.id, toggle_condition: "Concentrating" }));
+    this.quickbar.querySelector("#btn-tok-dead")?.addEventListener("click", () => this.ctx.sendAction("update_token", { token_id: tok.id, toggle_condition: "Dead" }));
     this.quickbar.querySelectorAll("[data-size]").forEach((btn) => btn.addEventListener("click", () => this.ctx.sendAction("update_token", { token_id: tok.id, size: btn.dataset.size })));
     this.quickbar.querySelector("#btn-tok-hide")?.addEventListener("click", () => this.ctx.sendAction("update_token", { token_id: tok.id, hidden: !tok.hidden }));
     this.quickbar.querySelector("#btn-tok-hpbar")?.addEventListener("click", () => this.ctx.sendAction("update_token", { token_id: tok.id, hp_bar_visible: !barShown }));
@@ -3757,8 +4663,8 @@ export class BattleMapController {
     this.quickbar.querySelector("#btn-tok-sheet")?.addEventListener("click", () => this.ctx.openPanel("sheet", { playerId: tok.owner_player_id }));
     this.quickbar.querySelector("#btn-tok-edit")?.addEventListener("click", () => this.openEditTokenModal(tok));
     this.quickbar.querySelector("#btn-tok-more")?.addEventListener("click", (ev) => openTokCtx(ev.currentTarget));
-    this.quickbar.querySelector("#btn-tok-del")?.addEventListener("click", () => { this.ctx.sendAction("delete_token", { token_id: tok.id }); this.selectedTokenId = null; this.renderQuickbar(); });
-    this.quickbar.querySelector("#btn-close-qbar")?.addEventListener("click", () => { this.selectedTokenId = null; this.renderQuickbar(); });
+    this.quickbar.querySelector("#btn-tok-del")?.addEventListener("click", () => { this.ctx.sendAction("delete_token", { token_id: tok.id }); this.selectedTokenId = null; this.selectedTokenIds.clear(); this.renderQuickbar(); });
+    this.quickbar.querySelector("#btn-close-qbar")?.addEventListener("click", () => { this.selectedTokenId = null; this.selectedTokenIds.clear(); this.renderQuickbar(); this.requestRender(); });
   }
 
   // --- Modals (Tokens, Chests, Room Zones) ---
@@ -4423,11 +5329,21 @@ export class BattleMapController {
     const myPlayerId = state.viewer?.player_id;
     const isEncounterBuilder = !dm && Boolean(state.viewer?.permissions?.is_encounter_builder);
     for (const tok of this.getMapTokens()) {
-      const tx = this.draggingToken && this.draggingToken.tokenId === tok.id ? this.draggingToken.curX : tok.x;
-      const ty = this.draggingToken && this.draggingToken.tokenId === tok.id ? this.draggingToken.curY : tok.y;
+      let tx = tok.x;
+      let ty = tok.y;
+      if (this.draggingToken) {
+        if (this.draggingToken.groupOrigins && this.draggingToken.groupOrigins[tok.id]) {
+          const orig = this.draggingToken.groupOrigins[tok.id];
+          tx = orig.x + (this.draggingToken.curX - this.draggingToken.startX);
+          ty = orig.y + (this.draggingToken.curY - this.draggingToken.startY);
+        } else if (this.draggingToken.tokenId === tok.id) {
+          tx = this.draggingToken.curX;
+          ty = this.draggingToken.curY;
+        }
+      }
       const drawSize = this.resizingToken && this.resizingToken.tokenId === tok.id ? this.resizingToken.previewSize : tok.size;
       const r = this.tokenRadius(tok, map, drawSize);
-      const isSelected = this.selectedTokenId === tok.id;
+      const isSelected = this.selectedTokenId === tok.id || this.selectedTokenIds.has(tok.id);
       const isMine = !dm && tok.owner_player_id && tok.owner_player_id === myPlayerId;
       const isActiveTurn = (activeTokenId && tok.id === activeTokenId) || (activePlayerId && tok.owner_player_id === activePlayerId);
 
@@ -4443,6 +5359,12 @@ export class BattleMapController {
         drawSize,
       });
     }
+
+    // v2.2 Tactical Overlays: Spell AoE Templates, Distance Ruler, Grid Aligner & Marquee Box
+    this._drawAoELayer(g, map);
+    this._drawRulerPreview(g, map);
+    this._drawGridAlignPreview(g);
+    this._drawMarqueeBox(g);
 
     // Pass 1: Under-Fog Portals (Interaction Boxes / Doors), Markers & Annotations
     this._drawPortalsLayer(g, false, dm, animNow);

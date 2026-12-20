@@ -56,7 +56,48 @@ export const CONDITIONS = [
   "Hasted",
   "Cursed",
   "Slowed",
+  "Dead",
 ];
+
+const STICKY_SELECT_PREFIX = "dnd_sticky_sel_v22_";
+
+export function getStickySelectValue(key) {
+  if (!key) return null;
+  try {
+    return sessionStorage.getItem(STICKY_SELECT_PREFIX + key);
+  } catch {
+    return null;
+  }
+}
+
+export function setStickySelectValue(key, value) {
+  if (!key) return;
+  try {
+    if (value === null || value === undefined || value === "") {
+      sessionStorage.removeItem(STICKY_SELECT_PREFIX + key);
+    } else {
+      sessionStorage.setItem(STICKY_SELECT_PREFIX + key, String(value));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function applyStickySelects(rootEl) {
+  if (!rootEl) return;
+  rootEl.querySelectorAll("select").forEach((sel) => {
+    if (sel.dataset.noSticky === "1" || sel.dataset.modelBound === "1") return;
+    const key = sel.dataset.stickyKey || sel.id || "";
+    if (!key) return;
+    const saved = getStickySelectValue(key);
+    if (saved !== null && Array.from(sel.options).some((opt) => opt.value === saved)) {
+      if (sel.value !== saved) sel.value = saved;
+    }
+    if (sel.dataset.stickyWired === "1") return;
+    sel.dataset.stickyWired = "1";
+    sel.addEventListener("change", () => setStickySelectValue(key, sel.value));
+  });
+}
 
 export function esc(str) {
   return String(str ?? "")

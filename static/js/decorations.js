@@ -904,30 +904,65 @@ export function drawSculptedToken(g, tok, tx, ty, r, opts) {
     }
   }
 
-  // Defeated slash
-  if (isDefeated) {
-    g.strokeStyle = "rgba(0,0,0,0.72)";
-    g.lineWidth = 3.5;
+  // Tactical Identification Ring (auto-assigned on duplicates / multi-spawns)
+  if (tok.ring_color && !isEncounterBuilderMine) {
+    g.save();
     g.beginPath();
-    g.moveTo(tx - r * 0.44, ty - r * 0.44);
-    g.lineTo(tx + r * 0.44, ty + r * 0.44);
-    g.moveTo(tx + r * 0.44, ty - r * 0.44);
-    g.lineTo(tx - r * 0.44, ty + r * 0.44);
+    g.arc(tx, ty, r + 4.5, 0, Math.PI * 2);
+    g.strokeStyle = tok.ring_color;
+    g.lineWidth = 3.2;
+    g.stroke();
+    g.restore();
+  }
+
+  // Defeated / Dead slash
+  const isDeadMarked = isDefeated || condSet.has("Dead");
+  if (isDeadMarked) {
+    g.strokeStyle = condSet.has("Dead") ? "rgba(220,38,38,0.92)" : "rgba(0,0,0,0.72)";
+    g.lineWidth = condSet.has("Dead") ? 4.4 : 3.5;
+    g.lineCap = "round";
+    g.beginPath();
+    g.moveTo(tx - r * 0.46, ty - r * 0.46);
+    g.lineTo(tx + r * 0.46, ty + r * 0.46);
+    g.moveTo(tx + r * 0.46, ty - r * 0.46);
+    g.lineTo(tx - r * 0.46, ty + r * 0.46);
     g.stroke();
   }
 
   // Crisp Initials
-  g.fillStyle = isDefeated ? "rgba(255,255,255,0.55)" : "#ffffff";
+  g.fillStyle = isDeadMarked ? "rgba(255,255,255,0.55)" : "#ffffff";
   g.font = `400 ${Math.max(11, Math.min(34, Math.round(r * 0.62)))}px "Google Sans", "Plus Jakarta Sans", sans-serif`;
   g.textAlign = "center";
   g.textBaseline = "middle";
   g.fillText(initials(tok.name), tx, ty + 0.5);
 
+  // Concentrating Badge (top-left rim)
+  if (condSet.has("Concentrating") && !isDeadMarked) {
+    const cr = Math.max(8, Math.min(11.5, r * 0.31));
+    const cx = tx - Math.cos(Math.PI * 0.25) * (r + 1.5);
+    const cy = ty - Math.sin(Math.PI * 0.25) * (r + 1.5);
+    g.save();
+    g.beginPath();
+    g.arc(cx, cy, cr, 0, Math.PI * 2);
+    g.fillStyle = "#7c3aed";
+    g.fill();
+    g.strokeStyle = "#fde68a";
+    g.lineWidth = 1.8;
+    g.stroke();
+    g.fillStyle = "#ffffff";
+    g.font = `700 ${Math.max(9, Math.round(cr * 1.15))}px "Google Sans", sans-serif`;
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.fillText("C", cx, cy + 0.5);
+    g.restore();
+  }
+
   // Sculpted Status Effect Icon Badges around top-right / perimeter rim (up to 4 crisp vector badges)
-  if (conds.length > 0) {
+  const badgeConds = conds.filter((c) => c !== "Concentrating" && c !== "Dead");
+  if (badgeConds.length > 0) {
     g.save();
     g.globalAlpha = tok.hidden && dm ? 0.65 : 1;
-    const shown = conds.slice(0, 4);
+    const shown = badgeConds.slice(0, 4);
     const badgeR = Math.max(7, Math.min(11, r * 0.3));
     const orbitR = r + 1.5;
     const startAng = -Math.PI * 0.25; // top-right

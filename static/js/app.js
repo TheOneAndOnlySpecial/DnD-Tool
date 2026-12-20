@@ -5,6 +5,7 @@
  */
 
 import { BuildersController } from "./builders.js";
+import { CommandPaletteController } from "./command_palette.js";
 import { DictionaryController } from "./dictionary.js";
 import { DMControlsController } from "./dm.js";
 import { EncounterBuilderController } from "./encounter_builder.js";
@@ -16,11 +17,12 @@ import { BattleMapController } from "./map.js";
 import { MapStudioController } from "./map_studio.js";
 import { MerchantController } from "./merchant.js";
 import { MessagesController } from "./messages.js";
+import { NotepadController } from "./notepad.js";
 import { RollPromptsController } from "./roll_prompts.js";
 import { CharacterSheetController } from "./sheet.js";
 import { initDelayedHelpTooltips } from "./tooltips.js";
 import { UpgradesController } from "./upgrades.js";
-import { copyText, esc, initials } from "./utils.js";
+import { applyStickySelects, copyText, esc, initials } from "./utils.js";
 
 const SESSION_KEY = "dnd_tabletop_session_v1";
 const POPOUT_AUTH_KEY = "dnd_tabletop_popout_auth_v1";
@@ -37,6 +39,7 @@ const PANEL_TITLES = {
   journal: "Handouts & Party Codex",
   merchant: "Merchant & Town Economy",
   "encounter-builder": "Encounter Builder",
+  notepad: "Notes & Scratchpad",
   "roll-calls": "Group Roll Calls & Blind Rolls",
   upgrades: "Presaved Player Upgrades",
   players: "Player Management",
@@ -80,6 +83,8 @@ class TabletopApp {
     this.railExpanded = false;
     this._lastRenderSigs = { approval: "", init: "", panel: "" };
     this._panelAnimTimer = null;
+    this._lastActiveInitEntryId = null;
+    this._turnBannerTimer = null;
 
     const ctx = {
       isPopout: this.isPopout,
@@ -97,6 +102,12 @@ class TabletopApp {
       openPanel: (panelName, opts) => this.openPanel(panelName, opts),
       closePanel: () => this.closePanel(),
       openAddPlayerModal: () => this.openAddPlayerModal(),
+      openScratchpad: () => {
+        if (this.notepadCtrl) this.notepadCtrl.tab = "dm";
+        this.openPanel("notepad");
+      },
+      openShortcutsModal: () => this.openShortcutsModal(),
+      onToolModeChanged: () => this._syncMapToolButtons(),
       onLocalMapViewChanged: () => {
         if (this.activePanel === "map-builder" || this.activePanel === "fog") {
           this.renderSidePanel(true);
@@ -122,6 +133,8 @@ class TabletopApp {
       this.rollPromptsCtrl = new RollPromptsController(ctx);
       this.merchantCtrl = new MerchantController(ctx);
       this.encounterBuilderCtrl = new EncounterBuilderController(ctx);
+      this.notepadCtrl = new NotepadController(ctx);
+      this.cmdPaletteCtrl = new CommandPaletteController(ctx);
     }
 
     this._initTheme();
@@ -616,8 +629,278 @@ class TabletopApp {
       this.refreshLobby();
     });
 
+    // v2.2 Topbar Undo / Redo / Command Palette
+    document.getElementById("btn-top-undo")?.addEventListener("click", () => this.sendAction("undo_action"));
+    document.getElementById("btn-top-redo")?.addEventListener("click", () => this.sendAction("redo_action"));
+    document.getElementById("btn-top-cmd-palette")?.addEventListener("click", () => this.cmdPaletteCtrl?.open());
+
+    // v2.2 Map Toolbar Pills & Popovers
+    const bmPop = document.getElementById("map-bookmarks-popover");
+    const sensPop = document.getElementById("map-zoom-sens-popover");
+    const closeToolPopovers = () => {
+      bmPop?.classList.add("hidden");
+      sensPop?.classList.add("hidden");
+    };
+
+    document.getElementById("btn-map-focus-party")?.addEventListener("click", () => this.mapCtrl.focusParty());
+    document.getElementById("btn-map-ruler")?.addEventListener("click", () => this.mapCtrl.toggleRulerMode());
+    document.getElementById("btn-map-aoe")?.addEventListener("click", () => {
+      if (this.mapCtrl.aoeTool === "off") this.mapCtrl.setAoeTool("circle");
+      else this.mapCtrl.setAoeTool("off");
+    });
+    document.getElementById("btn-map-selectbox")?.addEventListener("click", () => this.mapCtrl.toggleSelectBoxMode());
+    document.getElementById("btn-map-lock-props")?.addEventListener("click", () => this.mapCtrl.toggleLockProps());
+
+    document.getElementById("btn-map-bookmarks")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const willOpen = bmPop?.classList.contains("hidden");
+      closeToolPopovers();
+      if (willOpen && bmPop) {
+        bmPop.classList.remove("hidden");
+        this._renderBookmarksPopover();
+      }
+    });
+
+    document.getElementById("btn-map-zoom-sens")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const willOpen = sensPop?.classList.contains("hidden");
+      closeToolPopovers();
+      if (willOpen && sensPop) {
+        sensPop.classList.remove("hidden");
+        const slider = document.getElementById("pop-zoom-sens-slider");
+        const lbl = document.getElementById("pop-zoom-sens-val");
+        const cur = Number(this.mapCtrl.controls?.zoomSensitivity || 1);
+        if (slider) slider.value = String(cur);
+        if (lbl) lbl.textContent = `${cur.toFixed(2)}×`;
+      }
+    });
+
+    document.getElementById("pop-zoom-sens-slider")?.addEventListener("input", (e) => {
+      const v = Math.max(0.25, Math.min(2.5, Number(e.target.value) || 1));
+      const lbl = document.getElementById("pop-zoom-sens-val");
+      if (lbl) lbl.textContent = `${v.toFixed(2)}×`;
+      this.mapCtrl.saveControls({ zoomSensitivity: v });
+    });
+
+    document.addEventListener("pointerdown", (e) => {
+      const t = e.target;
+      if (
+        bmPop && !bmPop.classList.contains("hidden") &&
+        !bmPop.contains(t) && !t.closest?.("#btn-map-bookmarks")
+      ) {
+        bmPop.classList.add("hidden");
+      }
+      if (
+        sensPop && !sensPop.classList.contains("hidden") &&
+        !sensPop.contains(t) && !t.closest?.("#btn-map-zoom-sens")
+      ) {
+        sensPop.classList.add("hidden");
+      }
+    });
+
+    // v2.2 AoE Subbar
+    document.querySelectorAll("#aoe-subbar [data-aoe-shape]").forEach((btn) => {
+      btn.addEventListener("click", () => this.mapCtrl.setAoeTool(btn.dataset.aoeShape));
+    });
+    document.getElementById("aoe-preset-ft")?.addEventListener("change", (e) => {
+      this.mapCtrl.aoePresetFt = Number(e.target.value || 0);
+    });
+    const aoeColorEl = document.getElementById("aoe-color-input");
+    const syncAoeColor = (e) => { this.mapCtrl.aoeColor = e.target.value || "#f59e0b"; };
+    aoeColorEl?.addEventListener("input", syncAoeColor);
+    aoeColorEl?.addEventListener("change", syncAoeColor);
+    document.getElementById("btn-aoe-clear-all")?.addEventListener("click", () => {
+      const m = this.mapCtrl.getActiveMap();
+      if (m) this.sendAction("clear_aoe_templates", { map_id: m.id });
+    });
+    document.getElementById("btn-aoe-done")?.addEventListener("click", () => this.mapCtrl.setAoeTool("off"));
+
+    // v2.2 Global Keyboard Shortcuts
+    document.addEventListener("keydown", (e) => {
+      if (this.isPopout || !this.state) return;
+      const active = document.activeElement;
+      const isTyping =
+        active &&
+        (["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName) || active.isContentEditable);
+
+      // Ctrl+K / Cmd+K Quick Search Command Palette
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        this.cmdPaletteCtrl?.open();
+        return;
+      }
+
+      // Enter submits forms inside #modal-root when focused on <select>
+      const modal = document.getElementById("modal-root");
+      if (
+        modal?.open &&
+        e.key === "Enter" &&
+        !e.shiftKey &&
+        e.target?.tagName === "SELECT"
+      ) {
+        const form = e.target.closest?.("form");
+        if (form) {
+          e.preventDefault();
+          form.requestSubmit?.();
+          return;
+        }
+      }
+
+      // DM Undo / Redo (when not typing inside a form field)
+      if (this.state.viewer?.role === "dm" && !isTyping) {
+        if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z") {
+          e.preventDefault();
+          this.sendAction("undo_action");
+          return;
+        }
+        if (
+          (e.ctrlKey || e.metaKey) &&
+          (e.key.toLowerCase() === "y" || (e.shiftKey && e.key.toLowerCase() === "z"))
+        ) {
+          e.preventDefault();
+          this.sendAction("redo_action");
+          return;
+        }
+      }
+
+      // ? Shortcuts cheat-sheet
+      if (!isTyping && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === "?") {
+        e.preventDefault();
+        this.openShortcutsModal();
+      }
+    });
+
     this._initModalDialog();
     this._initTouchUI();
+  }
+
+  _syncMapToolButtons() {
+    const isDM = this.state?.viewer?.role === "dm";
+    const mc = this.mapCtrl;
+    if (!mc) return;
+    document.getElementById("btn-map-ruler")?.classList.toggle("active", Boolean(mc.rulerMode));
+    document.getElementById("btn-map-aoe")?.classList.toggle("active", mc.aoeTool !== "off");
+    document.getElementById("btn-map-selectbox")?.classList.toggle("active", Boolean(mc.selectBoxMode));
+    document.getElementById("btn-map-lock-props")?.classList.toggle("active", Boolean(mc.lockProps));
+
+    const aoeBar = document.getElementById("aoe-subbar");
+    if (aoeBar) {
+      aoeBar.classList.toggle("hidden", mc.aoeTool === "off");
+      aoeBar.querySelectorAll("[data-aoe-shape]").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.aoeShape === mc.aoeTool);
+      });
+    }
+    document.getElementById("btn-aoe-clear-all")?.classList.toggle("hidden", !isDM);
+  }
+
+  _renderBookmarksPopover() {
+    const pop = document.getElementById("map-bookmarks-popover");
+    if (!pop) return;
+    const map = this.mapCtrl.getActiveMap();
+    if (!map) {
+      pop.innerHTML = `<div style="font-size:12px; color:var(--text-muted);">No active map.</div>`;
+      return;
+    }
+    const bms = map.camera_bookmarks || [];
+    const listHtml = bms.length
+      ? bms
+          .map(
+            (bm, idx) => `
+            <div class="bm-row">
+              <button type="button" class="btn btn-ghost btn-xs bm-jump-btn" data-bm-jump="${esc(bm.id)}" title="Alt+${idx + 1}">
+                <span>${esc(bm.name)}</span>
+                <span class="mono" style="font-size:10px; color:var(--text-muted);">Alt+${idx + 1}</span>
+              </button>
+              <button type="button" class="btn btn-ghost btn-xs btn-danger-ghost" data-bm-del="${esc(bm.id)}" aria-label="Delete bookmark">✕</button>
+            </div>`
+          )
+          .join("")
+      : `<div style="font-size:11.5px; color:var(--text-muted); padding:4px 2px;">No bookmarks saved on this map yet.</div>`;
+
+    pop.innerHTML = `
+      <div style="font-size:12px; font-weight:400; margin-bottom:6px; display:flex; justify-content:space-between; align-items:center;">
+        <span>Camera Bookmarks</span>
+        <span class="mono" style="font-size:10.5px; color:var(--text-muted);">Alt+1..5</span>
+      </div>
+      <div style="display:flex; flex-direction:column; gap:4px; margin-bottom:8px; max-height:180px; overflow-y:auto;">${listHtml}</div>
+      <form id="bm-add-form" style="display:flex; gap:5px;">
+        <input id="bm-name-input" class="input input-sm" style="flex:1; min-width:110px;" placeholder="View name (e.g. Boss Gate)" maxlength="40" required />
+        <button type="submit" class="btn btn-xs btn-primary">Save</button>
+      </form>
+    `;
+
+    pop.querySelectorAll("[data-bm-jump]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const bm = bms.find((b) => b.id === btn.dataset.bmJump);
+        if (bm) {
+          this.mapCtrl.animateCameraTo(bm.x, bm.y, bm.zoom || 1);
+          pop.classList.add("hidden");
+        }
+      });
+    });
+    pop.querySelectorAll("[data-bm-del]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.sendAction("delete_camera_bookmark", { map_id: map.id, bookmark_id: btn.dataset.bmDel });
+      });
+    });
+    pop.querySelector("#bm-add-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const nameIn = pop.querySelector("#bm-name-input");
+      const name = nameIn?.value.trim();
+      if (!name) return;
+      const vw = this.mapCtrl._viewWidth || 900;
+      const vh = this.mapCtrl._viewHeight || 600;
+      const x = (vw / 2 - this.mapCtrl.panX) / this.mapCtrl.zoom;
+      const y = (vh / 2 - this.mapCtrl.panY) / this.mapCtrl.zoom;
+      const res = await this.sendAction("add_camera_bookmark", {
+        map_id: map.id,
+        name,
+        x,
+        y,
+        zoom: this.mapCtrl.zoom,
+      });
+      if (res?.ok && nameIn) nameIn.value = "";
+    });
+  }
+
+  openShortcutsModal() {
+    const rows = [
+      ["Ctrl+K / Cmd+K", "Open Quick Search / Command Palette (rooms, actions, SRD spawn)"],
+      ["Ctrl+Z / Cmd+Z", "Undo last DM map or token edit"],
+      ["Ctrl+Y / Ctrl+Shift+Z", "Redo undone DM edit"],
+      ["Backspace / Delete", "Delete selected non-player token(s), prop, chest, marker, or AoE"],
+      ["Enter", "Activate selected room zone, door, or marker / confirm dialog"],
+      ["Esc", "Cancel active tool, clear selection, or close dialog/menu"],
+      ["F", "Fit battle map to screen"],
+      ["P", "Focus camera on party tokens"],
+      ["R", "Rotate selected prop, or toggle Distance Ruler"],
+      ["L", "Toggle Lock Props & click-through (DM)"],
+      ["G", "Toggle grid overlay (DM)"],
+      ["+ / −", "Zoom in / out"],
+      ["Shift + Click / Box", "Multi-select tokens for group move, hide, duplicate, or delete"],
+      ["Alt + 1..5", "Jump to saved Camera Bookmarks (DM)"],
+      ["?", "Open this Keyboard Shortcuts guide"],
+    ];
+    this.openModal(
+      "Keyboard Shortcuts",
+      `<div class="shortcuts-table">
+        ${rows
+          .map(
+            ([k, desc]) => `
+            <div class="shortcut-row">
+              <kbd class="shortcut-kbd mono">${esc(k)}</kbd>
+              <span>${esc(desc)}</span>
+            </div>`
+          )
+          .join("")}
+      </div>
+      <div style="display:flex; justify-content:flex-end; margin-top:12px;">
+        <button type="button" class="btn btn-primary btn-sm" id="modal-shortcuts-close">Close</button>
+      </div>`,
+      (root) => {
+        root.querySelector("#modal-shortcuts-close")?.addEventListener("click", () => this.closeModal());
+      }
+    );
   }
 
   _initTouchUI() {
@@ -993,6 +1276,23 @@ class TabletopApp {
     document.getElementById("btn-preview-player")?.classList.toggle("hidden", !isDM);
     document.getElementById("btn-popout-map")?.classList.toggle("hidden", !isDM);
     document.getElementById("top-popout-group")?.classList.toggle("hidden", !isDM);
+    document.getElementById("btn-map-bookmarks")?.classList.toggle("hidden", !isDM);
+    document.getElementById("btn-map-lock-props")?.classList.toggle("hidden", !isDM);
+
+    const undoBtn = document.getElementById("btn-top-undo");
+    const redoBtn = document.getElementById("btn-top-redo");
+    const undoCount = Number(this.state.undo_count || 0);
+    const redoCount = Number(this.state.redo_count || 0);
+    if (undoBtn) {
+      undoBtn.classList.toggle("hidden", !isDM);
+      undoBtn.disabled = undoCount <= 0;
+      undoBtn.textContent = undoCount > 0 ? `↩ Undo (${undoCount})` : "↩ Undo";
+    }
+    if (redoBtn) {
+      redoBtn.classList.toggle("hidden", !isDM);
+      redoBtn.disabled = redoCount <= 0;
+      redoBtn.textContent = redoCount > 0 ? `↪ Redo (${redoCount})` : "↪ Redo";
+    }
 
     const masterOn = Boolean(this.state.settings?.master_control_active);
     const topMasterBtn = document.getElementById("btn-top-master-control");
@@ -1137,6 +1437,11 @@ class TabletopApp {
     this.rollPromptsCtrl.renderPlayerBanner(document.getElementById("player-roll-prompt-banner"), this.isPopout);
     this.journalCtrl.renderSpotlightOverlay(document.getElementById("spotlight-overlay"), this.isPopout);
     this.mapCtrl.syncUI();
+    this._syncMapToolButtons();
+    const bmPop = document.getElementById("map-bookmarks-popover");
+    if (bmPop && !bmPop.classList.contains("hidden")) {
+      this._renderBookmarksPopover();
+    }
     this.renderSidePanel();
   }
 
@@ -1171,6 +1476,8 @@ class TabletopApp {
         return base + JSON.stringify({ upg: s.presaved_updates, it: s.item_templates, p: (s.players || []).map((x) => [x.id, x.name, x.sheet?.character_name]) });
       case "dice":
         return base + JSON.stringify(s.rolls);
+      case "notepad":
+        return base + JSON.stringify({ pn: s.party_notepad, dm: s.dm_scratchpad });
       case "players":
         return base + JSON.stringify({
           p: s.players,
@@ -1180,7 +1487,7 @@ class TabletopApp {
           rl: (s.maps || []).filter((m) => m.map_kind === "room").map((m) => [m.id, m.name, m.player_unlocked]),
         });
       case "settings":
-        return base + JSON.stringify(s.settings);
+        return base + JSON.stringify({ st: s.settings, bk: s.backups || [] });
       case "map-builder": {
         const vm = this.mapCtrl.getActiveMap();
         return base + JSON.stringify({
@@ -1189,6 +1496,7 @@ class TabletopApp {
           sync: this.mapCtrl.dmSyncParty,
           pdm: this.mapCtrl.portalDrawMode,
           ngt: this.mapCtrl.noGoTool,
+          sd: (s.saved_decorations || []).length,
           m: (s.maps || []).map((m) => ({
             id: m.id,
             name: m.name,
@@ -1199,6 +1507,8 @@ class TabletopApp {
             height: m.height,
             grid_enabled: m.grid_enabled,
             grid_size: m.grid_size,
+            grid_offset_x: m.grid_offset_x,
+            grid_offset_y: m.grid_offset_y,
             grid_opacity: m.grid_opacity,
             snap_to_grid: m.snap_to_grid,
             fog_enabled: m.fog_enabled,
@@ -1335,7 +1645,11 @@ class TabletopApp {
       this.fogCtrl.renderInto(body);
     } else if (this.activePanel === "dictionary") {
       this.dictCtrl.renderInto(body);
+    } else if (this.activePanel === "notepad") {
+      this.notepadCtrl.renderInto(body);
     }
+
+    applyStickySelects(body);
 
     if (!force && prevScroll > 0) {
       body.scrollTop = prevScroll;
@@ -1485,6 +1799,39 @@ class TabletopApp {
     const activeEntry = entries.find((e) => e.id === activeEntryId) || null;
     const isMyTurn = !isDM && activeEntry && activeEntry.player_id === myPid;
     const canNext = isDM || (isMyTurn && settings.allow_active_player_next_turn !== false);
+
+    if (activeEntryId && activeEntry && activeEntryId !== this._lastActiveInitEntryId) {
+      const activeIdx = entries.findIndex((e) => e.id === activeEntryId);
+      const onDeckEntry = entries.length > 1 ? entries[(activeIdx + 1) % entries.length] : null;
+      const banner = document.getElementById("turn-alert-banner");
+      if (banner && !this.isPopout && this._lastActiveInitEntryId !== null) {
+        let msg = "";
+        let cls = "turn-alert-banner";
+        if (!isDM && activeEntry.player_id === myPid) {
+          msg = `YOUR TURN — ${activeEntry.name}!`;
+          cls += " turn-mine";
+        } else if (!isDM && onDeckEntry && onDeckEntry.player_id === myPid) {
+          msg = `ON DECK — You're up next after ${activeEntry.name}!`;
+          cls += " turn-ondeck";
+        } else if (isDM) {
+          msg = `Turn: ${activeEntry.name}${onDeckEntry ? ` · On Deck: ${onDeckEntry.name}` : ""}`;
+        }
+        if (msg) {
+          banner.className = cls;
+          banner.textContent = msg;
+          clearTimeout(this._turnBannerTimer);
+          this._turnBannerTimer = setTimeout(() => banner.classList.add("hidden"), 5500);
+        }
+      }
+      if (this._lastActiveInitEntryId !== null && settings.auto_center_active_turn !== false && activeEntry.token_id) {
+        const am = this.mapCtrl.getActiveMap();
+        const tok = (this.state.tokens || []).find((t) => t.id === activeEntry.token_id && t.map_id === am?.id);
+        if (tok && !this.mapCtrl.isMasterControlLockedForViewer()) {
+          this.mapCtrl.focusOnWorldPoint(tok.x, tok.y);
+        }
+      }
+    }
+    this._lastActiveInitEntryId = activeEntryId;
 
     const chipsHtml = entries.length
       ? entries
@@ -1741,6 +2088,7 @@ class TabletopApp {
       root.classList.remove("hidden");
     }
     if (onMount) onMount(root);
+    applyStickySelects(root);
   }
 
   closeModal() {

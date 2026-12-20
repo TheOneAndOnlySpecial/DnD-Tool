@@ -266,12 +266,16 @@ export class DMControlsController {
           <label class="switch"><input type="checkbox" data-setting-bool="allow_active_player_next_turn" ${settings.allow_active_player_next_turn !== false ? "checked" : ""} /></label>
         </div>
         <div class="setting-row">
+          <div><strong>Auto-Center Camera on Active Turn</strong><div class="setting-desc">Smoothly center view on the active combatant when turns advance.</div></div>
+          <label class="switch"><input type="checkbox" data-setting-bool="auto_center_active_turn" ${settings.auto_center_active_turn !== false ? "checked" : ""} /></label>
+        </div>
+        <div class="setting-row">
           <div><strong>Show Enemy Names</strong><div class="setting-desc">Mask as "Unknown Foe" when off.</div></div>
           <label class="switch"><input type="checkbox" data-setting-bool="show_enemy_names" ${settings.show_enemy_names !== false ? "checked" : ""} /></label>
         </div>
         <div class="setting-row">
           <div><strong>Enemy Health Display</strong><div class="setting-desc">Hide or reveal enemy HP bars for players.</div></div>
-          <select id="dm-enemy-hp-mode" class="select select-sm" data-help="Choose whether players see enemy HP bars hidden, status text only, visual HP bar without exact numbers, or exact HP numbers.">
+          <select id="dm-enemy-hp-mode" class="select select-sm" data-model-bound="1" data-help="Choose whether players see enemy HP bars hidden, status text only, visual HP bar without exact numbers, or exact HP numbers.">
             <option value="hidden" ${settings.enemy_hp_visibility === "hidden" ? "selected" : ""}>Hidden (No Bar)</option>
             <option value="status" ${settings.enemy_hp_visibility === "status" ? "selected" : ""}>Status Text Only</option>
             <option value="bar" ${settings.enemy_hp_visibility === "bar" ? "selected" : ""}>Reveal HP Bar (No Numbers)</option>
@@ -325,6 +329,36 @@ export class DMControlsController {
       </div>
 
       <div class="panel-card">
+        <div class="panel-card-header">
+          <h3>Rolling Auto-Backups (Last 10)</h3>
+          <button id="btn-dm-snap-now" class="btn btn-primary btn-xs" type="button">+ Snapshot Now</button>
+        </div>
+        <div class="setting-desc" style="margin-bottom:8px;">
+          Automatic snapshots save before resets, room loads, map deletes, imports, and fog clears.
+        </div>
+        <div id="dm-backups-list" class="backups-list">
+          ${
+            (state.backups || []).length
+              ? (state.backups || [])
+                  .map((b) => {
+                    const kb = Math.max(1, Math.round((Number(b.size_bytes) || 0) / 1024));
+                    const dt = b.created_at ? new Date(b.created_at * 1000).toLocaleString() : "";
+                    return `
+                      <div class="backup-row">
+                        <div style="min-width:0;">
+                          <div style="font-size:12px; font-weight:500;">${esc(b.reason)} <span class="mono" style="color:var(--text-muted); font-size:11px;">(${kb} KB)</span></div>
+                          <div style="font-size:10.5px; color:var(--text-muted);">${esc(dt)}</div>
+                        </div>
+                        <button type="button" class="btn btn-xs" data-restore-snap="${esc(b.filename)}">Restore</button>
+                      </div>`;
+                  })
+                  .join("")
+              : `<div style="font-size:12px; color:var(--text-muted);">No snapshots yet — click "+ Snapshot Now" to save one.</div>`
+          }
+        </div>
+      </div>
+
+      <div class="panel-card">
         <div class="panel-card-header"><h3>Test Data &amp; Campaign Backups</h3></div>
         <div style="display:flex; gap:7px; flex-wrap:wrap; margin-bottom:10px;">
           <button id="btn-dm-fill-test" class="btn btn-primary btn-xs" type="button">Fill with Default Test Data</button>
@@ -345,6 +379,31 @@ export class DMControlsController {
     });
     container.querySelector("#dm-enemy-hp-mode")?.addEventListener("change", (e) => {
       this.ctx.sendAction("set_all_enemy_hp_bars", { mode: e.target.value, clear_overrides: true });
+    });
+    container.querySelector("#btn-dm-snap-now")?.addEventListener("click", async () => {
+      const res = await this.ctx.sendAction("create_backup_now", { reason: "manual" });
+      if (res?.ok) this.ctx.showToast("Backup snapshot saved!", "success");
+    });
+    container.querySelectorAll("[data-restore-snap]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const fname = btn.dataset.restoreSnap;
+        this.ctx.openModal(
+          "Restore Backup Snapshot?",
+          `<p style="color:var(--text-secondary); margin-top:0;">Restore <strong class="mono">${esc(fname)}</strong>? A safety snapshot of your current campaign will be taken first.</p>
+           <div style="display:flex; justify-content:flex-end; gap:8px;">
+             <button type="button" class="btn" id="modal-cancel">Cancel</button>
+             <button type="button" class="btn btn-primary" id="btn-confirm-restore">Restore Snapshot</button>
+           </div>`,
+          (root) => {
+            root.querySelector("#modal-cancel").addEventListener("click", () => this.ctx.closeModal());
+            root.querySelector("#btn-confirm-restore").addEventListener("click", async () => {
+              const res = await this.ctx.sendAction("restore_backup", { filename: fname });
+              this.ctx.closeModal();
+              if (res?.ok) this.ctx.showToast("Campaign restored from snapshot!", "success");
+            });
+          }
+        );
+      });
     });
     container.querySelector("#btn-dm-copy-url")?.addEventListener("click", async () => {
       const ok = await copyText(joinUrl);

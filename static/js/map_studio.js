@@ -12,11 +12,23 @@ import { DECORATION_CATALOG } from "./decorations.js";
 import { esc } from "./utils.js";
 
 const RESIZE_PRESETS = [
+  { label: "0.5×", factor: 0.5 },
   { label: "0.75×", factor: 0.75 },
   { label: "1.25×", factor: 1.25 },
   { label: "1.5×", factor: 1.5 },
   { label: "2×", factor: 2.0 },
+  { label: "3×", factor: 3.0 },
 ];
+
+const MAP_SIZE_PRESETS = [
+  { label: "Small", w: 1200, h: 800 },
+  { label: "Medium", w: 1800, h: 1200 },
+  { label: "Large", w: 2800, h: 1800 },
+  { label: "XL", w: 4800, h: 3200 },
+  { label: "XXL", w: 7680, h: 4800 },
+];
+
+const GRID_SCALE_PRESETS = [0.125, 0.25, 0.5, 1, 2, 4, 8];
 
 export class MapStudioController {
   constructor(ctx) {
@@ -296,17 +308,23 @@ export class MapStudioController {
           <div class="form-row">
             <div>
               <label class="field-label">Display Width (optional px)</label>
-              <input id="ms-up-w" class="input input-sm mono" type="number" min="320" max="6000" placeholder="Auto from PNG" style="width:100%;" />
+              <input id="ms-up-w" class="input input-sm mono" type="number" min="320" max="12000" placeholder="Auto from PNG" style="width:100%;" />
             </div>
             <div>
               <label class="field-label">Display Height (optional px)</label>
-              <input id="ms-up-h" class="input input-sm mono" type="number" min="240" max="6000" placeholder="Auto from PNG" style="width:100%;" />
+              <input id="ms-up-h" class="input input-sm mono" type="number" min="240" max="12000" placeholder="Auto from PNG" style="width:100%;" />
+            </div>
+          </div>
+          <div>
+            <label class="field-label">Size Presets (Multi-Room Maps)</label>
+            <div style="display:flex; gap:5px; flex-wrap:wrap;">
+              ${MAP_SIZE_PRESETS.map((p) => `<button type="button" class="btn btn-xs" data-ms-up-preset="${p.w}x${p.h}" title="${p.w}×${p.h} px">${p.label} (${p.w}×${p.h})</button>`).join("")}
             </div>
           </div>
           <div class="form-row">
             <div>
               <label class="field-label">Grid Size (px)</label>
-              <input id="ms-up-grid" class="input input-sm mono" type="number" min="20" max="240" value="64" style="width:100%;" />
+              <input id="ms-up-grid" class="input input-sm mono" type="number" min="8" max="512" step="0.5" value="64" style="width:100%;" />
             </div>
             <div style="display:flex; align-items:flex-end; padding-bottom:6px;">
               <label class="switch"><input id="ms-up-fog" type="checkbox" checked /><span>Start with Whole-Map Fog On</span></label>
@@ -327,6 +345,15 @@ export class MapStudioController {
       if (fi.files?.[0] && nm && !nm.value) {
         nm.value = fi.files[0].name.replace(/\.[^.]+$/, "");
       }
+    });
+    container.querySelectorAll("[data-ms-up-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const [pw, ph] = String(btn.dataset.msUpPreset || "").split("x");
+        const wEl = container.querySelector("#ms-up-w");
+        const hEl = container.querySelector("#ms-up-h");
+        if (wEl && pw) wEl.value = pw;
+        if (hEl && ph) hEl.value = ph;
+      });
     });
     if (dz && fi) {
       dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
@@ -436,17 +463,26 @@ export class MapStudioController {
 
           <div>
             <label class="field-label">Easy Map Resize (Current: <span class="mono">${map.width} × ${map.height} px</span>)</label>
+            <div style="display:flex; gap:5px; flex-wrap:wrap; margin-bottom:6px;">
+              ${MAP_SIZE_PRESETS.map(
+                (p) => `<button type="button" class="btn btn-xs" data-em-size="${p.w}x${p.h}" title="Set map size to ${p.label} (${p.w}×${p.h} px)">${p.label}</button>`
+              ).join("")}
+            </div>
             <div style="display:flex; gap:5px; flex-wrap:wrap; margin-bottom:7px;">
               ${RESIZE_PRESETS.map(
                 (r) => `<button type="button" class="btn btn-xs" data-em-scale="${r.factor}" data-help="Scale the map dimensions proportionally by ${r.label}.">${r.label}</button>`
               ).join("")}
             </div>
-            <div style="display:flex; gap:6px; align-items:center;">
-              <input id="em-w" class="input input-sm mono" type="number" min="320" max="6000" value="${map.width}" style="width:90px;" />
+            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <input id="em-w" class="input input-sm mono" type="number" min="320" max="12000" value="${map.width}" style="width:94px;" />
               <span style="color:var(--text-muted);">×</span>
-              <input id="em-h" class="input input-sm mono" type="number" min="240" max="6000" value="${map.height}" style="width:90px;" />
+              <input id="em-h" class="input input-sm mono" type="number" min="240" max="12000" value="${map.height}" style="width:94px;" />
               <button id="btn-em-apply-size" class="btn btn-primary btn-xs" type="button">Apply Size</button>
             </div>
+            <label class="switch" style="margin-top:6px; font-size:11.5px;">
+              <input id="em-scale-objects" type="checkbox" checked />
+              <span>Scale placed tokens, chests &amp; markers proportionally</span>
+            </label>
           </div>
         </div>
       </div>
@@ -516,8 +552,22 @@ export class MapStudioController {
         <div class="setting-row"><span>Show Grid Overlay</span><label class="switch"><input id="em-grid-on" type="checkbox" ${map.grid_enabled ? "checked" : ""} /></label></div>
         <div class="setting-row"><span>Snap Tokens to Grid</span><label class="switch"><input id="em-snap-on" type="checkbox" ${map.snap_to_grid ? "checked" : ""} /></label></div>
         <div class="form-row" style="margin-top:8px;">
-          <div><label class="field-label">Grid Size (px)</label><input id="em-grid-sz" class="input input-sm mono" type="number" min="20" max="240" value="${map.grid_size}" style="width:100%;" /></div>
-          <div><label class="field-label">Grid Opacity</label><input id="em-grid-op" class="input input-sm mono" type="number" step="0.05" min="0.05" max="0.9" value="${map.grid_opacity}" style="width:100%;" /></div>
+          <div><label class="field-label">Grid Size (px)</label><input id="em-grid-sz" class="input input-sm mono" type="number" min="8" max="512" step="0.5" value="${map.grid_size}" style="width:100%;" /></div>
+          <div><label class="field-label">Grid Opacity</label><input id="em-grid-op" class="input input-sm mono" type="number" step="0.05" min="0.05" max="0.95" value="${map.grid_opacity}" style="width:100%;" /></div>
+        </div>
+        <div style="margin-top:10px; padding-top:8px; border-top:1px solid var(--border);">
+          <button id="btn-em-grid-align" class="btn btn-primary btn-xs btn-toggle ${mapCtrl.gridAlignMode ? "active" : ""}" type="button" style="width:100%; margin-bottom:8px;">
+            ${mapCtrl.gridAlignMode ? "Drawing 1 Square on Map… (Esc to Cancel)" : "Align to Pre-Drawn Grid (Select 1 Square)"}
+          </button>
+          <label class="field-label">Grid Scale Factor (0.125× to 8×)</label>
+          <div style="display:flex; gap:4px; flex-wrap:wrap; margin-bottom:6px;">
+            ${GRID_SCALE_PRESETS.map((f) => `<button type="button" class="btn btn-xs" data-em-grid-scale="${f}">${f}×</button>`).join("")}
+          </div>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <input id="em-grid-scale-range" type="range" min="0.125" max="8" step="0.125" value="1" style="flex:1;" />
+            <input id="em-grid-scale-num" class="input input-sm mono" type="number" min="0.125" max="8" step="0.125" value="1" style="width:68px;" />
+            <button id="btn-em-grid-scale-apply" class="btn btn-xs" type="button">Apply</button>
+          </div>
         </div>
       </div>
     `;
@@ -534,20 +584,31 @@ export class MapStudioController {
       }
     });
 
+    const getScaleObj = () => Boolean(container.querySelector("#em-scale-objects")?.checked ?? true);
+
+    container.querySelectorAll("[data-em-size]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const [pw, ph] = String(btn.dataset.emSize || "").split("x").map(Number);
+        if (!pw || !ph) return;
+        this.ctx.sendAction("update_map", { map_id: map.id, width: pw, height: ph, scale_objects: getScaleObj() });
+        this.ctx.showToast(`Resized "${map.name}" to ${pw}×${ph}px.`, "success");
+      });
+    });
+
     container.querySelectorAll("[data-em-scale]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const factor = Number(btn.dataset.emScale || 1);
-        const nw = Math.max(320, Math.min(6000, Math.round(map.width * factor)));
-        const nh = Math.max(240, Math.min(6000, Math.round(map.height * factor)));
-        this.ctx.sendAction("update_map", { map_id: map.id, width: nw, height: nh });
+        const nw = Math.max(320, Math.min(12000, Math.round(map.width * factor)));
+        const nh = Math.max(240, Math.min(12000, Math.round(map.height * factor)));
+        this.ctx.sendAction("update_map", { map_id: map.id, width: nw, height: nh, scale_objects: getScaleObj() });
         this.ctx.showToast(`Resized "${map.name}" to ${nw}×${nh}px.`, "success");
       });
     });
 
     container.querySelector("#btn-em-apply-size")?.addEventListener("click", () => {
-      const nw = Math.max(320, Math.min(6000, Number(container.querySelector("#em-w").value) || map.width));
-      const nh = Math.max(240, Math.min(6000, Number(container.querySelector("#em-h").value) || map.height));
-      this.ctx.sendAction("update_map", { map_id: map.id, width: nw, height: nh });
+      const nw = Math.max(320, Math.min(12000, Number(container.querySelector("#em-w").value) || map.width));
+      const nh = Math.max(240, Math.min(12000, Number(container.querySelector("#em-h").value) || map.height));
+      this.ctx.sendAction("update_map", { map_id: map.id, width: nw, height: nh, scale_objects: getScaleObj() });
       this.ctx.showToast(`Resized "${map.name}" to ${nw}×${nh}px.`, "success");
     });
 
@@ -614,8 +675,26 @@ export class MapStudioController {
 
     container.querySelector("#em-grid-on")?.addEventListener("change", (e) => this.ctx.sendAction("update_map", { map_id: map.id, grid_enabled: e.target.checked }));
     container.querySelector("#em-snap-on")?.addEventListener("change", (e) => this.ctx.sendAction("update_map", { map_id: map.id, snap_to_grid: e.target.checked }));
-    container.querySelector("#em-grid-sz")?.addEventListener("change", (e) => this.ctx.sendAction("update_map", { map_id: map.id, grid_size: Math.max(20, Math.min(240, Number(e.target.value) || 64)) }));
-    container.querySelector("#em-grid-op")?.addEventListener("change", (e) => this.ctx.sendAction("update_map", { map_id: map.id, grid_opacity: Math.max(0.05, Math.min(0.9, Number(e.target.value) || 0.22)) }));
+    container.querySelector("#em-grid-sz")?.addEventListener("change", (e) => this.ctx.sendAction("update_map", { map_id: map.id, grid_size: Math.max(8, Math.min(512, Number(e.target.value) || 64)) }));
+    container.querySelector("#em-grid-op")?.addEventListener("change", (e) => this.ctx.sendAction("update_map", { map_id: map.id, grid_opacity: Math.max(0.05, Math.min(0.95, Number(e.target.value) || 0.22)) }));
+    container.querySelector("#btn-em-grid-align")?.addEventListener("click", () => {
+      mapCtrl.setGridAlignMode(!mapCtrl.gridAlignMode);
+      this.renderInto(container);
+    });
+    const applyGridScale = (factor) => {
+      const f = Math.max(0.125, Math.min(8, Number(factor) || 1));
+      const next = Math.max(8, Math.min(512, Math.round(Number(map.grid_size || 64) * f * 100) / 100));
+      this.ctx.sendAction("update_map", { map_id: map.id, grid_size: next });
+      this.ctx.showToast(`Grid scaled by ${f}× → ${next}px.`, "info");
+    };
+    container.querySelectorAll("[data-em-grid-scale]").forEach((btn) => {
+      btn.addEventListener("click", () => applyGridScale(btn.dataset.emGridScale));
+    });
+    const sr = container.querySelector("#em-grid-scale-range");
+    const sn = container.querySelector("#em-grid-scale-num");
+    sr?.addEventListener("input", () => { if (sn) sn.value = sr.value; });
+    sn?.addEventListener("input", () => { if (sr) sr.value = sn.value; });
+    container.querySelector("#btn-em-grid-scale-apply")?.addEventListener("click", () => applyGridScale(sn?.value || sr?.value || 1));
   }
 
   // =========================================================
@@ -868,6 +947,20 @@ export class MapStudioController {
             )
             .join("")}
         </div>
+        ${
+          (state.saved_decorations || []).length
+            ? `<div style="margin-bottom:8px; padding-bottom:8px; border-bottom:1px solid var(--border);">
+                 <div class="field-label" style="margin-bottom:4px;">Saved Compendium Props (${(state.saved_decorations || []).length})</div>
+                 <div style="display:flex; gap:5px; flex-wrap:wrap;">
+                   ${(state.saved_decorations || [])
+                     .map(
+                       (sd) => `<button type="button" class="btn btn-xs" data-place-saved-dec="${esc(sd.id)}" title="Place ${esc(sd.name)} (scale ${sd.scale}×, rot ${sd.rotation}°)">+ ${esc(sd.name)}</button>`
+                     )
+                     .join("")}
+                 </div>
+               </div>`
+            : ""
+        }
         <div class="decor-palette-grid">
           ${filteredDecs
             .map(
@@ -1009,6 +1102,27 @@ export class MapStudioController {
       });
       btn.addEventListener("dragstart", (e) => {
         e.dataTransfer.setData("application/x-dnd-drag", JSON.stringify({ kind: "decoration", dec_kind: kind, name }));
+      });
+    });
+
+    container.querySelectorAll("[data-place-saved-dec]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sd = (this.ctx.getState()?.saved_decorations || []).find((x) => x.id === btn.dataset.placeSavedDec);
+        if (!sd) return;
+        const rect = mapCtrl.viewport.getBoundingClientRect();
+        const cx = Math.max(40, Math.min(map.width - 40, Math.round((rect.width / 2 - mapCtrl.panX) / mapCtrl.zoom)));
+        const cy = Math.max(40, Math.min(map.height - 40, Math.round((rect.height / 2 - mapCtrl.panY) / mapCtrl.zoom)));
+        this.ctx.sendAction("add_map_decoration", {
+          map_id: map.id,
+          kind: sd.kind,
+          label: sd.label || sd.name,
+          x: cx,
+          y: cy,
+          scale: Number(sd.scale || 1),
+          rotation: Number(sd.rotation || 0),
+          hidden: false,
+        });
+        this.ctx.showToast(`Placed saved prop "${sd.name}"!`, "success");
       });
     });
 

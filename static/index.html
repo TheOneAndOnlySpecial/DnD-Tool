@@ -180,6 +180,10 @@
           <svg class="ico" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
           <span class="rail-label">Encounter Builder</span>
         </button>
+        <button id="rail-btn-notepad" class="rail-btn" data-panel="notepad" data-tooltip="Notes &amp; Scratchpad" data-help="Open the Shared Party Notepad (editable by everyone at the table) and, for the DM, a private Scratchpad." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+          <span class="rail-label">Notes</span>
+        </button>
 
         <!-- DM-Only Creation & Control Suite -->
         <div class="rail-divider" id="rail-dm-divider"></div>
@@ -291,6 +295,9 @@
           <span id="top-map-name" class="topbar-meta"></span>
         </div>
         <div class="topbar-right">
+          <button id="btn-top-undo" class="btn btn-xs" type="button" disabled title="Undo (Ctrl+Z)" data-help="Undo the last DM map or token edit (Ctrl+Z).">↩ Undo</button>
+          <button id="btn-top-redo" class="btn btn-xs" type="button" disabled title="Redo (Ctrl+Y)" data-help="Redo the last undone DM edit (Ctrl+Y).">↪ Redo</button>
+          <button id="btn-top-cmd-palette" class="btn btn-xs" type="button" title="Quick Search (Ctrl+K)" data-help="Open the Quick Search / Command Palette (Ctrl+K) to jump to rooms, spawn monsters, or run actions.">⌕ Ctrl+K</button>
           <button id="btn-top-close-combat" class="btn btn-xs btn-danger-ghost hidden" type="button" data-help="Close the active Encounter Builder combat room, remove temporary monsters, and return everyone to the previous campaign map.">
             Close Combat
           </button>
@@ -362,6 +369,9 @@
         <!-- Scene & Handout Spotlight Overlay (Players & Pop-Out TV) -->
         <div id="spotlight-overlay" class="spotlight-overlay hidden" role="region" aria-label="Scene spotlight"></div>
 
+        <!-- Turn Alert / On Deck Banner -->
+        <div id="turn-alert-banner" class="turn-alert-banner hidden" role="status" aria-live="polite"></div>
+
         <!-- Edge-Docked Initiative Bar -->
         <div id="initiative-bar" class="floating-init-bar hidden"></div>
 
@@ -381,15 +391,56 @@
         <!-- Floating Fog / Zone Draw / Portal Draw Bar -->
         <div id="fog-subbar" class="floating-fog-bar hidden"></div>
 
-        <!-- Compact Edge Zoom Pill -->
+        <!-- Floating AoE Template Subbar -->
+        <div id="aoe-subbar" class="aoe-subbar hidden" role="toolbar" aria-label="Spell AoE template tools">
+          <button type="button" class="btn btn-xs btn-toggle" data-aoe-shape="circle">Circle</button>
+          <button type="button" class="btn btn-xs btn-toggle" data-aoe-shape="cone">Cone</button>
+          <button type="button" class="btn btn-xs btn-toggle" data-aoe-shape="cube">Cube</button>
+          <button type="button" class="btn btn-xs btn-toggle" data-aoe-shape="line">Line</button>
+          <select id="aoe-preset-ft" class="select select-sm" data-no-sticky="1" aria-label="AoE size in feet" style="padding:2px 6px; font-size:11.5px;">
+            <option value="0">Drag size</option>
+            <option value="10">10 ft</option>
+            <option value="15">15 ft</option>
+            <option value="20" selected>20 ft</option>
+            <option value="30">30 ft</option>
+            <option value="40">40 ft</option>
+            <option value="60">60 ft</option>
+          </select>
+          <input id="aoe-color-input" type="color" value="#f59e0b" title="AoE Color" aria-label="AoE template color" class="aoe-color-picker" />
+          <button type="button" id="btn-aoe-clear-all" class="btn btn-xs btn-danger-ghost">Clear All</button>
+          <button type="button" id="btn-aoe-done" class="btn btn-xs">Done</button>
+        </div>
+
+        <!-- Bookmarks Popover (DM) -->
+        <div id="map-bookmarks-popover" class="map-tool-popover hidden" role="dialog" aria-label="Camera Bookmarks"></div>
+
+        <!-- Zoom Sensitivity Popover -->
+        <div id="map-zoom-sens-popover" class="map-tool-popover hidden" role="dialog" aria-label="Zoom Sensitivity">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
+            <strong style="font-size:12px;">Zoom Sensitivity</strong>
+            <span id="pop-zoom-sens-val" class="mono" style="font-size:11.5px; color:var(--text-secondary);">1.00×</span>
+          </div>
+          <input id="pop-zoom-sens-slider" type="range" min="0.25" max="2.5" step="0.05" value="1" style="width:180px;" aria-label="Zoom sensitivity multiplier" />
+          <div style="font-size:10.5px; color:var(--text-muted); margin-top:4px;">Applies to mouse wheel, trackpad &amp; pinch zoom (saved locally).</div>
+        </div>
+
+        <!-- Compact Edge Zoom & Map Quick-Tool Pill -->
         <div class="floating-zoom-bar">
           <button id="btn-map-zoom-out" class="btn btn-ghost btn-xs btn-pill" type="button" aria-label="Zoom out" data-help="Zoom out on the battle map (scroll all the way out inside a Room to return to the Whole Map).">−</button>
-          <button id="btn-map-fit" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Center and fit the entire battle map neatly inside your screen.">Fit</button>
+          <button id="btn-map-fit" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Center and fit the entire battle map neatly inside your screen (F).">Fit</button>
           <button id="btn-map-zoom-in" class="btn btn-ghost btn-xs btn-pill" type="button" aria-label="Zoom in" data-help="Zoom in closer on the battle map (or scroll mouse wheel up).">+</button>
+          <span class="zoom-bar-sep"></span>
+          <button id="btn-map-focus-party" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Center the camera on all party tokens (P).">Party</button>
+          <button id="btn-map-bookmarks" class="btn btn-ghost btn-xs btn-pill hidden" type="button" aria-label="Camera Bookmarks" data-help="Save &amp; jump to camera bookmarks on this map (Alt+1..5).">★</button>
+          <button id="btn-map-ruler" class="btn btn-ghost btn-xs btn-pill btn-toggle" type="button" data-help="Toggle Distance Ruler to measure feet across the map (R).">Ruler</button>
+          <button id="btn-map-aoe" class="btn btn-ghost btn-xs btn-pill btn-toggle" type="button" data-help="Place Spell AoE Templates (Circle, Cone, Cube, Line) on the map.">AoE</button>
+          <button id="btn-map-selectbox" class="btn btn-ghost btn-xs btn-pill btn-toggle" type="button" data-help="Drag a marquee box to multi-select and group-move tokens (or Shift+Click tokens).">Box</button>
+          <button id="btn-map-lock-props" class="btn btn-ghost btn-xs btn-pill btn-toggle hidden" type="button" data-help="Lock decorations, chests &amp; markers so clicks pass through to tokens underneath (L).">Lock</button>
+          <button id="btn-map-zoom-sens" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Adjust wheel, trackpad &amp; pinch zoom sensitivity.">Sens</button>
         </div>
 
         <div id="map-hint-pill" class="map-hint-pill">
-          LMB: Move · RMB: Menu · Double-Click Room Box: Zoom In · Scroll Out: Whole Map
+          LMB: Move · Shift+Click: Multi-Select · RMB: Menu · Ctrl+K: Search · ?: Shortcuts
         </div>
 
         <!-- Bottom Quick Token Bar -->
@@ -415,6 +466,15 @@
 
   <!-- Native Modal Dialog (Top-Layer, Light-Dismiss, Focus Trapping) -->
   <dialog id="modal-root" class="modal-dialog" closedby="any" aria-labelledby="modal-title"></dialog>
+
+  <!-- Quick Search / Command Palette (Ctrl+K) -->
+  <dialog id="cmd-palette-dialog" class="cmd-palette-dialog" closedby="any" aria-label="Quick Search Command Palette">
+    <div class="cmd-palette-head">
+      <input id="cmd-palette-input" class="cmd-palette-input" type="search" placeholder="Search actions, rooms, players, or spawn SRD monsters..." autocomplete="off" spellcheck="false" />
+      <span class="cmd-palette-kbd mono">ESC</span>
+    </div>
+    <div id="cmd-palette-list" class="cmd-palette-list" role="listbox"></div>
+  </dialog>
 
   <!-- Toast Notifications -->
   <div id="toast-stack" class="toast-stack" role="status" aria-live="polite" aria-atomic="false"></div>

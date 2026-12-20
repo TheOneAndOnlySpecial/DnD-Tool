@@ -90,7 +90,7 @@ export class CharacterSheetController {
     if (sheetHidden) {
       container.innerHTML = `
         <div style="display:flex; align-items:center; gap:8px;">
-          <select id="sheet-player-select" class="select select-sm" style="flex:1;">${playerSwitcherOpts}</select>
+          <select id="sheet-player-select" class="select select-sm" data-model-bound="1" style="flex:1;">${playerSwitcherOpts}</select>
         </div>
         <div class="panel-card" style="text-align:center; padding:28px;">
           <h3>Sheet Private</h3>
@@ -433,7 +433,7 @@ export class CharacterSheetController {
     container.innerHTML = `
       <!-- Character Picker & Save Controls -->
       <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-        <select id="sheet-player-select" class="select select-sm" style="flex:1; min-width:150px;">${playerSwitcherOpts}</select>
+        <select id="sheet-player-select" class="select select-sm" data-model-bound="1" style="flex:1; min-width:150px;">${playerSwitcherOpts}</select>
         ${canEdit ? `<button id="btn-sheet-long-rest" class="btn btn-xs" type="button" title="Restore HP & Spell Slots">Long Rest</button>` : ""}
         <button id="btn-save-char-lib" class="btn btn-primary btn-xs" type="button">Save</button>
         <button id="btn-open-char-lib" class="btn btn-xs" type="button">Saved / Import</button>

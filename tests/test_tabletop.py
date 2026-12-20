@@ -2256,6 +2256,383 @@ class TabletopEndToEndTest(unittest.TestCase):
                 ws_p2.close()
             ws_dm.close()
 
+    def test_rl_v22_qol_suite(self):
+        """Verify v2.2 QoL suite: defaults, XL/XXL resize, duplicate/compendium, batch, undo/redo, conc, AoE, bookmarks, notepads, backups, rate limiter."""
+        # Verify frontend v2.2 asset & element contract
+        with urllib.request.urlopen(f"{BASE_URL}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+        for needle in (
+            'id="rail-btn-notepad"',
+            'id="btn-top-undo"',
+            'id="btn-top-redo"',
+            'id="btn-top-cmd-palette"',
+            'id="turn-alert-banner"',
+            'id="aoe-subbar"',
+            'id="map-bookmarks-popover"',
+            'id="map-zoom-sens-popover"',
+            'id="cmd-palette-dialog"',
+            'id="btn-map-focus-party"',
+            'id="btn-map-ruler"',
+            'id="btn-map-aoe"',
+            'id="btn-map-selectbox"',
+            'id="btn-map-lock-props"',
+            'id="btn-map-zoom-sens"',
+        ):
+            self.assertIn(needle, html)
+
+        for js_path in ("/static/js/notepad.js", "/static/js/command_palette.js"):
+            with urllib.request.urlopen(f"{BASE_URL}{js_path}", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        dm_token = dm_auth["token"]
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_token}", timeout=5)
+        ws_p1 = None
+        ws_p2 = None
+        ws_spam = None
+        try:
+            ws_recv_until(ws_dm, "state")
+            ws_call(ws_dm, "qol_reset", "reset_campaign", {})
+
+            _, p1_auth = http_json("POST", "/api/auth/player", {"name": "Alice", "character_name": "Aria"})
+            _, p2_auth = http_json("POST", "/api/auth/player", {"name": "Bob", "character_name": "Bram"})
+            p1_id, p1_tok = p1_auth["player_id"], p1_auth["token"]
+            p2_id, p2_tok = p2_auth["player_id"], p2_auth["token"]
+            ws_p1 = websocket.create_connection(f"{WS_URL}?role=player&player_id={p1_id}&token={p1_tok}", timeout=5)
+            ws_p2 = websocket.create_connection(f"{WS_URL}?role=player&player_id={p2_id}&token={p2_tok}", timeout=5)
+            st_p1_init = ws_recv_until(ws_p1, "state")["data"]
+            ws_recv_until(ws_p2, "state")
+
+            # 1. Default snap_to_grid is False on starter maps and newly created blank rooms
+            for m in st_p1_init["maps"]:
+                self.assertFalse(m.get("snap_to_grid", True))
+
+            ack_room, st_dm = ws_call(
+                ws_dm, "qol_new_room", "create_blank_room", {"name": "Grand Hall", "width": 1600, "height": 1000, "grid_size": 50}
+            )
+            self.assertTrue(ack_room["ok"])
+            room_id = ack_room["map"]["id"]
+            self.assertFalse(ack_room["map"]["snap_to_grid"])
+            ws_call(ws_dm, "qol_sel_room", "select_map", {"map_id": room_id})
+
+            # 2. Add token + resize to XL (4800x3200) & XXL (7680x4800) with proportional scale_objects & float grid_size/offset
+            ack_tok, _ = ws_call(
+                ws_dm,
+                "qol_add_gob",
+                "add_token",
+                {"map_id": room_id, "name": "Goblin", "faction": "enemy", "hp": 20, "max_hp": 20, "ac": 13, "x": 400, "y": 250},
+            )
+            self.assertTrue(ack_tok["ok"])
+            gob1_id = ack_tok["token"]["id"]
+
+            ack_xl, st_xl = ws_call(
+                ws_dm,
+                "qol_resize_xl",
+                "update_map",
+                {
+                    "map_id": room_id,
+                    "width": 4800,
+                    "height": 3200,
+                    "scale_objects": True,
+                    "grid_size": 37.5,
+                    "grid_offset_x": 12.25,
+                    "grid_offset_y": -8.5,
+                },
+            )
+            self.assertTrue(ack_xl["ok"])
+            rm_xl = next(m for m in st_xl["maps"] if m["id"] == room_id)
+            self.assertEqual((rm_xl["width"], rm_xl["height"]), (4800, 3200))
+            self.assertAlmostEqual(rm_xl["grid_size"], 37.5, places=2)
+            self.assertAlmostEqual(rm_xl["grid_offset_x"], 12.25, places=2)
+            self.assertAlmostEqual(rm_xl["grid_offset_y"], -8.5, places=2)
+            gob1_xl = next(t for t in st_xl["tokens"] if t["id"] == gob1_id)
+            self.assertAlmostEqual(gob1_xl["x"], 1200.0, delta=2.0)  # 400 * (4800/1600)
+            self.assertAlmostEqual(gob1_xl["y"], 800.0, delta=2.0)   # 250 * (3200/1000)
+
+            ack_xxl, st_xxl = ws_call(
+                ws_dm, "qol_resize_xxl", "update_map", {"map_id": room_id, "width": 7680, "height": 4800, "grid_size": 8.0}
+            )
+            self.assertTrue(ack_xxl["ok"])
+            rm_xxl = next(m for m in st_xxl["maps"] if m["id"] == room_id)
+            self.assertEqual((rm_xxl["width"], rm_xxl["height"]), (7680, 4800))
+            self.assertAlmostEqual(rm_xxl["grid_size"], 8.0, places=2)
+
+            # 3. Duplicate token adjacent + auto-numbering + ring_color, plus chest/decoration/marker duplicates
+            ack_dup, _ = ws_call(ws_dm, "qol_dup_gob", "duplicate_token", {"token_id": gob1_id})
+            self.assertTrue(ack_dup["ok"])
+            gob2 = ack_dup["token"]
+            gob2_id = gob2["id"]
+            self.assertIn("2", gob2["name"])
+            self.assertTrue(bool(gob2.get("ring_color")))
+            self.assertNotEqual((gob2["x"], gob2["y"]), (gob1_xl["x"], gob1_xl["y"]))
+
+            ack_ch, _ = ws_call(
+                ws_dm,
+                "qol_add_ch",
+                "add_chest",
+                {
+                    "map_id": room_id,
+                    "name": "Vault Chest",
+                    "x": 500,
+                    "y": 500,
+                    "items": [{"name": "Sunblade Relic", "qty": 1, "item_type": "weapon", "damage": "1d8"}],
+                },
+            )
+            self.assertTrue(ack_ch["ok"])
+            ch_id = ack_ch["chest"]["id"]
+            ack_dup_ch, _ = ws_call(ws_dm, "qol_dup_ch", "duplicate_chest", {"chest_id": ch_id})
+            self.assertTrue(ack_dup_ch["ok"])
+            self.assertNotEqual(ack_dup_ch["chest"]["id"], ch_id)
+
+            ack_dec, _ = ws_call(
+                ws_dm, "qol_add_dec", "add_map_decoration", {"map_id": room_id, "kind": "brazier", "label": "Iron Brazier", "x": 600, "y": 400}
+            )
+            self.assertTrue(ack_dec["ok"])
+            dec_id = ack_dec["decoration"]["id"]
+            ack_dup_dec, _ = ws_call(ws_dm, "qol_dup_dec", "duplicate_map_decoration", {"map_id": room_id, "decoration_id": dec_id})
+            self.assertTrue(ack_dup_dec["ok"])
+            self.assertNotEqual(ack_dup_dec["decoration"]["id"], dec_id)
+
+            ack_mk, _ = ws_call(
+                ws_dm, "qol_add_mk", "add_map_marker", {"map_id": room_id, "label": "Secret Lever", "x": 700, "y": 400}
+            )
+            self.assertTrue(ack_mk["ok"])
+            mk_id = ack_mk["marker"]["id"]
+            ack_dup_mk, _ = ws_call(ws_dm, "qol_dup_mk", "duplicate_map_marker", {"map_id": room_id, "marker_id": mk_id})
+            self.assertTrue(ack_dup_mk["ok"])
+            self.assertNotEqual(ack_dup_mk["marker"]["id"], mk_id)
+
+            # 4. Save map entities to compendium (token, chest, decoration)
+            ack_st, st_after_save = ws_call(
+                ws_dm, "qol_save_tok", "save_map_entity_to_compendium", {"entity_type": "token", "entity_id": gob2_id}
+            )
+            self.assertTrue(ack_st["ok"])
+            self.assertTrue(any(t["name"] == "Goblin" for t in st_after_save["enemy_templates"]))
+
+            ack_sc, st_after_save = ws_call(
+                ws_dm, "qol_save_ch", "save_map_entity_to_compendium", {"entity_type": "chest", "entity_id": ch_id}
+            )
+            self.assertTrue(ack_sc["ok"])
+            self.assertTrue(any(i["name"] == "Sunblade Relic" for i in st_after_save["item_templates"]))
+
+            ack_sd, st_after_save = ws_call(
+                ws_dm, "qol_save_dec", "save_map_entity_to_compendium", {"entity_type": "decoration", "entity_id": dec_id, "map_id": room_id}
+            )
+            self.assertTrue(ack_sd["ok"])
+            self.assertTrue(any(d["name"] == "Iron Brazier" for d in st_after_save["saved_decorations"]))
+
+            # 5. Multi-select batch operations
+            ack_bm, st_bm = ws_call(
+                ws_dm,
+                "qol_batch_mv",
+                "batch_move_tokens",
+                {"moves": [{"token_id": gob1_id, "x": 900, "y": 900}, {"token_id": gob2_id, "x": 980, "y": 900}]},
+            )
+            self.assertTrue(ack_bm["ok"])
+            g1_mv = next(t for t in st_bm["tokens"] if t["id"] == gob1_id)
+            self.assertAlmostEqual(g1_mv["x"], 900.0, delta=1.0)
+
+            ack_bu, st_bu = ws_call(
+                ws_dm, "qol_batch_upd", "batch_update_tokens", {"token_ids": [gob1_id, gob2_id], "patch": {"hidden": True}}
+            )
+            self.assertTrue(ack_bu["ok"])
+            self.assertTrue(all(t["hidden"] for t in st_bu["tokens"] if t["id"] in (gob1_id, gob2_id)))
+
+            ack_bd, st_bd = ws_call(ws_dm, "qol_batch_dup", "batch_duplicate_tokens", {"token_ids": [gob1_id, gob2_id]})
+            self.assertTrue(ack_bd["ok"])
+            new_ids = [t["id"] for t in ack_bd["tokens"]]
+            self.assertEqual(len(new_ids), 2)
+
+            ack_bdel, st_bdel = ws_call(ws_dm, "qol_batch_del", "batch_delete_tokens", {"token_ids": new_ids})
+            self.assertTrue(ack_bdel["ok"])
+            self.assertFalse(any(t["id"] in new_ids for t in st_bdel["tokens"]))
+
+            # 6. Undo / Redo reverts and reapplies batch_delete_tokens
+            self.assertGreater(st_bdel.get("undo_count", 0), 0)
+            ack_undo, st_undo = ws_call(ws_dm, "qol_undo", "undo_action", {})
+            self.assertTrue(ack_undo["ok"])
+            self.assertTrue(any(t["id"] in new_ids for t in st_undo["tokens"]))
+            self.assertGreater(st_undo.get("redo_count", 0), 0)
+
+            ack_redo, st_redo = ws_call(ws_dm, "qol_redo", "redo_action", {})
+            self.assertTrue(ack_redo["ok"])
+            self.assertFalse(any(t["id"] in new_ids for t in st_redo["tokens"]))
+
+            # 7. Concentration DC reminder on update_token & quick_hp (+ Dead toggle)
+            ack_conc, _ = ws_call(
+                ws_dm, "qol_set_conc", "update_token", {"token_id": gob1_id, "toggle_condition": "Concentrating"}
+            )
+            self.assertTrue(ack_conc["ok"])
+            ack_dmg, _ = ws_call(ws_dm, "qol_dmg_conc", "update_token", {"token_id": gob1_id, "hp": 6})
+            self.assertTrue(ack_dmg["ok"])
+            self.assertIn("concentration_dc", ack_dmg)
+            self.assertEqual(ack_dmg["concentration_dc"], 10)
+
+            ack_dead, st_dead = ws_call(ws_dm, "qol_set_dead", "update_token", {"token_id": gob1_id, "toggle_condition": "Dead"})
+            self.assertTrue(ack_dead["ok"])
+            g1_d = next(t for t in st_dead["tokens"] if t["id"] == gob1_id)
+            self.assertIn("Dead", g1_d.get("conditions", []))
+
+            p1_sheet = next(p for p in st_dead["players"] if p["id"] == p1_id)["sheet"]
+            p1_sheet_upd = dict(p1_sheet, conditions=["Concentrating"], hp=20, max_hp=20)
+            ack_p1c, _ = ws_call(ws_p1, "qol_p1_conc", "update_sheet", {"player_id": p1_id, "sheet": p1_sheet_upd})
+            self.assertTrue(ack_p1c["ok"])
+            ack_qhp, _ = ws_call(ws_dm, "qol_qhp_conc", "quick_hp", {"player_id": p1_id, "mode": "damage", "amount": 10})
+            self.assertTrue(ack_qhp["ok"])
+            self.assertIn("concentration_dc", ack_qhp)
+
+            # 8. Initiative Turn Alert & On Deck targeted player toasts
+            ws_call(ws_dm, "qol_init_on", "initiative_toggle", {"enabled": True})
+            ws_call(ws_dm, "qol_init_p1", "initiative_submit", {"name": "Aria", "player_id": p1_id, "faction": "player", "source": "physical", "value": 20})
+            ws_call(ws_dm, "qol_init_p2", "initiative_submit", {"name": "Bram", "player_id": p2_id, "faction": "player", "source": "physical", "value": 15})
+            ws_p2.settimeout(1.0)
+            ws_p1.settimeout(1.0)
+            # Drain buffered messages
+            for sock in (ws_p1, ws_p2):
+                while True:
+                    try:
+                        sock.recv()
+                    except Exception:
+                        break
+            ack_next, _ = ws_call(ws_dm, "qol_init_next", "initiative_next", {})
+            self.assertTrue(ack_next["ok"])
+            p2_toasts = []
+            p1_toasts = []
+            for _ in range(8):
+                try:
+                    m = json.loads(ws_p2.recv())
+                    if m.get("type") == "toast":
+                        p2_toasts.append(m.get("message", ""))
+                except Exception:
+                    break
+            for _ in range(8):
+                try:
+                    m = json.loads(ws_p1.recv())
+                    if m.get("type") == "toast":
+                        p1_toasts.append(m.get("message", ""))
+                except Exception:
+                    break
+            ws_p1.settimeout(5.0)
+            ws_p2.settimeout(5.0)
+            self.assertTrue(any("turn" in t.lower() for t in p2_toasts), f"Expected turn toast for P2, got {p2_toasts}")
+            self.assertTrue(any("on deck" in t.lower() or "next" in t.lower() for t in p1_toasts), f"Expected on-deck toast for P1, got {p1_toasts}")
+
+            # 9. DM map_ping recenter=True allowed; Player recenter=True stripped to False
+            ws_p1.send(json.dumps({"id": "qol_dm_ping_sub", "action": "noop_ignore"}))
+            ws_call(ws_dm, "qol_dm_ping", "map_ping", {"map_id": room_id, "x": 321, "y": 654, "recenter": True})
+            dm_ping_msg = ws_recv_until(ws_p1, "map_ping")
+            self.assertTrue(dm_ping_msg.get("recenter"))
+
+            ws_call(ws_p2, "qol_p2_ping", "map_ping", {"map_id": room_id, "x": 111, "y": 222, "recenter": True})
+            p2_ping_msg = ws_recv_until(ws_p1, "map_ping")
+            self.assertFalse(p2_ping_msg.get("recenter"))
+
+            # 10. AoE templates & Camera Bookmarks
+            ack_aoe, st_aoe = ws_call(
+                ws_dm,
+                "qol_aoe_add",
+                "add_aoe_template",
+                {"map_id": room_id, "shape": "circle", "x": 1000, "y": 1000, "radius_ft": 20, "color": "#f59e0b", "label": "Fireball"},
+            )
+            self.assertTrue(ack_aoe["ok"])
+            aoe_id = ack_aoe["template"]["id"]
+            self.assertTrue(any(a["id"] == aoe_id for a in st_aoe["aoe_templates"]))
+            ack_aoe_del, st_aoe_del = ws_call(ws_dm, "qol_aoe_del", "delete_aoe_template", {"template_id": aoe_id})
+            self.assertTrue(ack_aoe_del["ok"])
+            self.assertFalse(any(a["id"] == aoe_id for a in st_aoe_del["aoe_templates"]))
+            ws_call(ws_dm, "qol_aoe_add2", "add_aoe_template", {"map_id": room_id, "shape": "cone", "x": 900, "y": 900, "radius_ft": 15})
+            ack_aoe_clr, st_aoe_clr = ws_call(ws_dm, "qol_aoe_clr", "clear_aoe_templates", {"map_id": room_id})
+            self.assertTrue(ack_aoe_clr["ok"])
+            self.assertEqual([a for a in st_aoe_clr["aoe_templates"] if a["map_id"] == room_id], [])
+
+            ack_bm, st_bm2 = ws_call(
+                ws_dm, "qol_bm_add", "add_camera_bookmark", {"map_id": room_id, "name": "Boss Gate", "x": 2400, "y": 1600, "zoom": 1.25}
+            )
+            self.assertTrue(ack_bm["ok"])
+            bm_id = ack_bm["bookmark"]["id"]
+            rm_bm = next(m for m in st_bm2["maps"] if m["id"] == room_id)
+            self.assertTrue(any(b["id"] == bm_id for b in rm_bm["camera_bookmarks"]))
+            ack_bm_del, st_bm_del = ws_call(ws_dm, "qol_bm_del", "delete_camera_bookmark", {"map_id": room_id, "bookmark_id": bm_id})
+            self.assertTrue(ack_bm_del["ok"])
+            rm_bm_del = next(m for m in st_bm_del["maps"] if m["id"] == room_id)
+            self.assertFalse(any(b["id"] == bm_id for b in rm_bm_del["camera_bookmarks"]))
+
+            def latest_state(sock):
+                sock.settimeout(0.6)
+                last = None
+                while True:
+                    try:
+                        m = json.loads(sock.recv())
+                        if m.get("type") == "state":
+                            last = m["data"]
+                    except Exception:
+                        break
+                sock.settimeout(5.0)
+                return last
+
+            # 11. Private DM Scratchpad (hidden from players!) & Shared Party Notepad (editable by players!)
+            ack_sp, st_sp = ws_call(ws_dm, "qol_dm_sp", "update_dm_scratchpad", {"content": "Secret twist: the butler did it!"})
+            self.assertTrue(ack_sp["ok"])
+            self.assertEqual(st_sp["dm_scratchpad"]["content"], "Secret twist: the butler did it!")
+            # Verify player state strictly strips dm_scratchpad & backups
+            st_p1_chk = latest_state(ws_p1)
+            self.assertIsNotNone(st_p1_chk)
+            self.assertNotIn("dm_scratchpad", st_p1_chk)
+            self.assertNotIn("backups", st_p1_chk)
+            self.assertFalse(ws_call(ws_p1, "qol_p1_sp_deny", "update_dm_scratchpad", {"content": "hack"})[0]["ok"])
+
+            ack_pn, _ = ws_call(ws_p1, "qol_p1_pn", "update_party_notepad", {"content": "Clue: Dragon fears lightning."})
+            self.assertTrue(ack_pn["ok"])
+            st_dm_pn = latest_state(ws_dm)
+            st_p2_pn = latest_state(ws_p2)
+            self.assertEqual(st_dm_pn["party_notepad"]["content"], "Clue: Dragon fears lightning.")
+            self.assertEqual(st_p2_pn["party_notepad"]["content"], "Clue: Dragon fears lightning.")
+
+            # 12. Rolling Auto-Backups: create, list, reject path traversal, and restore
+            ack_bk, st_bk = ws_call(ws_dm, "qol_bk_now", "create_backup_now", {"reason": "qa"})
+            self.assertTrue(ack_bk["ok"])
+            snap_name = ack_bk["backup"]["filename"]
+            ack_list, _ = ws_call(ws_dm, "qol_bk_list", "list_backups", {})
+            self.assertTrue(ack_list["ok"])
+            self.assertTrue(any(b["filename"] == snap_name for b in ack_list["backups"]))
+            # Reject path traversal
+            self.assertFalse(ws_call(ws_dm, "qol_bk_trav", "restore_backup", {"filename": "../campaign.db"})[0]["ok"])
+            # Mutate notepad then restore snapshot
+            ws_call(ws_dm, "qol_pn_mut", "update_party_notepad", {"content": "OVERWRITTEN"})
+            ack_rst, st_rst = ws_call(ws_dm, "qol_bk_rst", "restore_backup", {"filename": snap_name})
+            self.assertTrue(ack_rst["ok"])
+            self.assertEqual(st_rst["party_notepad"]["content"], "Clue: Dragon fears lightning.")
+
+            # 13. Rate limiter throttles heavy-action burst spam from a dedicated player socket
+            _, spam_auth = http_json("POST", "/api/auth/player", {"name": "Spammer", "character_name": "Spam"})
+            ws_spam = websocket.create_connection(
+                f"{WS_URL}?role=player&player_id={spam_auth['player_id']}&token={spam_auth['token']}", timeout=5
+            )
+            ws_recv_until(ws_spam, "state")
+            throttled = False
+            for i in range(25):
+                ws_spam.send(json.dumps({"id": f"sp_{i}", "action": "map_ping", "payload": {"map_id": room_id, "x": i, "y": i}}))
+            ws_spam.settimeout(1.5)
+            for _ in range(80):
+                try:
+                    msg = json.loads(ws_spam.recv())
+                    if msg.get("type") == "ack" and not msg.get("ok"):
+                        err = str(msg.get("error") or "").lower()
+                        if "slow down" in err or "rate" in err or "too many" in err:
+                            throttled = True
+                            break
+                except Exception:
+                    break
+            self.assertTrue(throttled, "Expected WS heavy-action rate limiter to throttle burst map_ping spam")
+        finally:
+            if ws_spam:
+                ws_spam.close()
+            if ws_p1:
+                ws_p1.close()
+            if ws_p2:
+                ws_p2.close()
+            ws_dm.close()
+
 
 if __name__ == "__main__":
     unittest.main()

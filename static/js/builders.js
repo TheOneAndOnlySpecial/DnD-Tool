@@ -142,8 +142,14 @@ export class BuildersController {
           <div class="setting-row"><span>Snap Tokens to Grid</span><label class="switch"><input id="mb-snap-on" type="checkbox" ${activeMap.snap_to_grid ? "checked" : ""} /></label></div>
           <div class="setting-row"><span>Freehand Fog of War Brush</span><label class="switch"><input id="mb-fog-on" type="checkbox" ${activeMap.fog_enabled ? "checked" : ""} /></label></div>
           <div class="form-row" style="margin-top:8px;">
-            <div><label class="field-label">Grid Size</label><input id="mb-grid-sz" class="input input-sm mono" type="number" min="20" max="240" value="${activeMap.grid_size}" style="width:100%" /></div>
+            <div><label class="field-label">Grid Size (px)</label><input id="mb-grid-sz" class="input input-sm mono" type="number" min="8" max="512" step="0.5" value="${activeMap.grid_size}" style="width:100%" /></div>
             <div><label class="field-label">Grid Opacity</label><input id="mb-grid-op" class="input input-sm mono" type="number" step="0.05" min="0.05" max="0.9" value="${activeMap.grid_opacity}" style="width:100%" /></div>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; align-items:center;">
+            <button id="btn-mb-grid-align" class="btn btn-xs btn-toggle ${this.ctx.mapCtrl?.gridAlignMode ? "active" : ""}" type="button">Align to Pre-Drawn Grid (1 Sq)</button>
+          </div>
+          <div style="display:flex; gap:4px; flex-wrap:wrap; margin-top:6px;">
+            ${[0.125, 0.25, 0.5, 1, 2, 4, 8].map((f) => `<button type="button" class="btn btn-xs" data-mb-grid-scale="${f}">${f}×</button>`).join("")}
           </div>
         </div>
       `
@@ -189,8 +195,20 @@ export class BuildersController {
         this.ctx.mapCtrl.setFogTool(e.target.checked ? "reveal" : "off");
         this.ctx.sendAction("update_map", { map_id: activeMap.id, fog_enabled: e.target.checked });
       });
-      container.querySelector("#mb-grid-sz")?.addEventListener("change", (e) => this.ctx.sendAction("update_map", { map_id: activeMap.id, grid_size: Math.max(20, Math.min(240, Number(e.target.value) || 64)) }));
+      container.querySelector("#mb-grid-sz")?.addEventListener("change", (e) => this.ctx.sendAction("update_map", { map_id: activeMap.id, grid_size: Math.max(8, Math.min(512, Number(e.target.value) || 64)) }));
       container.querySelector("#mb-grid-op")?.addEventListener("change", (e) => this.ctx.sendAction("update_map", { map_id: activeMap.id, grid_opacity: Math.max(0.05, Math.min(0.9, Number(e.target.value) || 0.22)) }));
+      container.querySelector("#btn-mb-grid-align")?.addEventListener("click", () => {
+        this.ctx.mapCtrl?.setGridAlignMode(!this.ctx.mapCtrl.gridAlignMode);
+        this.renderMapBuilder(container);
+      });
+      container.querySelectorAll("[data-mb-grid-scale]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const factor = Number(btn.dataset.mbGridScale || 1);
+          const next = Math.max(8, Math.min(512, Math.round(Number(activeMap.grid_size || 64) * factor * 100) / 100));
+          this.ctx.sendAction("update_map", { map_id: activeMap.id, grid_size: next });
+          this.ctx.showToast(`Grid scaled by ${factor}× → ${next}px.`, "info");
+        });
+      });
     }
 
     container.querySelectorAll("[data-mb-select]").forEach((b) => b.addEventListener("click", () => this.ctx.sendAction("select_map", { map_id: b.dataset.mbSelect })));
