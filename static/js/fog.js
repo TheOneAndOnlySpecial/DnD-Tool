@@ -356,11 +356,13 @@ export class FogStudioController {
       if (lbl) lbl.textContent = `${pct}%`;
       mapCtrl.localFogTextureOverride = pct / 100;
       mapCtrl._lastFogBaseSig = "";
+      mapCtrl.requestRender?.();
     });
     container.querySelector("#fp-tex-range")?.addEventListener("change", (e) => {
       const val = Math.round(Number(e.target.value)) / 100;
       mapCtrl.localFogTextureOverride = null;
       this.ctx.sendAction("update_map", { map_id: map.id, fog_texture_opacity: val });
+      mapCtrl.requestRender?.();
     });
 
     container.querySelector("#fp-dmop-range")?.addEventListener("input", (e) => {
@@ -368,6 +370,7 @@ export class FogStudioController {
       mapCtrl.dmFogOpacity = pct / 100;
       const lbl = container.querySelector("#fp-dmop-val");
       if (lbl) lbl.textContent = `${pct}%`;
+      mapCtrl.requestRender?.();
     });
   }
 

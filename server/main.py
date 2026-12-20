@@ -1029,19 +1029,15 @@ async def websocket_endpoint(
     await ws.accept()
     await manager.register_connection(conn)
 
-    # Per-connection anti-flood limiter (75 actions per 5 seconds)
+    # Per-connection anti-flood limiters (regular actions vs lightweight live pointer stream)
     ws_limiter = SlidingWindowLimiter(max_hits=75, window_sec=5.0)
+    pointer_limiter = SlidingWindowLimiter(max_hits=180, window_sec=5.0)
 
     try:
         while True:
             raw = await ws.receive_text()
             if len(raw.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
                 await ws.send_json({"type": "ack", "ok": False, "error": "Message exceeds maximum allowed size."})
-                continue
-
-            allowed, _ = ws_limiter.check_and_record("ws")
-            if not allowed:
-                await ws.send_json({"type": "ack", "ok": False, "error": "Too many rapid actions — slow down slightly."})
                 continue
 
             try:
@@ -1060,6 +1056,20 @@ async def websocket_endpoint(
 
             if action == "ping":
                 await ws.send_json({"type": "pong", "id": msg_id})
+                continue
+
+            if action == "player_pointer":
+                allowed, _ = pointer_limiter.check_and_record("ptr")
+                if not allowed:
+                    continue
+                result = await manager.dispatch(conn=conn, action=action, payload=payload)
+                if msg_id is not None:
+                    await ws.send_json({"type": "ack", "id": msg_id, **result})
+                continue
+
+            allowed, _ = ws_limiter.check_and_record("ws")
+            if not allowed:
+                await ws.send_json({"type": "ack", "ok": False, "error": "Too many rapid actions — slow down slightly."})
                 continue
 
             result = await manager.dispatch(conn=conn, action=action, payload=payload)

@@ -19,6 +19,11 @@ If the DM's laptop has **nothing installed except Windows** (no Python, no pip, 
 
 *(Even if you skip straight to `Start_DnD_Tabletop.bat`, it will automatically run `Setup_Windows.bat` for you on the first launch.)*
 
+### Upgrading from an Older DnD-Tool Version? (Fast & Offline!)
+If you already set up an earlier version of DnD-Tool in another folder, you do **not** need to reinstall Python packages or re-upload your maps:
+- **Windows**: Double-click **`Upgrade_From_Previous.bat`** and pick your old DnD-Tool folder! It safely backs up and copies your SQLite campaign database (`data/campaign.db`), saved characters, and `data/maps/*` images, and either copies your previous `.venv` packages into the new folder (offline, ~2 seconds) or connects directly to your previous `.venv`.
+- **macOS / Linux**: Run `./upgrade.sh /path/to/old/DnD-Tool` (or `python3 upgrade.py --from /path/to/old/DnD-Tool`).
+
 ---
 
 ## 2. Launching on Windows, macOS, or Linux

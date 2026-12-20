@@ -65,8 +65,21 @@ export class BattleMapController {
     this._noGoHatchTile = this._buildNoGoHatchPattern();
     this._lastNoGoSig = "";
     this._noGoBumpFlashTs = 0;
-    this._fogNoiseTile = this._buildProceduralFogTexture();
+    this._fogNoiseTile = null; // Built lazily only when Fog texture is drawn (skipped in Low Detail Mode)
     this._fogPatternCache = { key: "", canvas: null };
+
+    // On-demand render scheduler & Low Detail Mode state (0% idle CPU/GPU!)
+    this.lowDetail = Boolean(ctx?.getLowDetail?.());
+    this._viewWidth = 900;
+    this._viewHeight = 600;
+    this._rafId = null;
+    this._idleAnimTimer = null;
+
+    // Live Pointer Mode state (ephemeral real-time cursor beacons)
+    this.remotePointers = new Map(); // id -> { id, map_id, x, y, drawX, drawY, label, color, updatedAt, active, pulses }
+    this._lastPointerSendTs = 0;
+    this._lastPointerSent = null;
+    this._pointerTouchActive = false;
 
     // Interaction state
     this.selectedTokenId = null;
@@ -164,6 +177,12 @@ export class BattleMapController {
     if (!pill) return;
     if (this.isMasterControlLockedForViewer()) {
       pill.textContent = "DM Master Control Active · Viewing Mirrored DM Screen (Controls Locked)";
+      return;
+    }
+    if (this.isPointerModeForViewer()) {
+      pill.textContent = this._isTouchMode
+        ? "Pointer Mode · Drag 1 Finger or Tap to Point · Pinch with 2 Fingers to Zoom"
+        : "Pointer Mode · Move Cursor or Click to Point · Right-Drag to Pan · Scroll to Zoom";
       return;
     }
     if (this._isTouchMode) {
@@ -264,8 +283,12 @@ export class BattleMapController {
   }
 
   _getFogFillStyle(ctx, textureOpacity = 0.65) {
+    if (this.lowDetail) return "#343740";
     const tex = Math.max(0, Math.min(1, Number(textureOpacity ?? 0.65)));
-    if (tex <= 0.02 || !this._fogNoiseTile) return "#343740";
+    if (tex <= 0.02) return "#343740";
+    if (!this._fogNoiseTile) {
+      this._fogNoiseTile = this._buildProceduralFogTexture();
+    }
     const key = String(Math.round(tex * 50));
     if (this._fogPatternCache.key !== key || !this._fogPatternCache.canvas) {
       const c = document.createElement("canvas");
@@ -284,12 +307,24 @@ export class BattleMapController {
 
   _bindEvents() {
     window.addEventListener("resize", () => this.resizeCanvas());
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) this.requestRender();
+    });
     this.resizeCanvas();
 
     this.canvas.addEventListener("pointerdown", (e) => this._onPointerDown(e));
     window.addEventListener("pointermove", (e) => this._onPointerMove(e));
     window.addEventListener("pointerup", (e) => this._onPointerUp(e));
     window.addEventListener("pointercancel", (e) => this._onPointerCancel(e));
+    this.canvas.addEventListener("pointerleave", () => {
+      if (this.isPointerModeForViewer()) {
+        this._emitPointer(null, { active: false, pulse: false, force: true });
+      }
+      if (this.hoverWorld) {
+        this.hoverWorld = null;
+        this.requestRender();
+      }
+    });
     this.canvas.addEventListener("wheel", (e) => this._onWheel(e), { passive: false });
     this.canvas.addEventListener("dblclick", (e) => this._onDblClick(e));
     this.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
@@ -424,6 +459,7 @@ export class BattleMapController {
       if (this.isMasterControlLockedForViewer()) return;
       this.zoom = Math.min(3.5, this.zoom * 1.18);
       this._maybeBroadcastDMViewport(true);
+      this.requestRender();
     });
     document.getElementById("btn-map-zoom-out")?.addEventListener("click", () => {
       if (this.isMasterControlLockedForViewer()) return;
@@ -434,25 +470,43 @@ export class BattleMapController {
       }
       this.zoom = next;
       this._maybeBroadcastDMViewport(true);
+      this.requestRender();
     });
     document.getElementById("btn-map-fit")?.addEventListener("click", () => {
       if (this.isMasterControlLockedForViewer()) return;
       this.fitToScreen();
       this._maybeBroadcastDMViewport(true);
+      this.requestRender();
     });
   }
 
   resizeCanvas() {
     if (!this.viewport) return;
     const rect = this.viewport.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
+    this._viewWidth = rect.width;
+    this._viewHeight = rect.height;
+    const rawDpr = window.devicePixelRatio || 1;
+    const dpr = this.lowDetail ? 1 : Math.min(rawDpr, 2);
     this.canvas.width = Math.max(1, Math.floor(rect.width * dpr));
     this.canvas.height = Math.max(1, Math.floor(rect.height * dpr));
     this.g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.requestRender();
+  }
+
+  setLowDetail(enabled) {
+    const next = Boolean(enabled);
+    if (this.lowDetail === next) return;
+    this.lowDetail = next;
+    this._lastFogBaseSig = "";
+    this._lastFogCanvasSig = "";
+    this._fogPatternCache = null;
+    this.resizeCanvas();
+    this.requestRender();
   }
 
   addPing(ping) {
     this.pings.push({ ...ping, startTs: performance.now() });
+    this.requestRender();
   }
 
   getServerActiveMap() {
@@ -524,6 +578,113 @@ export class BattleMapController {
     return Boolean(state && state.viewer?.role !== "dm" && state.settings?.master_control_active);
   }
 
+  isPointerModeForViewer() {
+    const state = this.ctx.getState();
+    return Boolean(
+      state &&
+      state.viewer?.role !== "dm" &&
+      state.settings?.pointer_mode_active &&
+      !this.isMasterControlLockedForViewer()
+    );
+  }
+
+  updateRemotePointer(ptr) {
+    if (!ptr || !ptr.id) return;
+    const now = performance.now();
+    if (ptr.active === false) {
+      const existing = this.remotePointers.get(ptr.id);
+      if (existing) {
+        existing.active = false;
+        existing.lastUpdateTs = now;
+        // Keep briefly only if a click pulse ring is still animating
+        if (!existing.pulses || existing.pulses.length === 0) {
+          this.remotePointers.delete(ptr.id);
+        }
+      }
+      this.requestRender();
+      return;
+    }
+
+    const x = Number(ptr.x || 0);
+    const y = Number(ptr.y || 0);
+    const prev = this.remotePointers.get(ptr.id);
+    const pulses = prev?.pulses ? prev.pulses.filter((p) => now - p.startTs < 850) : [];
+    if (ptr.pulse) {
+      // Avoid double-adding pulse when server echoes our own local click
+      const lastPulse = pulses[pulses.length - 1];
+      if (!lastPulse || now - lastPulse.startTs > 90) {
+        pulses.push({ startTs: now });
+      }
+    }
+    this.remotePointers.set(ptr.id, {
+      id: ptr.id,
+      map_id: ptr.map_id,
+      x,
+      y,
+      drawX: prev ? prev.drawX : x,
+      drawY: prev ? prev.drawY : y,
+      label: ptr.label || prev?.label || "Player",
+      color: ptr.color || prev?.color || "#3b82f6",
+      active: true,
+      lastUpdateTs: now,
+      pulses,
+    });
+    this.requestRender();
+  }
+
+  clearRemotePointers() {
+    if (this.remotePointers.size === 0) return;
+    this.remotePointers.clear();
+    this.requestRender();
+  }
+
+  _emitPointer(world, { active = true, pulse = false, force = false } = {}) {
+    const state = this.ctx.getState();
+    const map = this.getActiveMap();
+    if (!state || !map) return;
+
+    const now = performance.now();
+    const minInterval = this.lowDetail ? 85 : 45;
+    const x = Math.max(0, Math.min(map.width, Math.round(Number(world?.x || 0) * 10) / 10));
+    const y = Math.max(0, Math.min(map.height, Math.round(Number(world?.y || 0) * 10) / 10));
+
+    if (!force && !pulse && active) {
+      if (now - this._lastPointerSendTs < minInterval) return;
+      const prev = this._lastPointerSent;
+      if (prev && prev.active && prev.map_id === map.id && Math.hypot(prev.x - x, prev.y - y) < 2.5) {
+        return;
+      }
+    }
+
+    this._lastPointerSendTs = now;
+    this._lastPointerSent = { map_id: map.id, x, y, active };
+
+    // Local 0ms echo for instant visual feedback on the pointing player's screen
+    const viewer = state.viewer || {};
+    const myPlayer = (state.players || []).find((p) => p.id === viewer.player_id);
+    const localId = viewer.player_id || (viewer.role === "dm" ? "dm" : "player");
+    const localLabel = myPlayer ? (myPlayer.sheet?.character_name || myPlayer.name) : (viewer.role === "dm" ? "DM" : "Player");
+    const localColor = myPlayer?.color || (viewer.role === "dm" ? "#f59e0b" : "#3b82f6");
+    this.updateRemotePointer({
+      id: localId,
+      map_id: map.id,
+      x,
+      y,
+      label: localLabel,
+      color: localColor,
+      active,
+      pulse,
+    });
+
+    this.ctx.sendPointer?.({
+      map_id: map.id,
+      x,
+      y,
+      active,
+      pulse,
+    });
+  }
+
   applyMirroredViewport(vp) {
     if (!vp || !this.isMasterControlLockedForViewer()) return;
     this._mirrorTarget = {
@@ -543,6 +704,7 @@ export class BattleMapController {
         this.renderNavBreadcrumb();
       }
     }
+    this.requestRender();
   }
 
   _maybeBroadcastDMViewport(force = false) {
@@ -553,10 +715,11 @@ export class BattleMapController {
     const now = performance.now();
     if (!force && now - this._lastBroadcastVpTs < 65) return;
 
-    const rect = this.viewport.getBoundingClientRect();
-    if (rect.width < 10 || rect.height < 10) return;
-    const cx = Math.round(((rect.width / 2) - this.panX) / this.zoom);
-    const cy = Math.round(((rect.height / 2) - this.panY) / this.zoom);
+    const vw = this._viewWidth > 10 ? this._viewWidth : this.viewport.getBoundingClientRect().width;
+    const vh = this._viewHeight > 10 ? this._viewHeight : this.viewport.getBoundingClientRect().height;
+    if (vw < 10 || vh < 10) return;
+    const cx = Math.round(((vw / 2) - this.panX) / this.zoom);
+    const cy = Math.round(((vh / 2) - this.panY) / this.zoom);
     const zoom = Math.round(this.zoom * 1000) / 1000;
 
     const prev = this._lastBroadcastVp;
@@ -592,6 +755,7 @@ export class BattleMapController {
     this._lastFogBarSig = "";
     this.renderFogSubbar();
     this._updateCursor();
+    this.requestRender();
   }
 
   setFogTool(mode) {
@@ -610,6 +774,7 @@ export class BattleMapController {
     this._lastFogBarSig = "";
     this.renderFogSubbar();
     this._updateCursor();
+    this.requestRender();
   }
 
   setAnnotationTool(mode) {
@@ -626,6 +791,7 @@ export class BattleMapController {
     this._lastFogBarSig = "";
     this.renderFogSubbar();
     this._updateCursor();
+    this.requestRender();
   }
 
   setPortalDrawMode(mode) {
@@ -642,6 +808,7 @@ export class BattleMapController {
     this._lastFogBarSig = "";
     this.renderFogSubbar();
     this._updateCursor();
+    this.requestRender();
   }
 
   _distPointToSeg(px, py, x1, y1, x2, y2) {
@@ -750,6 +917,12 @@ export class BattleMapController {
       return;
     }
 
+    // 1b. Player Pointer Mode: crosshair for pointing, grabbing when actively panning
+    if (this.isPointerModeForViewer()) {
+      this.canvas.style.cursor = (this.panning || this.rmbDown?.moved) ? "grabbing" : "crosshair";
+      return;
+    }
+
     // 2. Active drag / pan / resize operations
     if (this.panning || this.rmbDown?.moved) {
       this.canvas.style.cursor = "grabbing";
@@ -847,8 +1020,9 @@ export class BattleMapController {
 
   openControlsModal() {
     const c = this.controls;
+    const lowDetail = Boolean(this.ctx.getLowDetail ? this.ctx.getLowDetail() : this.lowDetail);
     this.ctx.openModal(
-      "Controls & Mouse Navigation",
+      "Controls & Performance",
       `<form id="controls-prefs-form" class="form-stack">
         <div>
           <label class="field-label">Drag Map Background (Pan) Control</label>
@@ -890,18 +1064,28 @@ export class BattleMapController {
           <span>In Fog of War / No-Go Brush Mode, Scroll Wheel Resizes Brush (Instead of Zoom)</span>
         </label>
 
+        <div style="padding:10px; border-radius:9px; background:var(--bg-input); border:1px solid var(--border);">
+          <label class="switch">
+            <input id="ctrl-low-detail" type="checkbox" ${lowDetail ? "checked" : ""} />
+            <span>Low Detail Mode (Save CPU, GPU &amp; Battery)</span>
+          </label>
+          <div style="font-size:11.5px; color:var(--text-muted); margin-top:5px;">
+            Disables blur, shadows, fog noise textures, and ambient map animations, and renders the map at 1× pixel resolution. Ideal for older laptops, tablets, or long tabletop sessions.
+          </div>
+        </div>
+
         <div style="padding:10px; border-radius:9px; background:var(--bg-input); border:1px solid var(--border); font-size:11.5px; color:var(--text-secondary);">
           <div style="margin-bottom:4px; color:var(--text-primary);">Dynamic Cursor Guide</div>
           <div>· <strong>Grab Hand</strong>: Ready to drag / pan the map background</div>
           <div>· <strong>Arrow Pointer</strong>: Normal selection mode</div>
           <div>· <strong>4-Way Move</strong>: Hovering a draggable token, prop, or door</div>
           <div>· <strong>Diagonal Resize Arrows</strong>: Dragging a token, room box, or no-go zone corner</div>
-          <div>· <strong>Crosshair</strong>: Painting Fog of War, No-Go Zones, Boxes, or Annotations</div>
+          <div>· <strong>Crosshair</strong>: Painting Fog of War, No-Go Zones, Boxes, Annotations, or Pointer Mode</div>
         </div>
 
         <div style="display:flex; justify-content:flex-end; gap:8px;">
           <button type="button" class="btn" id="modal-cancel">Close</button>
-          <button type="submit" class="btn btn-primary">Save Controls</button>
+          <button type="submit" class="btn btn-primary">Save Settings</button>
         </div>
       </form>`,
       (root) => {
@@ -915,8 +1099,11 @@ export class BattleMapController {
             invertZoom: root.querySelector("#ctrl-invert-zoom").checked,
             fogScrollBrushSize: root.querySelector("#ctrl-fog-scroll").checked,
           });
+          const nextLowDetail = root.querySelector("#ctrl-low-detail").checked;
+          if (this.ctx.setLowDetail) this.ctx.setLowDetail(nextLowDetail);
+          else this.setLowDetail(nextLowDetail);
           this.ctx.closeModal();
-          this.ctx.showToast("Navigation controls updated!", "success");
+          this.ctx.showToast("Controls & performance settings updated!", "success");
         });
       }
     );
@@ -1044,6 +1231,7 @@ export class BattleMapController {
     this.viewport.classList.toggle("zone-drawing", this.zoneDrawMode);
     this._lastFogBarSig = "";
     this.renderFogSubbar();
+    this.requestRender();
   }
 
   // --- Smooth Zoom-In & Zoom-Out Transitions Between Big Map & Rooms ---
@@ -1071,6 +1259,69 @@ export class BattleMapController {
     const vh = Math.max(100, rect.height || 600);
     const direction = opts.direction || "in"; // "in" | "out"
     const focusRect = opts.focusRect || null;
+
+    const performMapSwitch = async (instant = false) => {
+      if (opts.syncServer && this.isDM()) {
+        this.localViewMapId = null;
+        if (opts.portalId && opts.sourceMapId) {
+          await this.ctx.sendAction("enter_portal", { map_id: opts.sourceMapId, portal_id: opts.portalId });
+        } else {
+          await this.ctx.sendAction("select_map", { map_id: targetMapId });
+        }
+      } else {
+        this.localViewMapId = targetMapId === state.active_map_id ? null : targetMapId;
+      }
+
+      const freshMap = (this.ctx.getState()?.maps || []).find((m) => m.id === targetMapId) || targetMap;
+      const fit = this._computeFitCamera(freshMap);
+      this.hasAutoFitMapId = freshMap.id;
+      this._lastFogBaseSig = "";
+      this._lastFogCanvasSig = "";
+      this._lastNavSig = "";
+      this._lastFogBarSig = "";
+      this.selectedTokenId = null;
+      this.selectedDecorationId = null;
+
+      if (instant) {
+        this._camAnim = null;
+        this._transitionFade = 0;
+        this.zoom = fit.zoom;
+        this.panX = fit.panX;
+        this.panY = fit.panY;
+        this._maybeBroadcastDMViewport(true);
+      } else {
+        // Arrival settle animation (slight zoom-in settle when entering, slight zoom-out settle when returning to Big Map)
+        const startScale = direction === "in" ? 0.88 : 1.14;
+        const sZoom = fit.zoom * startScale;
+        const sPanX = (vw - freshMap.width * sZoom) / 2;
+        const sPanY = (vh - freshMap.height * sZoom) / 2;
+        this.zoom = sZoom;
+        this.panX = sPanX;
+        this.panY = sPanY;
+        this._camAnim = {
+          phase: "arrive",
+          startTs: performance.now(),
+          duration: 230,
+          fromZoom: sZoom,
+          fromPanX: sPanX,
+          fromPanY: sPanY,
+          toZoom: fit.zoom,
+          toPanX: fit.panX,
+          toPanY: fit.panY,
+          direction,
+        };
+      }
+      this.renderNavBreadcrumb();
+      this.renderFogSubbar();
+      this.renderQuickbar();
+      if (this.ctx.onLocalMapViewChanged) this.ctx.onLocalMapViewChanged();
+      this.requestRender();
+    };
+
+    if (this.lowDetail) {
+      performMapSwitch(true);
+      return;
+    }
 
     let endZoom = direction === "in" ? Math.min(3.4, this.zoom * 2.15) : Math.max(0.18, this.zoom * 0.62);
     let endPanX = this.panX;
@@ -1102,54 +1353,9 @@ export class BattleMapController {
       toPanX: endPanX,
       toPanY: endPanY,
       direction,
-      onMidpoint: async () => {
-        if (opts.syncServer && this.isDM()) {
-          this.localViewMapId = null;
-          if (opts.portalId && opts.sourceMapId) {
-            await this.ctx.sendAction("enter_portal", { map_id: opts.sourceMapId, portal_id: opts.portalId });
-          } else {
-            await this.ctx.sendAction("select_map", { map_id: targetMapId });
-          }
-        } else {
-          this.localViewMapId = targetMapId === state.active_map_id ? null : targetMapId;
-        }
-
-        const freshMap = (this.ctx.getState()?.maps || []).find((m) => m.id === targetMapId) || targetMap;
-        const fit = this._computeFitCamera(freshMap);
-        this.hasAutoFitMapId = freshMap.id;
-        this._lastFogBaseSig = "";
-        this._lastFogCanvasSig = "";
-        this._lastNavSig = "";
-        this._lastFogBarSig = "";
-        this.selectedTokenId = null;
-        this.selectedDecorationId = null;
-
-        // Arrival settle animation (slight zoom-in settle when entering, slight zoom-out settle when returning to Big Map)
-        const startScale = direction === "in" ? 0.88 : 1.14;
-        const sZoom = fit.zoom * startScale;
-        const sPanX = (vw - freshMap.width * sZoom) / 2;
-        const sPanY = (vh - freshMap.height * sZoom) / 2;
-        this.zoom = sZoom;
-        this.panX = sPanX;
-        this.panY = sPanY;
-        this._camAnim = {
-          phase: "arrive",
-          startTs: performance.now(),
-          duration: 230,
-          fromZoom: sZoom,
-          fromPanX: sPanX,
-          fromPanY: sPanY,
-          toZoom: fit.zoom,
-          toPanX: fit.panX,
-          toPanY: fit.panY,
-          direction,
-        };
-        this.renderNavBreadcrumb();
-        this.renderFogSubbar();
-        this.renderQuickbar();
-        if (this.ctx.onLocalMapViewChanged) this.ctx.onLocalMapViewChanged();
-      },
+      onMidpoint: () => performMapSwitch(false),
     };
+    this.requestRender();
   }
 
   zoomOutToParentMap(syncServer = null) {
@@ -1185,6 +1391,7 @@ export class BattleMapController {
     this.panX = rect.width / 2 - tok.x * this.zoom;
     this.panY = rect.height / 2 - tok.y * this.zoom;
     this.renderQuickbar();
+    this.requestRender();
   }
 
   fitToScreen() {
@@ -1197,6 +1404,7 @@ export class BattleMapController {
     this.panX = fit.panX;
     this.panY = fit.panY;
     this.hasAutoFitMapId = map.id;
+    this.requestRender();
   }
 
   screenToWorld(clientX, clientY) {
@@ -1400,11 +1608,13 @@ export class BattleMapController {
     this.hoverWorld = world;
     this._lastPointerClient = { x: e.clientX, y: e.clientY };
 
-    // Multi-touch handling: 2 fingers = Pinch-to-Zoom + Two-Finger Pan (works even during DM paint tools!)
+    // Multi-touch handling: 2 fingers = Pinch-to-Zoom + Two-Finger Pan (works even during DM paint tools & Pointer Mode!)
+    const isPointerMode = this.isPointerModeForViewer();
     if (e.pointerType === "touch") {
       this._touchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
       if (this._touchPointers.size >= 2) {
+        this._pointerTouchActive = false;
         this._cancelLongPress();
         this._cancelActiveCanvasInteractions();
         this._lastTouchTap = null;
@@ -1421,6 +1631,14 @@ export class BattleMapController {
           worldMidY: (midY - rect.top - this.panY) / this.zoom,
           zoomedOutTriggered: false,
         };
+        this.requestRender();
+        return;
+      }
+
+      if (isPointerMode) {
+        this._pointerTouchActive = true;
+        this._emitPointer(world, { active: true, pulse: true, force: true });
+        this._updateCursor(e);
         return;
       }
 
@@ -1451,6 +1669,7 @@ export class BattleMapController {
           this._openContextMenu(lp.clientX, lp.clientY, lp.worldX, lp.worldY, map);
         }, 460);
         this._longPress = lp;
+        this.requestRender();
       }
     }
 
@@ -1481,6 +1700,15 @@ export class BattleMapController {
       this._updateCursor(e);
       return;
     }
+
+    // Player Pointer Mode (Desktop): LMB pulses pointer on the map and blocks all other interactions!
+    if (isPointerMode) {
+      this._emitPointer(world, { active: true, pulse: true, force: true });
+      this._updateCursor(e);
+      return;
+    }
+
+    this.requestRender();
 
     // DM No-Go Zone Drawing Tools (Box, Brush, Erase)
     if (this.isDM() && this.noGoTool !== "off") {
@@ -1831,6 +2059,7 @@ export class BattleMapController {
           return;
         }
         this._maybeBroadcastDMViewport(false);
+        this.requestRender();
         return;
       }
 
@@ -1838,6 +2067,7 @@ export class BattleMapController {
       if (this._longPress && this._longPress.pointerId === e.pointerId) {
         if (Math.hypot(e.clientX - this._longPress.clientX, e.clientY - this._longPress.clientY) > 10) {
           this._cancelLongPress();
+          this.requestRender();
         }
       }
     }
@@ -1857,6 +2087,7 @@ export class BattleMapController {
         this.panX = this.rmbDown.origPanX + dx;
         this.panY = this.rmbDown.origPanY + dy;
         this._maybeBroadcastDMViewport(false);
+        this.requestRender();
       }
       this._updateCursor(e);
       return;
@@ -1866,6 +2097,26 @@ export class BattleMapController {
       this.panX = this.panning.origPanX + (e.clientX - this.panning.startX);
       this.panY = this.panning.origPanY + (e.clientY - this.panning.startY);
       this._maybeBroadcastDMViewport(false);
+      this._updateCursor(e);
+      this.requestRender();
+      return;
+    }
+
+    // Player Pointer Mode: stream live cursor / 1-finger touch drag to the map and skip all other map interactions
+    if (this.isPointerModeForViewer()) {
+      const isTouchDrag = e.pointerType === "touch" && this._pointerTouchActive;
+      const isMouseHover = e.pointerType !== "touch";
+      if (isTouchDrag || isMouseHover) {
+        const rect = this.canvas.getBoundingClientRect();
+        const inside =
+          e.clientX >= rect.left &&
+          e.clientX <= rect.right &&
+          e.clientY >= rect.top &&
+          e.clientY <= rect.bottom;
+        if (inside || isTouchDrag) {
+          this._emitPointer(world, { active: true, pulse: false });
+        }
+      }
       this._updateCursor(e);
       return;
     }
@@ -1899,6 +2150,7 @@ export class BattleMapController {
         rb.h = Math.max(minSz, wy - rb.y);
       }
       this._updateCursor(e);
+      this.requestRender();
       return;
     }
 
@@ -1906,6 +2158,7 @@ export class BattleMapController {
       this.drawingNoGoBox.curX = Math.max(0, Math.min(map.width, world.x));
       this.drawingNoGoBox.curY = Math.max(0, Math.min(map.height, world.y));
       this._updateCursor(e);
+      this.requestRender();
       return;
     }
 
@@ -1917,29 +2170,34 @@ export class BattleMapController {
         }
       }
       this._updateCursor(e);
+      this.requestRender();
       return;
     }
 
     if (this.drawingPortalBox) {
       this.drawingPortalBox.curX = Math.max(0, Math.min(map.width, world.x));
       this.drawingPortalBox.curY = Math.max(0, Math.min(map.height, world.y));
+      this.requestRender();
       return;
     }
 
     if (this.drawingZone) {
       this.drawingZone.curX = Math.max(0, Math.min(map.width, world.x));
       this.drawingZone.curY = Math.max(0, Math.min(map.height, world.y));
+      this.requestRender();
       return;
     }
 
     if (this.drawingFogBox) {
       this.drawingFogBox.curX = Math.max(0, Math.min(map.width, world.x));
       this.drawingFogBox.curY = Math.max(0, Math.min(map.height, world.y));
+      this.requestRender();
       return;
     }
 
     if (this.drawingFogCircle) {
       this.drawingFogCircle.r = Math.max(12, Math.min(600, Math.hypot(world.x - this.drawingFogCircle.cx, world.y - this.drawingFogCircle.cy)));
+      this.requestRender();
       return;
     }
 
@@ -1956,6 +2214,7 @@ export class BattleMapController {
         this.drawingAnnotation.curX = world.x;
         this.drawingAnnotation.curY = world.y;
       }
+      this.requestRender();
       return;
     }
 
@@ -1966,6 +2225,7 @@ export class BattleMapController {
           this.pendingFogStroke.points.push([Math.round(world.x), Math.round(world.y)]);
         }
       }
+      this.requestRender();
       return;
     }
 
@@ -1975,6 +2235,7 @@ export class BattleMapController {
         this.resizingToken.previewSize = this.sizeFromRadius(Math.hypot(world.x - tok.x, world.y - tok.y), map);
       }
       this._updateCursor(e);
+      this.requestRender();
       return;
     }
 
@@ -1987,6 +2248,7 @@ export class BattleMapController {
       this.draggingPortal.curX = nx;
       this.draggingPortal.curY = ny;
       this._updateCursor(e);
+      this.requestRender();
       return;
     }
 
@@ -1999,6 +2261,7 @@ export class BattleMapController {
       this.draggingDecoration.curX = nx;
       this.draggingDecoration.curY = ny;
       this._updateCursor(e);
+      this.requestRender();
       return;
     }
 
@@ -2011,6 +2274,7 @@ export class BattleMapController {
       this.draggingMarker.curX = nx;
       this.draggingMarker.curY = ny;
       this._updateCursor(e);
+      this.requestRender();
       return;
     }
 
@@ -2023,6 +2287,7 @@ export class BattleMapController {
       this.draggingAnnotation.curX = nx;
       this.draggingAnnotation.curY = ny;
       this._updateCursor(e);
+      this.requestRender();
       return;
     }
 
@@ -2035,6 +2300,7 @@ export class BattleMapController {
       this.draggingToken.curX = nx;
       this.draggingToken.curY = ny;
       this._updateCursor(e);
+      this.requestRender();
       return;
     }
 
@@ -2046,6 +2312,22 @@ export class BattleMapController {
       }
       this.draggingChest.curX = nx;
       this.draggingChest.curY = ny;
+      this.requestRender();
+    }
+
+    // Re-render on plain hover only if brush reticle / live polygon preview is visible or portals are hover-highlighted
+    const dm = this.isDM();
+    if (
+      (dm && (this.noGoTool === "brush" || this.noGoTool === "erase" || (map.fog_enabled && (this.fogTool === "reveal" || this.fogTool === "hide")) || this.fogPolyPoints.length > 0))
+    ) {
+      this.requestRender();
+    } else if (!this.lowDetail && this.getMapPortals().length > 0) {
+      const hitDoor = this.hitTestPortal(world.x, world.y, true);
+      const hitId = hitDoor ? hitDoor.id : null;
+      if (hitId !== this._lastHoverPortalId) {
+        this._lastHoverPortalId = hitId;
+        this.requestRender();
+      }
     }
 
     this._updateCursor(e);
@@ -2059,11 +2341,13 @@ export class BattleMapController {
       }
       if (this._touchPointers.size === 0) {
         this._suppressNextTouchEnd = false;
+        this._pointerTouchActive = false;
       }
     }
     this._cancelLongPress();
     this._cancelActiveCanvasInteractions();
     this._updateCursor(e);
+    this.requestRender();
   }
 
   async _onPointerUp(e) {
@@ -2082,12 +2366,22 @@ export class BattleMapController {
             this._suppressNextTouchEnd = true;
           }
         }
+        this.requestRender();
+        return;
+      }
+
+      if (this._pointerTouchActive) {
+        if (this._touchPointers.size === 0) {
+          this._pointerTouchActive = false;
+        }
+        this.requestRender();
         return;
       }
 
       if (this._longPress && this._longPress.pointerId === e.pointerId) {
         const fired = this._longPress.fired;
         this._cancelLongPress();
+        this.requestRender();
         if (fired) {
           if (this._touchPointers.size === 0) this._suppressNextTouchEnd = false;
           return;
@@ -2100,16 +2394,17 @@ export class BattleMapController {
       }
     }
 
-    // RMB release: if not dragged, open Context Menu!
+    // RMB release: if not dragged, open Context Menu (disabled during Pointer Mode & Master Control)!
     if (this.rmbDown) {
       const rmb = this.rmbDown;
       this.rmbDown = null;
       this.viewport.classList.remove("panning");
       if (rmb.moved) this._maybeBroadcastDMViewport(true);
-      if (!rmb.moved && map && !this.isMasterControlLockedForViewer()) {
+      if (!rmb.moved && map && !this.isMasterControlLockedForViewer() && !this.isPointerModeForViewer()) {
         this._openContextMenu(e.clientX, e.clientY, rmb.worldX, rmb.worldY, map);
       }
       this._updateCursor(e);
+      this.requestRender();
       return;
     }
 
@@ -2460,12 +2755,14 @@ export class BattleMapController {
         this._noGoBumpFlashTs = performance.now();
         this.ctx.showToast("Out of bounds — you cannot place your token in a No-Go Zone.", "warning");
         this._updateCursor(e);
+        this.requestRender();
         return;
       }
 
       await this.ctx.sendAction("move_token", { token_id: drag.tokenId, x: Math.round(fx), y: Math.round(fy) });
       this._updateCursor(e);
     }
+    this.requestRender();
   }
 
   _onWheel(e) {
@@ -2486,6 +2783,7 @@ export class BattleMapController {
         this.fogBrushRadius = Math.max(20, Math.min(260, this.fogBrushRadius + delta));
         this.syncFogSlidersFromExternal();
         this._brushHudMsg = { text: `Fog Brush Size: ${this.fogBrushRadius}px`, untilTs: performance.now() + 1100 };
+        this.requestRender();
         return;
       }
       if (this.noGoTool === "brush" || this.noGoTool === "erase") {
@@ -2496,6 +2794,7 @@ export class BattleMapController {
         if (nr) nr.value = String(this.noGoBrushRadius);
         if (nl) nl.textContent = String(this.noGoBrushRadius);
         this._brushHudMsg = { text: `No-Go Brush Size: ${this.noGoBrushRadius}px`, untilTs: performance.now() + 1100 };
+        this.requestRender();
         return;
       }
     }
@@ -2509,6 +2808,7 @@ export class BattleMapController {
         this.panY -= e.deltaY * 0.7;
       }
       this._maybeBroadcastDMViewport(false);
+      this.requestRender();
       return;
     }
 
@@ -2525,7 +2825,7 @@ export class BattleMapController {
     const nextZoom = Math.max(0.2, Math.min(3.5, this.zoom * factor));
 
     // Smoothly zoom out to the Whole Big Map if user scrolls all the way out inside a linked Room!
-    if (zoomingOut && this.zoom <= 0.28 && this.getParentBigMap(map) && !this._camAnim) {
+    if (!this.isPointerModeForViewer() && zoomingOut && this.zoom <= 0.28 && this.getParentBigMap(map) && !this._camAnim) {
       this._wheelZoomOutTicks += 1;
       if (this._wheelZoomOutTicks >= 2) {
         this._wheelZoomOutTicks = 0;
@@ -2540,6 +2840,7 @@ export class BattleMapController {
     this.panX = mx - wx * this.zoom;
     this.panY = my - wy * this.zoom;
     this._maybeBroadcastDMViewport(false);
+    this.requestRender();
   }
 
   _onDblClick(e) {
@@ -2549,14 +2850,19 @@ export class BattleMapController {
   _handleDoubleAction(clientX, clientY) {
     const map = this.getActiveMap();
     if (!map || this.ctx.getState()?.map_hidden || this.isMasterControlLockedForViewer()) return;
+
+    const world = this.screenToWorld(clientX, clientY);
+    if (this.isPointerModeForViewer()) {
+      this._emitPointer(world, { active: true, pulse: true, force: true });
+      return;
+    }
+
     // Double-click / double-tap finishes an active Fog Polygon!
     if (this.isDM() && map.fog_enabled && (this.fogTool === "reveal_poly" || this.fogTool === "hide_poly")) {
       if (this.fogPolyPoints.length >= 3) this.commitFogPolygon();
       return;
     }
     if (this.isDM() && ((map.fog_enabled && this.fogTool !== "off") || this.zoneDrawMode || this.annotationTool !== "off" || this.portalDrawMode !== "off" || this.noGoTool !== "off")) return;
-
-    const world = this.screenToWorld(clientX, clientY);
 
     // Double-click / double-tap on an Interaction Box, Door, or Hidden Door -> Smooth Zoom-In into Linked Room!
     const portal = this.hitTestPortal(world.x, world.y, true);
@@ -2944,6 +3250,14 @@ export class BattleMapController {
       this._mirrorTarget = null;
     }
 
+    // In Pointer Mode, keep players strictly locked onto the active map with no lingering selections/context menus
+    if (this.isPointerModeForViewer()) {
+      this.localViewMapId = null;
+      this.selectedTokenId = null;
+      this.selectedDecorationId = null;
+      this.hideContextMenu();
+    }
+
     const map = this.getActiveMap();
     if (map && this.hasAutoFitMapId !== map.id && !this._camAnim) {
       requestAnimationFrame(() => {
@@ -2960,6 +3274,7 @@ export class BattleMapController {
     this.renderQuickbar();
     this.updateControlHintPill();
     this._updateCursor();
+    this.requestRender();
   }
 
   renderNavBreadcrumb() {
@@ -3724,21 +4039,104 @@ export class BattleMapController {
     const img = new Image();
     const entry = { img, loaded: false };
     this.imgCache.set(url, entry);
-    img.onload = () => { entry.loaded = true; };
+    img.onload = () => {
+      entry.loaded = true;
+      this.requestRender();
+    };
     img.src = url;
     return null;
   }
 
+  requestRender() {
+    if (document.hidden) return;
+    if (this._idleAnimTimer) {
+      clearTimeout(this._idleAnimTimer);
+      this._idleAnimTimer = null;
+    }
+    if (this._rafId) return;
+    this._rafId = requestAnimationFrame((now) => {
+      this._rafId = null;
+      this._draw(now);
+      this._scheduleNextFrameIfNeeded(now);
+    });
+  }
+
   _startLoop() {
-    const tick = (now) => { this._draw(now); requestAnimationFrame(tick); };
-    requestAnimationFrame(tick);
+    this.requestRender();
+  }
+
+  _hasAmbientAnimations(state, map) {
+    if (!state || !map || state.map_hidden || this.lowDetail) return false;
+    // Unopened hidden doors shimmer subtly
+    if ((map.portals || []).some((p) => p.kind === "hidden_door" && !p.opened)) return true;
+    // Torches, campfires, braziers, lanterns flicker softly
+    if ((map.decorations || []).some((d) => ["torch", "campfire", "brazier", "lantern", "magic_circle"].includes(d.kind))) {
+      return true;
+    }
+    // Active initiative turn halo or animated token status conditions
+    if (state.settings?.initiative_enabled && (state.initiative?.entries || []).length > 0) return true;
+    const toks = this.getMapTokens();
+    if (toks.some((t) => Array.isArray(t.conditions) && t.conditions.length > 0)) return true;
+    return false;
+  }
+
+  _scheduleNextFrameIfNeeded(now) {
+    if (document.hidden) return;
+    const state = this.ctx.getState();
+    const map = this.getActiveMap();
+
+    let needActiveRaf = false;
+    if (this._camAnim) needActiveRaf = true;
+    if (!needActiveRaf && this.isMasterControlLockedForViewer() && this._mirrorTarget) {
+      const vw = this._viewWidth > 4 ? this._viewWidth : this.viewport.getBoundingClientRect().width;
+      const vh = this._viewHeight > 4 ? this._viewHeight : this.viewport.getBoundingClientRect().height;
+      const mt = this._mirrorTarget;
+      const tPanX = vw / 2 - mt.cx * mt.zoom;
+      const tPanY = vh / 2 - mt.cy * mt.zoom;
+      if (
+        Math.abs(mt.zoom - this.zoom) >= 0.002 ||
+        Math.abs(tPanX - this.panX) >= 0.4 ||
+        Math.abs(tPanY - this.panY) >= 0.4
+      ) {
+        needActiveRaf = true;
+      }
+    }
+    if (!needActiveRaf && this.pings.length > 0) needActiveRaf = true;
+    if (!needActiveRaf && this.remotePointers.size > 0) needActiveRaf = true;
+    if (!needActiveRaf && this._longPress && !this._longPress.fired) needActiveRaf = true;
+    if (!needActiveRaf && this._brushHudMsg && now < this._brushHudMsg.untilTs) needActiveRaf = true;
+    if (!needActiveRaf && now - this._noGoBumpFlashTs < 1220) needActiveRaf = true;
+
+    if (needActiveRaf) {
+      this.requestRender();
+      return;
+    }
+
+    // Throttle subtle ambient animations (torches, turn pulse, hidden door shimmer) to ~14 FPS
+    // instead of burning 60 FPS continuously; Low Detail skips ambient wakeups altogether (0% idle CPU)!
+    if (!this.lowDetail && this._hasAmbientAnimations(state, map)) {
+      if (!this._idleAnimTimer) {
+        this._idleAnimTimer = setTimeout(() => {
+          this._idleAnimTimer = null;
+          this.requestRender();
+        }, 72);
+      }
+    }
   }
 
   _draw(now) {
     const g = this.g;
-    const rect = this.viewport.getBoundingClientRect();
-    if (rect.width < 4 || rect.height < 4) return;
-    g.clearRect(0, 0, rect.width, rect.height);
+    let vw = this._viewWidth;
+    let vh = this._viewHeight;
+    if (!vw || vw < 4 || !vh || vh < 4) {
+      const r = this.viewport.getBoundingClientRect();
+      vw = r.width;
+      vh = r.height;
+      this._viewWidth = vw;
+      this._viewHeight = vh;
+    }
+    if (vw < 4 || vh < 4) return;
+    g.clearRect(0, 0, vw, vh);
 
     // Step smooth zoom-in / zoom-out camera transition if active
     if (this._camAnim) {
@@ -3766,9 +4164,9 @@ export class BattleMapController {
     if (!this._camAnim && this.isMasterControlLockedForViewer() && this._mirrorTarget) {
       const mt = this._mirrorTarget;
       const targetZoom = mt.zoom;
-      const targetPanX = rect.width / 2 - mt.cx * targetZoom;
-      const targetPanY = rect.height / 2 - mt.cy * targetZoom;
-      const alpha = 0.24;
+      const targetPanX = vw / 2 - mt.cx * targetZoom;
+      const targetPanY = vh / 2 - mt.cy * targetZoom;
+      const alpha = this.lowDetail ? 1 : 0.24;
       this.zoom += (targetZoom - this.zoom) * alpha;
       this.panX += (targetPanX - this.panX) * alpha;
       this.panY += (targetPanY - this.panY) * alpha;
@@ -3783,16 +4181,19 @@ export class BattleMapController {
 
     const dm = this.isDM();
     const isLight = document.documentElement.getAttribute("data-theme") === "light";
+    const animNow = this.lowDetail ? 0 : now;
 
     g.save();
     g.translate(this.panX, this.panY);
     g.scale(this.zoom, this.zoom);
 
-    // Map Frame Shadow
+    // Map Frame Shadow (skipped blur in Low Detail Mode)
     g.save();
-    g.shadowColor = isLight ? "rgba(15,23,42,0.22)" : "rgba(0,0,0,0.58)";
-    g.shadowBlur = 30;
-    g.shadowOffsetY = 10;
+    if (!this.lowDetail) {
+      g.shadowColor = isLight ? "rgba(15,23,42,0.22)" : "rgba(0,0,0,0.58)";
+      g.shadowBlur = 30;
+      g.shadowOffsetY = 10;
+    }
     g.fillStyle = isLight ? "#c4c7ce" : "#18191e";
     g.beginPath();
     g.roundRect(0, 0, map.width, map.height, 14);
@@ -3853,7 +4254,7 @@ export class BattleMapController {
     }
 
     // Map Decorations Layer (beds, torches, tables, rugs, traps, campfires, etc. — below tokens!)
-    this._drawDecorationsLayer(g, now, dm);
+    this._drawDecorationsLayer(g, animNow, dm);
 
     // Live Zone Drawing Preview
     if (this.drawingZone) {
@@ -3945,7 +4346,7 @@ export class BattleMapController {
       const isActiveTurn = (activeTokenId && tok.id === activeTokenId) || (activePlayerId && tok.owner_player_id === activePlayerId);
 
       drawSculptedToken(g, tok, tx, ty, r, {
-        now,
+        now: animNow,
         zoom: this.zoom,
         dm,
         isSelected,
@@ -3957,7 +4358,7 @@ export class BattleMapController {
     }
 
     // Pass 1: Under-Fog Portals (Interaction Boxes / Doors), Markers & Annotations
-    this._drawPortalsLayer(g, false, dm, now);
+    this._drawPortalsLayer(g, false, dm, animNow);
     this._drawAnnotationsLayer(g, false, dm);
     this._drawMarkersLayer(g, false, dm);
 
@@ -3965,7 +4366,7 @@ export class BattleMapController {
     if (map.fog_enabled) this._renderFogLayer(g, map, dm);
 
     // Pass 2: Above-Fog Portals, Markers & Annotations
-    this._drawPortalsLayer(g, true, dm, now);
+    this._drawPortalsLayer(g, true, dm, animNow);
     this._drawAnnotationsLayer(g, true, dm);
     this._drawMarkersLayer(g, true, dm);
 
@@ -4175,6 +4576,9 @@ export class BattleMapController {
       g.restore();
     }
 
+    // Live Player Map Pointers (DM Pointer Mode)
+    this._drawRemotePointers(g, map, now);
+
     g.restore();
 
     g.strokeStyle = isLight ? "rgba(15,23,42,0.18)" : "rgba(255,255,255,0.14)";
@@ -4189,8 +4593,9 @@ export class BattleMapController {
       const elapsed = now - this._longPress.startTs;
       if (elapsed > 110) {
         const progress = Math.max(0, Math.min(1, (elapsed - 110) / 350));
-        const sx = this._longPress.clientX - rect.left;
-        const sy = this._longPress.clientY - rect.top;
+        const vpRect = this.viewport.getBoundingClientRect();
+        const sx = this._longPress.clientX - vpRect.left;
+        const sy = this._longPress.clientY - vpRect.top;
         g.save();
         g.beginPath();
         g.arc(sx, sy, 26, 0, Math.PI * 2);
@@ -4213,8 +4618,8 @@ export class BattleMapController {
       const text = this._brushHudMsg.text;
       g.font = '400 12.5px "Google Sans", "Plus Jakarta Sans", sans-serif';
       const tw = g.measureText(text).width + 24;
-      const px = (rect.width - tw) / 2;
-      const py = rect.height - 68;
+      const px = (vw - tw) / 2;
+      const py = vh - 68;
       g.fillStyle = "rgba(15, 16, 21, 0.92)";
       g.beginPath();
       g.roundRect(px, py, tw, 30, 999);
@@ -4233,7 +4638,116 @@ export class BattleMapController {
     if (this._transitionFade > 0.005) {
       g.save();
       g.fillStyle = isLight ? `rgba(244,245,248,${this._transitionFade})` : `rgba(12,13,17,${this._transitionFade})`;
-      g.fillRect(0, 0, rect.width, rect.height);
+      g.fillRect(0, 0, vw, vh);
+      g.restore();
+    }
+  }
+
+  _drawRemotePointers(g, map, now) {
+    if (!this.remotePointers || this.remotePointers.size === 0) return;
+    const invZoom = 1 / Math.max(0.35, this.zoom);
+    const staleStartMs = 2400;
+    const staleEndMs = 2900;
+
+    for (const [id, ptr] of this.remotePointers.entries()) {
+      const age = now - ptr.lastUpdateTs;
+      if (ptr.pulses && ptr.pulses.length > 0) {
+        ptr.pulses = ptr.pulses.filter((p) => now - p.startTs < 850);
+      }
+      const hasPulses = Boolean(ptr.pulses && ptr.pulses.length > 0);
+
+      // Expire stale pointers automatically so stationary touch taps fade away cleanly
+      if ((!ptr.active && !hasPulses) || (age > staleEndMs && !hasPulses)) {
+        this.remotePointers.delete(id);
+        continue;
+      }
+      if (ptr.map_id !== map.id) continue;
+
+      // Smooth interpolation toward latest cursor coordinates
+      const lerp = this.lowDetail ? 1 : 0.36;
+      ptr.drawX += (ptr.x - ptr.drawX) * lerp;
+      ptr.drawY += (ptr.y - ptr.drawY) * lerp;
+      if (Math.abs(ptr.x - ptr.drawX) < 0.25) ptr.drawX = ptr.x;
+      if (Math.abs(ptr.y - ptr.drawY) < 0.25) ptr.drawY = ptr.y;
+
+      const fadeAlpha = !ptr.active
+        ? 0
+        : age <= staleStartMs
+          ? 1
+          : Math.max(0, 1 - (age - staleStartMs) / (staleEndMs - staleStartMs));
+      const color = ptr.color || "#3b82f6";
+
+      g.save();
+
+      // Expanding click/tap pulse rings
+      if (hasPulses) {
+        for (const p of ptr.pulses) {
+          const t = Math.min(1, Math.max(0, (now - p.startTs) / 850));
+          const easeOut = 1 - Math.pow(1 - t, 3);
+          const ringR = (10 + easeOut * 44) * invZoom;
+          g.save();
+          g.beginPath();
+          g.arc(ptr.drawX, ptr.drawY, ringR, 0, Math.PI * 2);
+          g.strokeStyle = color;
+          g.globalAlpha = (1 - t) * 0.92;
+          g.lineWidth = Math.max(1.5, 3 * invZoom);
+          g.stroke();
+          g.restore();
+        }
+      }
+
+      if (fadeAlpha > 0.02) {
+        g.globalAlpha = fadeAlpha;
+        const dotR = 7.5 * invZoom;
+        const haloR = 14.5 * invZoom;
+
+        // Soft outer halo ring
+        g.beginPath();
+        g.arc(ptr.drawX, ptr.drawY, haloR, 0, Math.PI * 2);
+        g.fillStyle = color;
+        g.globalAlpha = fadeAlpha * (this.lowDetail ? 0.18 : 0.26);
+        g.fill();
+        g.globalAlpha = fadeAlpha;
+
+        // Main colored beacon dot with dark contrast ring
+        g.beginPath();
+        g.arc(ptr.drawX, ptr.drawY, dotR, 0, Math.PI * 2);
+        g.fillStyle = color;
+        g.fill();
+        g.lineWidth = Math.max(1.5, 2.2 * invZoom);
+        g.strokeStyle = "rgba(15, 16, 20, 0.9)";
+        g.stroke();
+
+        // Crisp white inner core
+        g.beginPath();
+        g.arc(ptr.drawX, ptr.drawY, dotR * 0.42, 0, Math.PI * 2);
+        g.fillStyle = "#ffffff";
+        g.fill();
+
+        // Floating name pill next to pointer
+        const lbl = String(ptr.label || "Player");
+        const fs = Math.round(11.5 * invZoom);
+        g.font = `400 ${fs}px "Google Sans", "Plus Jakarta Sans", sans-serif`;
+        const padX = 8 * invZoom;
+        const pillH = Math.round(20 * invZoom);
+        const tw = g.measureText(lbl).width + padX * 2;
+        const bx = ptr.drawX + 13 * invZoom;
+        const by = ptr.drawY - pillH / 2;
+
+        g.fillStyle = "rgba(15, 16, 21, 0.9)";
+        g.beginPath();
+        g.roundRect(bx, by, tw, pillH, 999);
+        g.fill();
+        g.strokeStyle = color;
+        g.lineWidth = Math.max(1, 1.4 * invZoom);
+        g.stroke();
+
+        g.fillStyle = "#f4f5f7";
+        g.textAlign = "left";
+        g.textBaseline = "middle";
+        g.fillText(lbl, bx + padX, by + pillH / 2 + 0.5 * invZoom);
+      }
+
       g.restore();
     }
   }
@@ -4437,7 +4951,7 @@ export class BattleMapController {
 
         // Subtle shimmer ring on unopened hidden door clue
         if (isHiddenDoor && !prt.opened) {
-          const pulse = 0.35 + 0.3 * Math.sin(now / 360);
+          const pulse = this.lowDetail ? 0.55 : (0.35 + 0.3 * Math.sin(now / 360));
           g.beginPath();
           g.arc(px, py, r + 5, 0, Math.PI * 2);
           g.strokeStyle = `rgba(192, 132, 252, ${pulse})`;
@@ -5094,7 +5608,7 @@ export class BattleMapController {
     const r = Math.max(4, (s.r || 85) * scale);
     const featherPct = Math.max(0, Math.min(100, Number(s.feather || 0)));
     const baseFeatherRef = s.shape === "rect" || s.shape === "polygon" ? 42 : r;
-    const blurPx = featherPct > 0 ? Math.max(1, baseFeatherRef * 0.55 * (featherPct / 100)) : 0;
+    const blurPx = !this.lowDetail && featherPct > 0 ? Math.max(1, baseFeatherRef * 0.55 * (featherPct / 100)) : 0;
     const coreR = blurPx > 0 ? Math.max(2, r - blurPx * 0.65) : r;
 
     fg.save();
@@ -5141,14 +5655,14 @@ export class BattleMapController {
   }
 
   _renderFogLayer(g, map, isDM) {
-    const scale = 0.5;
+    const scale = this.lowDetail ? 0.25 : 0.5;
     const fw = Math.max(1, Math.round(map.width * scale));
     const fh = Math.max(1, Math.round(map.height * scale));
     const strokes = map.fog_strokes || [];
     const pend = this.pendingFogStroke && this.pendingFogStroke.map_id === map.id ? this.pendingFogStroke : null;
     const lastS = strokes[strokes.length - 1];
-    const texOp = this.localFogTextureOverride ?? (map.fog_texture_opacity ?? 0.65);
-    const baseSig = `${map.id}|${fw}x${fh}|${map.fog_default_hidden !== false}|t${Math.round(texOp * 100)}|${strokes.length}|${lastS ? `${lastS.mode}:${lastS.shape}:${lastS.feather || 0}:${lastS.x || 0}:${(lastS.points || []).length}` : ""}`;
+    const texOp = this.lowDetail ? 0 : (this.localFogTextureOverride ?? (map.fog_texture_opacity ?? 0.65));
+    const baseSig = `${map.id}|ld${this.lowDetail ? 1 : 0}|${fw}x${fh}|${map.fog_default_hidden !== false}|t${Math.round(texOp * 100)}|${strokes.length}|${lastS ? `${lastS.mode}:${lastS.shape}:${lastS.feather || 0}:${lastS.x || 0}:${(lastS.points || []).length}` : ""}`;
     const fogSig = `${baseSig}|${pend ? `${pend.feather || 0}:${pend.points.length}` : "0"}`;
 
     // Rebuild cached base canvas only when committed strokes or texture intensity change

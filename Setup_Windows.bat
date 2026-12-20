@@ -7,6 +7,17 @@ echo ==============================================================
 echo   DnD-Tool - Full Windows Setup
 echo ==============================================================
 echo.
+
+if /I not "%~1"=="--no-launch" (
+    set "IS_UPGRADE="
+    set /p "IS_UPGRADE=Upgrading from an older DnD-Tool folder? Import previous data & .venv? [Y/N] (default N): "
+    if /I "%IS_UPGRADE%"=="Y" (
+        call "%~dp0Upgrade_From_Previous.bat"
+        exit /b %ERRORLEVEL%
+    )
+    echo.
+)
+
 echo This will automatically:
 echo   1. Install Python 3.12 if it is not installed on this PC
 echo   2. Create a local .venv folder inside this project

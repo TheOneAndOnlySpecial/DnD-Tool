@@ -8,18 +8,36 @@ echo   DnD-Tool - Local Wi-Fi Tabletop Launcher
 echo ==============================================================
 echo.
 
-if not exist ".venv\Scripts\python.exe" goto :needs_setup
-if not exist ".venv\.deps_installed" goto :needs_setup
-goto :launch
+set "PY_EXE="
+
+:: 1. Prefer local .venv inside this folder
+if exist ".venv\Scripts\python.exe" if exist ".venv\.deps_installed" (
+    set "PY_EXE=%~dp0.venv\Scripts\python.exe"
+    goto :launch
+)
+
+:: 2. Support linked previous .venv created by Upgrade_From_Previous.bat (--link-venv)
+if exist ".dnd_linked_venv" (
+    set /p LINKED_PY=<".dnd_linked_venv"
+)
+if defined LINKED_PY if exist "%LINKED_PY%" (
+    set "PY_EXE=%LINKED_PY%"
+    echo Using linked Python environment: %PY_EXE%
+    goto :launch
+)
 
 :needs_setup
 echo First-time setup needed - running Setup_Windows.bat...
+echo (Tip: Upgrading from an older folder? Run Upgrade_From_Previous.bat to import your data & .venv!)
 echo.
 call "%~dp0Setup_Windows.bat" --no-launch
 if errorlevel 1 goto :setup_failed
 echo.
-if not exist ".venv\Scripts\python.exe" goto :setup_failed
-goto :launch
+if exist ".venv\Scripts\python.exe" (
+    set "PY_EXE=%~dp0.venv\Scripts\python.exe"
+    goto :launch
+)
+goto :setup_failed
 
 :setup_failed
 echo.
@@ -32,7 +50,7 @@ exit /b 1
 echo Starting DnD-Tool server...
 echo Tip: If Windows Firewall pops up, click "Allow access" on Private networks.
 echo.
-".venv\Scripts\python.exe" app.py --open %*
+"%PY_EXE%" app.py --open %*
 set "RUN_EXIT=%ERRORLEVEL%"
 
 if "%RUN_EXIT%"=="0" goto :done

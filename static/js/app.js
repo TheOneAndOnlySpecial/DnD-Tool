@@ -24,6 +24,7 @@ import { copyText, esc, initials } from "./utils.js";
 const SESSION_KEY = "dnd_tabletop_session_v1";
 const POPOUT_AUTH_KEY = "dnd_tabletop_popout_auth_v1";
 const THEME_KEY = "dnd_tabletop_theme_v1";
+const LOW_DETAIL_KEY = "dnd_tabletop_low_detail_v1";
 
 const PANEL_TITLES = {
   sheet: "Character Sheet",
@@ -56,6 +57,8 @@ class TabletopApp {
     this.reconnectTimer = null;
     this.pendingAcks = new Map();
     this.msgCounter = 1;
+    this.lowDetail = false;
+    this._wasPointerLocked = false;
 
     // Pop-Out Second-Screen Map detection
     const urlParams = new URLSearchParams(window.location.search);
@@ -82,6 +85,9 @@ class TabletopApp {
       getLobbyInfo: () => this.lobbyInfo,
       getCompendium: () => this.compendium,
       sendAction: (action, payload) => this.sendAction(action, payload),
+      sendPointer: (payload) => this.sendPointer(payload),
+      getLowDetail: () => this.lowDetail,
+      setLowDetail: (enabled) => this.applyLowDetail(enabled, { persist: true }),
       openModal: (title, html, onMount) => this.openModal(title, html, onMount),
       closeModal: () => this.closeModal(),
       showToast: (msg, level, actionBtn) => this.showToast(msg, level, actionBtn),
@@ -113,6 +119,7 @@ class TabletopApp {
     this.merchantCtrl = new MerchantController(ctx);
 
     this._initTheme();
+    this._initLowDetail();
     initDelayedHelpTooltips();
     this._bindGlobalUI();
     this._initPopoutBridge();
@@ -278,11 +285,76 @@ class TabletopApp {
     if (railLbl) {
       railLbl.textContent = next === "dark" ? "Light Mode" : "Dark Mode";
     }
+    this.mapCtrl?.requestRender?.();
   }
 
   toggleTheme() {
     const cur = document.documentElement.dataset.theme || "dark";
     this.applyTheme(cur === "dark" ? "light" : "dark", { persist: true });
+  }
+
+  // --- Low Detail Mode (Performance / Battery Saver) ---
+
+  _initLowDetail() {
+    let stored = false;
+    try {
+      stored = localStorage.getItem(LOW_DETAIL_KEY) === "1";
+    } catch {
+      stored = false;
+    }
+    this.applyLowDetail(stored, { persist: false });
+
+    window.addEventListener("storage", (e) => {
+      if (e.key !== LOW_DETAIL_KEY) return;
+      this.applyLowDetail(e.newValue === "1", { persist: false });
+    });
+  }
+
+  applyLowDetail(enabled, { persist = true } = {}) {
+    const next = Boolean(enabled);
+    this.lowDetail = next;
+    if (next) {
+      document.documentElement.dataset.lowDetail = "true";
+    } else {
+      delete document.documentElement.dataset.lowDetail;
+    }
+    if (persist) {
+      try {
+        localStorage.setItem(LOW_DETAIL_KEY, next ? "1" : "0");
+      } catch {
+        // ignore storage restrictions
+      }
+    }
+    const btn = document.getElementById("btn-low-detail-toggle");
+    const lbl = document.getElementById("low-detail-label");
+    if (btn) {
+      btn.classList.toggle("active", next);
+      btn.setAttribute("aria-pressed", String(next));
+    }
+    if (lbl) {
+      lbl.textContent = next ? "Low Detail: ON" : "Low Detail";
+    }
+    this.mapCtrl?.setLowDetail?.(next);
+  }
+
+  toggleLowDetail() {
+    const next = !this.lowDetail;
+    this.applyLowDetail(next, { persist: true });
+    this.showToast(
+      next
+        ? "Low Detail Mode ON — blur, shadows, fog texture & Retina DPR disabled to save CPU/battery."
+        : "Low Detail Mode OFF — full visual detail restored.",
+      "info"
+    );
+  }
+
+  sendPointer(payload) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(JSON.stringify({ action: "player_pointer", payload }));
+    } catch {
+      // ignore transient socket errors
+    }
   }
 
   // --- Boot & Global Listeners ---
@@ -459,8 +531,9 @@ class TabletopApp {
       if (btn) btn.textContent = this.sidePanelWide ? "Compact" : "Wide";
     });
 
-    // Controls Preferences (available to both DM and Players)
+    // Controls Preferences & Low Detail Mode (available to both DM and Players)
     document.getElementById("btn-controls-prefs")?.addEventListener("click", () => this.mapCtrl.openControlsModal());
+    document.getElementById("btn-low-detail-toggle")?.addEventListener("click", () => this.toggleLowDetail());
 
     // Quick DM Toolbar & Pop-Out Controls
     const toggleMasterControl = async () => {
@@ -476,6 +549,20 @@ class TabletopApp {
     };
     document.getElementById("btn-top-master-control")?.addEventListener("click", toggleMasterControl);
     document.getElementById("btn-rail-master-control")?.addEventListener("click", toggleMasterControl);
+
+    const togglePointerMode = async () => {
+      if (this.state?.viewer?.role !== "dm") return;
+      const next = !Boolean(this.state?.settings?.pointer_mode_active);
+      await this.sendAction("update_settings", { pointer_mode_active: next });
+      this.showToast(
+        next
+          ? "Pointer Mode ON — players see map only & can point with their cursor (DM panels stay unlocked)."
+          : "Pointer Mode OFF — full player controls restored.",
+        next ? "warning" : "info"
+      );
+    };
+    document.getElementById("btn-top-pointer-mode")?.addEventListener("click", togglePointerMode);
+    document.getElementById("btn-rail-pointer-mode")?.addEventListener("click", togglePointerMode);
 
     document.getElementById("btn-top-approvals")?.addEventListener("click", () => this.openPanel("players"));
     document.getElementById("btn-top-init")?.addEventListener("click", () => {
@@ -584,6 +671,7 @@ class TabletopApp {
 
   openPanel(panelName, opts = {}) {
     const isDM = this.state?.viewer?.role === "dm";
+    if (!isDM && this.state?.settings?.pointer_mode_active) return;
     const dmOnly = new Set(["roll-calls", "upgrades", "players", "map-builder", "room-builder", "enemies", "items", "settings"]);
     if (dmOnly.has(panelName) && !isDM) return;
 
@@ -758,6 +846,8 @@ class TabletopApp {
           this.renderAll();
         } else if (msg.type === "dm_viewport") {
           this.mapCtrl.applyMirroredViewport(msg.viewport);
+        } else if (msg.type === "player_pointer") {
+          this.mapCtrl.updateRemotePointer(msg.pointer);
         } else if (msg.type === "map_ping") {
           this.mapCtrl.addPing(msg);
         } else if (msg.type === "toast") {
@@ -901,6 +991,45 @@ class TabletopApp {
       masterBanner.classList.toggle("hidden", isDM || !masterOn || this.isPopout);
     }
     document.body.classList.toggle("master-locked-player", !isDM && masterOn);
+
+    // Pointer Mode (locks down player UI to map-only pointing; DM panels remain 100% unlocked!)
+    const pointerOn = Boolean(this.state.settings?.pointer_mode_active);
+    const topPointerBtn = document.getElementById("btn-top-pointer-mode");
+    if (topPointerBtn) {
+      topPointerBtn.classList.toggle("hidden", !isDM);
+      topPointerBtn.classList.toggle("active", pointerOn);
+      topPointerBtn.classList.toggle("pointer-active-btn", pointerOn);
+      topPointerBtn.textContent = pointerOn ? "Pointer Mode: ON" : "Pointer Mode: Off";
+    }
+    const railPointerBtn = document.getElementById("btn-rail-pointer-mode");
+    const railPointerBadge = document.getElementById("rail-pointer-badge");
+    if (railPointerBtn) {
+      railPointerBtn.classList.toggle("hidden", !isDM);
+      railPointerBtn.classList.toggle("active", pointerOn);
+    }
+    if (railPointerBadge) {
+      railPointerBadge.classList.toggle("hidden", !isDM || !pointerOn);
+    }
+    const pointerBanner = document.getElementById("pointer-mode-banner");
+    if (pointerBanner) {
+      pointerBanner.classList.toggle("hidden", isDM || !pointerOn || masterOn || this.isPopout);
+    }
+    const pointerLockedPlayer = !isDM && pointerOn;
+    document.body.classList.toggle("pointer-mode-player", pointerLockedPlayer);
+    if (pointerLockedPlayer) {
+      if (this.activePanel) this.closePanel();
+      this.closeModal();
+      this.mapCtrl.hideContextMenu();
+      this.mapCtrl.selectedTokenId = null;
+      this.mapCtrl.renderQuickbar();
+    }
+    if (pointerLockedPlayer !== this._wasPointerLocked) {
+      this._wasPointerLocked = pointerLockedPlayer;
+      requestAnimationFrame(() => this.mapCtrl.resizeCanvas());
+    }
+    if (!pointerOn) {
+      this.mapCtrl.clearRemotePointers();
+    }
 
     const fogBtn = document.getElementById("btn-top-fog");
     const fogStatusBadge = document.getElementById("rail-fog-status-badge");

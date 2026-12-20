@@ -6,6 +6,9 @@ title DnD-Tool - Windows Firewall Helper (Tightly Scoped)
 set "PORT=8000"
 if not "%~1"=="" set "PORT=%~1"
 set "VENV_PY=%~dp0.venv\Scripts\python.exe"
+if not exist "%VENV_PY%" if exist "%~dp0.dnd_linked_venv" (
+    set /p VENV_PY=<"%~dp0.dnd_linked_venv"
+)
 
 echo ==============================================================
 echo   DnD-Tool - Tightly Scoped Windows Firewall Helper (TCP %PORT%)
@@ -35,7 +38,8 @@ if not exist "%VENV_PY%" (
     echo to this folder's .venv\Scripts\python.exe (never opening port %PORT%
     echo for arbitrary programs).
     echo.
-    echo Please run Setup_Windows.bat once first, then re-run this script.
+    echo Please run Setup_Windows.bat (or Upgrade_From_Previous.bat) once first,
+    echo then re-run this script.
     echo.
     pause
     exit /b 1

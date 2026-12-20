@@ -109,6 +109,16 @@ export class DMControlsController {
           </div>
           <label class="switch"><input type="checkbox" id="dm-players-master-ctrl" ${settings.master_control_active ? "checked" : ""} /></label>
         </div>
+        <div class="setting-row" style="padding:8px 0 0; margin-top:6px; border-top:1px solid var(--border);">
+          <div>
+            <div style="display:flex; align-items:center; gap:6px;">
+              <span>Pointer Mode (Map-Only Player Pointing)</span>
+              <span class="badge ${settings.pointer_mode_active ? "badge-accent" : ""}">${settings.pointer_mode_active ? "ON" : "Off"}</span>
+            </div>
+            <div class="setting-desc">Hides player toolbars &amp; panels so players only see the map and point with their live cursor — all DM panels stay fully unlocked.</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="dm-players-pointer-mode" ${settings.pointer_mode_active ? "checked" : ""} /></label>
+        </div>
       </div>
 
       <div class="panel-card">
@@ -144,6 +154,15 @@ export class DMControlsController {
       } else {
         this.ctx.showToast("Master Control OFF — player controls restored.", "info");
       }
+    });
+    container.querySelector("#dm-players-pointer-mode")?.addEventListener("change", async (e) => {
+      await this.ctx.sendAction("update_settings", { pointer_mode_active: e.target.checked });
+      this.ctx.showToast(
+        e.target.checked
+          ? "Pointer Mode ON — players see map only and can point with their cursor (DM stays fully unlocked)."
+          : "Pointer Mode OFF — full player interface restored.",
+        e.target.checked ? "warning" : "info"
+      );
     });
     container.querySelectorAll("[data-dm-room-lock]").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -201,6 +220,10 @@ export class DMControlsController {
         <div class="setting-row">
           <div><strong>Master Control (Mirror DM Screen)</strong><div class="setting-desc">Lock everyone out of controls &amp; mirror DM camera (with Player Fog of War).</div></div>
           <label class="switch"><input type="checkbox" data-setting-bool="master_control_active" ${settings.master_control_active ? "checked" : ""} /></label>
+        </div>
+        <div class="setting-row">
+          <div><strong>Pointer Mode (Map-Only Player Pointing)</strong><div class="setting-desc">Lock down player UI to map-only cursor pointing while keeping all DM panels fully unlocked.</div></div>
+          <label class="switch"><input type="checkbox" data-setting-bool="pointer_mode_active" ${settings.pointer_mode_active ? "checked" : ""} /></label>
         </div>
         <div class="setting-row">
           <div><strong>Show Battle Map to Players</strong><div class="setting-desc">Hide map for an intermission screen.</div></div>

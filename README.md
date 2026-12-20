@@ -9,10 +9,11 @@ A self-contained, Python-hosted web application for in-person D&D sessions. Run 
 
 ### Option A — 1-Click Setup & Launch (Recommended)
 - **Windows (even with NOTHING installed — no Python/pip needed!)**:
-  1. Double-click **`Setup_Windows.bat`** (automatically installs Python 3.12 if missing, creates `.venv`, installs all pip packages from `requirements.txt`, and verifies everything).
-  2. Double-click **`Start_DnD_Tabletop.bat`** anytime to launch (works 100% offline after setup!).
-- **macOS**: Right-click `Start_DnD_Tabletop.command` → **Open** (first time only) or run `./setup.sh` then `./start.sh`.
-- **Linux**: Run `./setup.sh` once, then `./start.sh`.
+  1. **First install**: Double-click **`Setup_Windows.bat`** (automatically installs Python 3.12 if missing, creates `.venv`, installs all pip packages, and verifies everything).
+  2. **Upgrading from an older folder**: Double-click **`Upgrade_From_Previous.bat`** and point it at your previous DnD-Tool folder to copy your campaign DB, maps, and Python `.venv` in seconds (100% offline!).
+  3. Double-click **`Start_DnD_Tabletop.bat`** anytime to launch!
+- **macOS**: Right-click `Start_DnD_Tabletop.command` → **Open** (first time only), or run `./setup.sh` / `./upgrade.sh` then `./start.sh`.
+- **Linux**: Run `./setup.sh` once (or `./upgrade.sh /path/to/old/DnD-Tool`), then `./start.sh`.
 
 ### Option B — Manual Terminal
 1. Install Python 3.10+ and dependencies:

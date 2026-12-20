@@ -1742,6 +1742,207 @@ class TabletopEndToEndTest(unittest.TestCase):
         finally:
             ws_dm.close()
 
+    def test_ri_v21_upgradability_low_detail_and_pointer_mode(self):
+        """Verify v2.1 previous-env upgrade utility, Low Detail / on-demand rendering, and DM Pointer Mode."""
+        import sqlite3
+        import tempfile
+        import upgrade
+
+        # 1. Upgradability & Previous-Environment Migration (WAL-safe DB + maps + backup + linked venv)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            old_dir = tmp_path / "DnD-Tool-v2.0"
+            new_dir = tmp_path / "DnD-Tool-v2.1"
+            new_dir_2 = tmp_path / "DnD-Tool-v2.1-data-only"
+            (old_dir / "data" / "maps").mkdir(parents=True)
+            (old_dir / ".venv" / "bin").mkdir(parents=True)
+            fake_py = old_dir / ".venv" / "bin" / "python3"
+            fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_py.chmod(0o755)
+
+            # Create a WAL-mode SQLite DB in old_dir with active campaign data
+            old_db = old_dir / "data" / "campaign.db"
+            c_old = sqlite3.connect(str(old_db))
+            c_old.execute("PRAGMA journal_mode=WAL;")
+            c_old.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);")
+            c_old.execute("INSERT INTO kv VALUES ('title', 'Curse of Strahd v2.0');")
+            c_old.commit()
+            c_old.close()
+            (old_dir / "data" / "maps" / "old_dungeon.png").write_bytes(b"\x89PNG\r\n\x1a\nOLDMAP")
+
+            # Seed pre-existing data in new_dir so safety backup is exercised
+            (new_dir / "data").mkdir(parents=True)
+            (new_dir / "data" / "campaign.db").write_bytes(b"preexisting-placeholder")
+
+            # Pointing directly at old .venv resolves parent project root & explicit venv
+            resolved_root, resolved_venv = upgrade._resolve_source_root(str(old_dir / ".venv"))
+            self.assertEqual(resolved_root, old_dir.resolve())
+            self.assertEqual(resolved_venv, (old_dir / ".venv").resolve())
+
+            res_link = upgrade.run_upgrade(str(old_dir), dst_root=new_dir, link_venv=True, no_pip=True)
+            self.assertTrue(res_link["data"]["db_copied"])
+            self.assertEqual(res_link["data"]["maps_copied"], 1)
+            self.assertIsNotNone(res_link["data"]["backup_dir"])
+            self.assertTrue(Path(res_link["data"]["backup_dir"]).is_dir())
+            self.assertEqual(res_link["env"]["status"], "linked")
+            linked_txt = (new_dir / ".dnd_linked_venv").read_text(encoding="utf-8").strip()
+            self.assertEqual(linked_txt, str(fake_py.resolve()))
+            self.assertEqual(
+                (new_dir / "data" / "maps" / "old_dungeon.png").read_bytes(),
+                b"\x89PNG\r\n\x1a\nOLDMAP",
+            )
+
+            c_new = sqlite3.connect(str(new_dir / "data" / "campaign.db"))
+            row = c_new.execute("SELECT v FROM kv WHERE k = 'title';").fetchone()
+            c_new.close()
+            self.assertEqual(row, ("Curse of Strahd v2.0",))
+
+            # Data-only migration skips venv cleanly
+            new_dir_2.mkdir(parents=True)
+            res_data = upgrade.run_upgrade(str(old_dir), dst_root=new_dir_2, data_only=True, no_pip=True)
+            self.assertTrue(res_data["data"]["db_copied"])
+            self.assertEqual(res_data["env"]["status"], "skipped")
+            self.assertFalse((new_dir_2 / ".dnd_linked_venv").exists())
+
+        # 2. Low Detail Mode, On-Demand Render Loop & Pointer Mode Frontend Contract
+        with urllib.request.urlopen(f"{BASE_URL}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+        self.assertIn('id="btn-low-detail-toggle"', html)
+        self.assertIn('id="btn-top-pointer-mode"', html)
+        self.assertIn('id="btn-rail-pointer-mode"', html)
+        self.assertIn('id="pointer-mode-banner"', html)
+
+        with urllib.request.urlopen(f"{BASE_URL}/static/js/theme-init.js", timeout=5) as resp:
+            init_js = resp.read().decode("utf-8")
+        self.assertIn("dnd_tabletop_low_detail_v1", init_js)
+
+        with urllib.request.urlopen(f"{BASE_URL}/static/css/styles.css", timeout=5) as resp:
+            css = resp.read().decode("utf-8")
+        self.assertIn('data-low-detail="true"', css)
+        self.assertIn("body.pointer-mode-player", css)
+
+        with urllib.request.urlopen(f"{BASE_URL}/static/js/map.js", timeout=5) as resp:
+            map_js = resp.read().decode("utf-8")
+        self.assertIn("requestRender()", map_js)
+        self.assertIn("_scheduleNextFrameIfNeeded(", map_js)
+        self.assertIn("_drawRemotePointers(", map_js)
+        self.assertIn("isPointerModeForViewer()", map_js)
+        self.assertNotIn("requestAnimationFrame(tick)", map_js)
+
+        # 3. DM Pointer Mode End-to-End WebSocket Behavior (Player Lockout + Live Pointers + DM Unlocked)
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        dm_token = dm_auth["token"]
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_token}", timeout=5)
+        ws_p1 = None
+        ws_p2 = None
+        try:
+            ws_recv_until(ws_dm, "state")
+            ws_call(ws_dm, "v21_reset", "reset_campaign", {})
+
+            _, p1_auth = http_json("POST", "/api/auth/player", {"name": "Alice", "character_name": "Aria"})
+            _, p2_auth = http_json("POST", "/api/auth/player", {"name": "Bob", "character_name": "Bram"})
+            p1_id, p1_tok = p1_auth["player_id"], p1_auth["token"]
+            p2_id, p2_tok = p2_auth["player_id"], p2_auth["token"]
+
+            ws_p1 = websocket.create_connection(f"{WS_URL}?role=player&player_id={p1_id}&token={p1_tok}", timeout=5)
+            ws_p2 = websocket.create_connection(f"{WS_URL}?role=player&player_id={p2_id}&token={p2_tok}", timeout=5)
+            st_p1 = ws_recv_until(ws_p1, "state")["data"]
+            ws_recv_until(ws_p2, "state")
+
+            self.assertFalse(st_p1["settings"].get("pointer_mode_active", False))
+            active_map_id = st_p1["active_map_id"]
+            p1_token_obj = next(t for t in st_p1["tokens"] if t.get("owner_player_id") == p1_id)
+
+            # While Pointer Mode is OFF, player_pointer is rejected
+            ack_off, _ = ws_call(ws_p1, "v21_ptr_off", "player_pointer", {"map_id": active_map_id, "x": 100, "y": 100})
+            self.assertFalse(ack_off["ok"])
+
+            # DM activates Pointer Mode
+            ack_on, st_after_on = ws_call(ws_dm, "v21_ptr_on", "update_settings", {"pointer_mode_active": True})
+            self.assertTrue(ack_on["ok"])
+            self.assertTrue(st_after_on["settings"]["pointer_mode_active"])
+            ws_recv_until(ws_p1, "state")
+            ws_recv_until(ws_p2, "state")
+
+            # Player actions (moving token, rolling dice) MUST be blocked during Pointer Mode
+            ack_blk_move, _ = ws_call(
+                ws_p1,
+                "v21_blk_move",
+                "move_token",
+                {"token_id": p1_token_obj["id"], "x": 300, "y": 300},
+            )
+            self.assertFalse(ack_blk_move["ok"])
+            self.assertIn("Pointer Mode", ack_blk_move["error"])
+
+            ack_blk_roll, _ = ws_call(ws_p1, "v21_blk_roll", "roll_dice", {"formula": "1d20", "label": "Blocked"})
+            self.assertFalse(ack_blk_roll["ok"])
+            self.assertIn("Pointer Mode", ack_blk_roll["error"])
+
+            # DM controls MUST remain 100% unlocked during Pointer Mode
+            ack_dm_move, _ = ws_call(
+                ws_dm,
+                "v21_dm_move",
+                "move_token",
+                {"token_id": p1_token_obj["id"], "x": 350, "y": 240},
+            )
+            self.assertTrue(ack_dm_move["ok"])
+            ack_dm_chest, _ = ws_call(
+                ws_dm,
+                "v21_dm_chest",
+                "add_chest",
+                {"map_id": active_map_id, "name": "DM Unlocked Chest", "x": 500, "y": 320, "locked": False, "items": []},
+            )
+            self.assertTrue(ack_dm_chest["ok"])
+
+            # Player 1 points on the map -> BOTH DM and Player 2 receive live pointer broadcast with authoritative identity
+            ws_p1.send(
+                json.dumps(
+                    {
+                        "action": "player_pointer",
+                        "payload": {
+                            "map_id": active_map_id,
+                            "x": 420.5,
+                            "y": 260.2,
+                            "active": True,
+                            "pulse": True,
+                        },
+                    }
+                )
+            )
+            dm_ptr_msg = ws_recv_until(ws_dm, "player_pointer")
+            p2_ptr_msg = ws_recv_until(ws_p2, "player_pointer")
+            for msg in (dm_ptr_msg, p2_ptr_msg):
+                ptr = msg["pointer"]
+                self.assertEqual(ptr["id"], p1_id)
+                self.assertEqual(ptr["label"], "Aria")
+                self.assertEqual(ptr["map_id"], active_map_id)
+                self.assertEqual(ptr["x"], 420.5)
+                self.assertEqual(ptr["y"], 260.2)
+                self.assertTrue(ptr["active"])
+                self.assertTrue(ptr["pulse"])
+
+            # DM disables Pointer Mode -> active pointers are cleared and normal player actions resume
+            ack_dis, st_after_off = ws_call(ws_dm, "v21_ptr_disable", "update_settings", {"pointer_mode_active": False})
+            self.assertTrue(ack_dis["ok"])
+            self.assertFalse(st_after_off["settings"]["pointer_mode_active"])
+            clear_msg = ws_recv_until(ws_p2, "player_pointer")
+            self.assertEqual(clear_msg["pointer"]["id"], p1_id)
+            self.assertFalse(clear_msg["pointer"]["active"])
+
+            ack_unblk, _ = ws_call(
+                ws_p1,
+                "v21_unblk_move",
+                "move_token",
+                {"token_id": p1_token_obj["id"], "x": 380, "y": 260},
+            )
+            self.assertTrue(ack_unblk["ok"])
+        finally:
+            if ws_p1:
+                ws_p1.close()
+            if ws_p2:
+                ws_p2.close()
+            ws_dm.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,3 +25,13 @@
   document.documentElement.dataset.theme = prefersLight ? "light" : "dark";
   if (meta) meta.content = "light dark";
 })();
+
+(() => {
+  try {
+    if (localStorage.getItem("dnd_tabletop_low_detail_v1") === "1") {
+      document.documentElement.dataset.lowDetail = "true";
+    }
+  } catch {
+    // ignore
+  }
+})();

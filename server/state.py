@@ -138,6 +138,7 @@ class CampaignManager:
         self.connections: list[ClientConnection] = []
         self._lock = asyncio.Lock()
         self.dm_viewport: dict[str, Any] | None = None
+        self.active_pointers: dict[str, dict[str, Any]] = {}
         self.state = self._load_or_init(dm_pin)
 
     def _load_or_init(self, dm_pin: str) -> dict[str, Any]:
@@ -341,6 +342,11 @@ class CampaignManager:
     async def unregister_connection(self, conn: ClientConnection) -> None:
         if conn in self.connections:
             self.connections.remove(conn)
+        ptr_key = conn.player_id if conn.player_id else ("dm" if conn.role == "dm" else None)
+        if ptr_key and ptr_key in self.active_pointers:
+            old = self.active_pointers.pop(ptr_key, None)
+            if old:
+                await self.broadcast_player_pointer({**old, "active": False, "pulse": False})
         await self.broadcast_state()
 
     async def send_to_conn(self, conn: ClientConnection, payload: dict[str, Any]) -> bool:
@@ -402,6 +408,18 @@ class CampaignManager:
                 preview_as_player_id=conn.preview_as_player_id,
             )
             ok = await self.send_to_conn(conn, {"type": "state", "data": view})
+            if not ok:
+                dead.append(conn)
+        for d in dead:
+            if d in self.connections:
+                self.connections.remove(d)
+
+    async def broadcast_player_pointer(self, pointer: dict[str, Any]) -> None:
+        """Broadcast a lightweight live map pointer update to all connected clients (zero DB write)."""
+        dead: list[ClientConnection] = []
+        msg = {"type": "player_pointer", "pointer": pointer}
+        for conn in list(self.connections):
+            ok = await self.send_to_conn(conn, msg)
             if not ok:
                 dead.append(conn)
         for d in dead:
@@ -1171,11 +1189,67 @@ class CampaignManager:
                     await self.broadcast_dm_viewport(self.dm_viewport)
                 return {"ok": True}
 
+            # --- Live Map Pointer (Pointer Mode — ultra-lightweight ephemeral broadcast, zero DB writes) ---
+            if action == "player_pointer":
+                ptr_mode = bool(self.state["settings"].get("pointer_mode_active", False))
+                if not is_dm and not ptr_mode:
+                    return {"ok": False, "error": "Pointer Mode is currently off."}
+                if not is_dm and self.state["settings"].get("master_control_active", False):
+                    return {"ok": False, "error": "DM Master Control is active."}
+                ptr_map_id = str(payload.get("map_id") or self.state["active_map_id"])
+                active = bool(payload.get("active", True))
+                pulse = bool(payload.get("pulse", False))
+                try:
+                    px = round(float(payload.get("x", 0)), 1)
+                    py = round(float(payload.get("y", 0)), 1)
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": "Invalid pointer coordinates."}
+
+                if is_dm and not conn.preview_as_player_id:
+                    ptr_key = "dm"
+                    label = "DM"
+                    color = "#f59e0b"
+                else:
+                    eff_pid = conn.preview_as_player_id if (is_dm and conn.preview_as_player_id) else player_id
+                    p = self.find_player(eff_pid)
+                    ptr_key = str(eff_pid or "player")
+                    label = (
+                        (p["sheet"].get("character_name") or p["name"])
+                        if p
+                        else "Player"
+                    )
+                    color = p["color"] if p else "#3b82f6"
+
+                ptr_obj = {
+                    "id": ptr_key,
+                    "map_id": ptr_map_id,
+                    "x": px,
+                    "y": py,
+                    "label": str(label)[:40],
+                    "color": str(color)[:24],
+                    "active": active,
+                    "pulse": pulse,
+                    "ts": now_ts(),
+                }
+                if active:
+                    self.active_pointers[ptr_key] = ptr_obj
+                else:
+                    self.active_pointers.pop(ptr_key, None)
+                await self.broadcast_player_pointer(ptr_obj)
+                return {"ok": True}
+
             # --- Master Control Lockout (locks all player controls while mirroring DM screen) ---
             if not is_dm and self.state["settings"].get("master_control_active", False):
                 return {
                     "ok": False,
                     "error": "DM Master Control is active — your screen is mirroring the DM and controls are locked.",
+                }
+
+            # --- Pointer Mode Lockout (players can ONLY see the map and point with their cursor; DM stays 100% unlocked!) ---
+            if not is_dm and self.state["settings"].get("pointer_mode_active", False):
+                return {
+                    "ok": False,
+                    "error": "Pointer Mode is active — only pointing on the map is enabled.",
                 }
 
             # --- Map Ping ---
@@ -1197,9 +1271,14 @@ class CampaignManager:
             if action == "update_settings":
                 if not is_dm:
                     return {"ok": False, "error": "Only the DM can change campaign settings."}
+                prev_ptr_mode = bool(self.state["settings"].get("pointer_mode_active", False))
                 for key, val in payload.items():
                     if key in self.state["settings"]:
                         self.state["settings"][key] = val
+                if prev_ptr_mode and not bool(self.state["settings"].get("pointer_mode_active", False)):
+                    for old in list(self.active_pointers.values()):
+                        await self.broadcast_player_pointer({**old, "active": False, "pulse": False})
+                    self.active_pointers.clear()
                 self.save()
                 await self.broadcast_state()
                 return {"ok": True}

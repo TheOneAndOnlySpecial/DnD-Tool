@@ -7,7 +7,9 @@ __pycache__/
 venv/
 .pytest_cache/
 
-# Runtime SQLite database & user-uploaded maps
+# Runtime SQLite database, local migration pointers & user-uploaded maps
+.dnd_linked_venv
+data_backup_*/
 data/*.db
 data/*.db-shm
 data/*.db-wal

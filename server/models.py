@@ -96,6 +96,7 @@ def default_settings(dm_pin: str = "1234") -> dict[str, Any]:
         "map_visible_to_players": True,
         "freeze_all_tokens": False,
         "master_control_active": False,
+        "pointer_mode_active": False,
         "enemy_hp_visibility": "status",  # "hidden" | "status" | "exact"
         "show_enemy_names": True,
         "allow_player_trading": True,

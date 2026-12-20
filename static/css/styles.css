@@ -2308,6 +2308,71 @@ button, .btn, .rail-btn, .size-btn, .subtab, .ctx-item, .slot-pip, .seat-btn, .d
 }
 
 /* =========================================================
+   POINTER MODE (MAP-ONLY PLAYER LOCKDOWN) & LOW DETAIL MODE
+   ========================================================= */
+.pointer-mode-banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 14px;
+  font-size: 12px;
+  background: linear-gradient(90deg, rgba(37, 99, 235, 0.28), rgba(59, 130, 246, 0.22), rgba(37, 99, 235, 0.28));
+  border-bottom: 1px solid rgba(96, 165, 250, 0.45);
+  color: var(--text-primary);
+  text-align: center;
+  z-index: 26;
+}
+
+.btn.pointer-active-btn {
+  background: linear-gradient(135deg, #2563eb, #1d4ed8);
+  border-color: #60a5fa;
+  color: #ffffff;
+}
+
+/* Lock down Player UI completely to full-bleed Map + Pointing only (DM stays 100% unlocked!) */
+body.pointer-mode-player #side-toolbar,
+body.pointer-mode-player #side-panel,
+body.pointer-mode-player #token-quickbar,
+body.pointer-mode-player #player-roll-prompt-banner,
+body.pointer-mode-player #initiative-bar,
+body.pointer-mode-player #map-nav-breadcrumb,
+body.pointer-mode-player #ctx-menu {
+  display: none !important;
+}
+
+body.pointer-mode-player #map-canvas {
+  cursor: crosshair !important;
+}
+
+/* Low Detail Mode: strip expensive GPU blurs, shadows, and animations for low-power devices */
+:root[data-low-detail="true"] *,
+:root[data-low-detail="true"] *::before,
+:root[data-low-detail="true"] *::after,
+:root[data-low-detail="true"] dialog.modal-dialog::backdrop {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  animation: none !important;
+  transition-duration: 0.01ms !important;
+}
+
+:root[data-low-detail="true"] .topbar,
+:root[data-low-detail="true"] .side-panel,
+:root[data-low-detail="true"] .floating-init-bar,
+:root[data-low-detail="true"] .floating-fog-bar,
+:root[data-low-detail="true"] .floating-zoom-bar,
+:root[data-low-detail="true"] .token-quickbar,
+:root[data-low-detail="true"] .ctx-menu,
+:root[data-low-detail="true"] .toast,
+:root[data-low-detail="true"] .spotlight-card,
+:root[data-low-detail="true"] .roll-prompt-card,
+:root[data-low-detail="true"] .map-hint-pill {
+  background: var(--bg-panel) !important;
+  box-shadow: none !important;
+}
+
+/* =========================================================
    OFFSCREEN LIST RENDERING & REDUCED MOTION ACCESSIBILITY
    ========================================================= */
 .side-panel-body .dict-card,
