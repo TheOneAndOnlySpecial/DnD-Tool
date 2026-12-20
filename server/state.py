@@ -15,6 +15,7 @@ from fastapi import WebSocket
 
 from .db import CampaignDB
 from .models import (
+    ENCOUNTER_BUILDER_BACKGROUNDS,
     PLAYER_COLORS,
     SKILL_LIST,
     TOKEN_SIZE_SCALES,
@@ -156,6 +157,12 @@ class CampaignManager:
             for k, v in defaults["settings"].items():
                 if k not in loaded["settings"]:
                     loaded["settings"][k] = v
+            def_perms = default_permissions()
+            for p in loaded.get("players") or []:
+                perms = p.setdefault("permissions", {})
+                for pk, pv in def_perms.items():
+                    if pk not in perms:
+                        perms[pk] = copy.deepcopy(pv)
             if dm_pin and dm_pin != "1234":
                 loaded["settings"]["dm_pin"] = dm_pin
             self.db.save_state(loaded)
@@ -233,6 +240,8 @@ class CampaignManager:
             "enemy_templates": default_enemy_templates(),
             "item_templates": default_item_templates(),
             "encounter_packs": default_encounter_packs(),
+            "builder_encounters": [],
+            "active_builder_combat": None,
             "handouts": default_handouts(),
             "active_spotlight": None,
             "shops": default_shops(),
@@ -325,6 +334,22 @@ class CampaignManager:
         for inv in self.state["shared_inventories"]:
             if inv["id"] == inv_id:
                 return inv
+        return None
+
+    def is_encounter_builder(self, player_id: str | None) -> bool:
+        if not player_id:
+            return False
+        p = self.find_player(player_id)
+        if not p:
+            return False
+        return bool((p.get("permissions") or {}).get("is_encounter_builder", False))
+
+    def find_builder_encounter(self, encounter_id: str | None) -> dict[str, Any] | None:
+        if not encounter_id:
+            return None
+        for enc in self.state.get("builder_encounters", []):
+            if enc["id"] == encounter_id:
+                return enc
         return None
 
     def connected_player_ids(self) -> set[str]:
@@ -585,6 +610,9 @@ class CampaignManager:
                     "enemy_templates": [],
                     "item_templates": [],
                     "encounter_packs": [],
+                    "builder_encounters": [],
+                    "active_builder_combat": copy.deepcopy(self.state.get("active_builder_combat")),
+                    "encounter_builder_backgrounds": [],
                     "handouts": [],
                     "active_spotlight": copy.deepcopy(self.state.get("active_spotlight")),
                     "shops": [],
@@ -625,6 +653,9 @@ class CampaignManager:
                 "enemy_templates": copy.deepcopy(self.state.get("enemy_templates", [])),
                 "item_templates": copy.deepcopy(self.state.get("item_templates", [])),
                 "encounter_packs": copy.deepcopy(self.state.get("encounter_packs", [])),
+                "builder_encounters": copy.deepcopy(self.state.get("builder_encounters", [])),
+                "active_builder_combat": copy.deepcopy(self.state.get("active_builder_combat")),
+                "encounter_builder_backgrounds": ENCOUNTER_BUILDER_BACKGROUNDS,
                 "handouts": copy.deepcopy(self.state.get("handouts", [])),
                 "active_spotlight": copy.deepcopy(self.state.get("active_spotlight")),
                 "shops": copy.deepcopy(self.state.get("shops", [])),
@@ -698,23 +729,26 @@ class CampaignManager:
             mc.pop("fog_redo", None)
             return mc
 
+        is_eb = (not popout_slim) and bool(my_perms.get("is_encounter_builder", False))
+
         visible_map_objs: dict[str, dict[str, Any]] = {}
         if map_visible and active_map:
             visible_map_objs[active_map["id"]] = active_map
-            parent_id = active_map.get("parent_map_id")
-            if parent_id and bool(settings.get("allow_player_big_map_view", True)):
-                parent_map = self.find_map(parent_id)
-                if parent_map:
-                    visible_map_objs[parent_map["id"]] = parent_map
-            # Include any unlocked rooms so players can freely enter & exit them after first DM approval
-            for rm in self.state.get("maps", []):
-                if rm.get("map_kind") == "room" and rm.get("player_unlocked", False):
-                    visible_map_objs[rm["id"]] = rm
-                    r_parent = rm.get("parent_map_id")
-                    if r_parent and bool(settings.get("allow_player_big_map_view", True)):
-                        pm = self.find_map(r_parent)
-                        if pm:
-                            visible_map_objs[pm["id"]] = pm
+            if not is_eb:
+                parent_id = active_map.get("parent_map_id")
+                if parent_id and bool(settings.get("allow_player_big_map_view", True)):
+                    parent_map = self.find_map(parent_id)
+                    if parent_map:
+                        visible_map_objs[parent_map["id"]] = parent_map
+                # Include any unlocked rooms so players can freely enter & exit them after first DM approval
+                for rm in self.state.get("maps", []):
+                    if rm.get("map_kind") == "room" and rm.get("player_unlocked", False):
+                        visible_map_objs[rm["id"]] = rm
+                        r_parent = rm.get("parent_map_id")
+                        if r_parent and bool(settings.get("allow_player_big_map_view", True)):
+                            pm = self.find_map(r_parent)
+                            if pm:
+                                visible_map_objs[pm["id"]] = pm
             # When DM Master Control / Screen Mirror is active, ensure the mirrored DM map is available (still filtered with Player Fog of War!)
             if master_control and self.dm_viewport and self.dm_viewport.get("map_id"):
                 dm_m = self.find_map(self.dm_viewport["map_id"])
@@ -740,7 +774,18 @@ class CampaignManager:
                 tc = copy.deepcopy(t)
                 for secret_key in ("notes", "ac", "cr", "speed", "creature_type", "abilities", "attacks", "traits", "hp_bar_visible"):
                     tc.pop(secret_key, None)
-                if tc["faction"] == "enemy":
+                is_own_token = bool(effective_player_id and t.get("owner_player_id") == effective_player_id)
+                if is_eb and (tc["faction"] == "enemy" or not is_own_token):
+                    # Encounter Builder tracks locations only — NEVER expose stats/HP/status for enemies or other players!
+                    if tc["faction"] == "enemy" and not show_enemy_names:
+                        tc["name"] = "Unknown Foe"
+                    tc["hp"] = None
+                    tc["max_hp"] = None
+                    tc["temp_hp"] = None
+                    tc["hp_ratio"] = None
+                    tc["temp_hp_ratio"] = None
+                    tc["hp_status"] = None
+                elif tc["faction"] == "enemy":
                     if not show_enemy_names:
                         tc["name"] = "Unknown Foe"
                     raw_hp = int(t.get("hp") or 0)
@@ -807,12 +852,12 @@ class CampaignManager:
                             it["description"] = "Unidentified item — ask your DM."
                 chests_out.append(chc)
 
-        # Filter players & sheets (slimmed for pop-out TV displays)
+        # Filter players & sheets (slimmed for pop-out TV displays & Encounter Builder privacy)
         if popout_slim:
             players_out = _slim_players()
             shared_out = []
         else:
-            can_see_others = bool(
+            can_see_others = (not is_eb) and bool(
                 settings.get("allow_players_view_other_sheets", True)
                 and my_perms.get("can_view_other_sheets", True)
             )
@@ -829,6 +874,19 @@ class CampaignManager:
                     else:
                         pc["is_readonly"] = not bool(my_perms.get("can_edit_sheet", True))
                     players_out.append(pc)
+                elif is_eb:
+                    players_out.append(
+                        {
+                            "id": p["id"],
+                            "name": p["name"],
+                            "color": p["color"],
+                            "connected": p["id"] in online_ids,
+                            "sheet_hidden": True,
+                            "sheet": {
+                                "character_name": p["sheet"].get("character_name", p["name"]),
+                            },
+                        }
+                    )
                 else:
                     players_out.append(
                         {
@@ -1022,6 +1080,17 @@ class CampaignManager:
             "chests": chests_out,
             "players": players_out,
             "shared_inventories": shared_out,
+            "builder_encounters": (
+                [
+                    copy.deepcopy(e)
+                    for e in self.state.get("builder_encounters", [])
+                    if e.get("owner_player_id") == effective_player_id
+                ]
+                if is_eb
+                else []
+            ),
+            "active_builder_combat": copy.deepcopy(self.state.get("active_builder_combat")),
+            "encounter_builder_backgrounds": ENCOUNTER_BUILDER_BACKGROUNDS if is_eb else [],
             "dm_threads": my_threads,
             "roll_prompts": prompts_out,
             "handouts": handouts_out,
@@ -1044,12 +1113,16 @@ class CampaignManager:
             return False
         if self.state["settings"].get("master_control_active", False):
             return False
+        if self.state["settings"].get("pointer_mode_active", False):
+            return False
         if self.state["settings"].get("freeze_all_tokens", False):
             return False
         player = self.find_player(player_id)
         if not player:
             return False
         perms = player.get("permissions") or default_permissions()
+        if perms.get("is_encounter_builder", False):
+            return True
         if token.get("owner_player_id") == player_id and perms.get("can_move_own_token", True):
             return True
         if token["id"] in (perms.get("controlled_token_ids") or []):
@@ -1370,9 +1443,11 @@ class CampaignManager:
                 if not target:
                     return {"ok": False, "error": "Player not found."}
                 perms = payload.get("permissions") or {}
+                allowed_perm_keys = default_permissions()
+                target_perms = target.setdefault("permissions", default_permissions())
                 for k, v in perms.items():
-                    if k in target["permissions"]:
-                        target["permissions"][k] = v
+                    if k in allowed_perm_keys:
+                        target_perms[k] = v
                 self.save()
                 await self.broadcast_state()
                 return {"ok": True}
@@ -5158,6 +5233,608 @@ class CampaignManager:
                 each_gp_str = f"{each_cp // 100} gp" + (f" {(each_cp % 100) // 10} sp" if (each_cp % 100) // 10 else "") + (f" {each_cp % 10} cp" if each_cp % 10 else "")
                 await self.send_toast(f"Party Loot Split! Each hero received {each_gp_str.strip()} ({n} players).", level="success")
                 return {"ok": True, "each_cp": each_cp, "remainder_cp": rem_cp, "recipients": n}
+
+            # --- Encounter Builder Role (Player-built location-only rooms + DM approval to load + Close Combat) ---
+            if action == "builder_create_encounter":
+                if not (is_dm or self.is_encounter_builder(player_id)):
+                    return {"ok": False, "error": "Only the DM or an assigned Encounter Builder can create encounter rooms."}
+                bg_id = str(payload.get("background_id") or "cave").strip().lower()
+                bg = next((b for b in ENCOUNTER_BUILDER_BACKGROUNDS if b["id"] == bg_id), ENCOUNTER_BUILDER_BACKGROUNDS[0])
+                enc_name = str(payload.get("name") or "").strip()[:60] or f"{bg['name']} Encounter"
+                owner_p = self.find_player(player_id) if player_id else None
+                owner_name = (
+                    (owner_p["sheet"].get("character_name") or owner_p["name"])
+                    if owner_p
+                    else "DM"
+                )
+                tokens: list[dict[str, Any]] = []
+                if payload.get("include_party", True):
+                    for idx_p, pl in enumerate(self.state.get("players", [])):
+                        py = 220.0 + (idx_p % 6) * 105.0
+                        px = 240.0 + (idx_p // 6) * 100.0
+                        tokens.append(
+                            {
+                                "id": new_id("btok"),
+                                "name": str((pl.get("sheet") or {}).get("character_name") or pl["name"])[:48],
+                                "faction": "player",
+                                "owner_player_id": pl["id"],
+                                "size": "medium",
+                                "x": round(px, 1),
+                                "y": round(py, 1),
+                                "color": str(pl.get("color") or "#2563eb"),
+                            }
+                        )
+                ts = now_ts()
+                enc = {
+                    "id": new_id("benc"),
+                    "owner_player_id": player_id if not is_dm else None,
+                    "owner_name": owner_name,
+                    "name": enc_name,
+                    "background_id": bg["id"],
+                    "image_url": bg["image_url"],
+                    "width": int(bg.get("width", 1600)),
+                    "height": int(bg.get("height", 1000)),
+                    "grid_enabled": bool(payload.get("grid_enabled", True)),
+                    "grid_size": max(24, min(160, int(payload.get("grid_size", bg.get("grid_size", 64))))),
+                    "tokens": tokens,
+                    "created_at": ts,
+                    "updated_at": ts,
+                }
+                self.state.setdefault("builder_encounters", []).append(enc)
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "encounter": copy.deepcopy(enc)}
+
+            if action == "builder_update_encounter":
+                if not (is_dm or self.is_encounter_builder(player_id)):
+                    return {"ok": False, "error": "Encounter Builder permission required."}
+                enc = self.find_builder_encounter(payload.get("encounter_id"))
+                if not enc:
+                    return {"ok": False, "error": "Encounter room not found."}
+                if not is_dm and enc.get("owner_player_id") != player_id:
+                    return {"ok": False, "error": "You can only edit your own encounter rooms."}
+                if "name" in payload:
+                    nm = str(payload.get("name") or "").strip()[:60]
+                    if nm:
+                        enc["name"] = nm
+                if "background_id" in payload:
+                    bg_id = str(payload.get("background_id") or "").strip().lower()
+                    bg = next((b for b in ENCOUNTER_BUILDER_BACKGROUNDS if b["id"] == bg_id), None)
+                    if not bg:
+                        return {"ok": False, "error": "Invalid premade battle background."}
+                    enc["background_id"] = bg["id"]
+                    enc["image_url"] = bg["image_url"]
+                    enc["width"] = int(bg.get("width", 1600))
+                    enc["height"] = int(bg.get("height", 1000))
+                if "grid_enabled" in payload:
+                    enc["grid_enabled"] = bool(payload["grid_enabled"])
+                if "grid_size" in payload:
+                    try:
+                        enc["grid_size"] = max(24, min(160, int(payload["grid_size"])))
+                    except (TypeError, ValueError):
+                        pass
+                enc["updated_at"] = now_ts()
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "encounter": copy.deepcopy(enc)}
+
+            if action == "builder_delete_encounter":
+                if not (is_dm or self.is_encounter_builder(player_id)):
+                    return {"ok": False, "error": "Encounter Builder permission required."}
+                enc = self.find_builder_encounter(payload.get("encounter_id"))
+                if not enc:
+                    return {"ok": False, "error": "Encounter room not found."}
+                if not is_dm and enc.get("owner_player_id") != player_id:
+                    return {"ok": False, "error": "You can only delete your own encounter rooms."}
+                enc_id = enc["id"]
+                self.state["builder_encounters"] = [
+                    e for e in self.state.get("builder_encounters", []) if e["id"] != enc_id
+                ]
+                self.state["approvals"] = [
+                    a
+                    for a in self.state.get("approvals", [])
+                    if not (
+                        a.get("action_type") == "load_builder_encounter"
+                        and (a.get("payload") or {}).get("encounter_id") == enc_id
+                    )
+                ]
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "builder_add_token":
+                if not (is_dm or self.is_encounter_builder(player_id)):
+                    return {"ok": False, "error": "Encounter Builder permission required."}
+                enc = self.find_builder_encounter(payload.get("encounter_id"))
+                if not enc:
+                    return {"ok": False, "error": "Encounter room not found."}
+                if not is_dm and enc.get("owner_player_id") != player_id:
+                    return {"ok": False, "error": "You can only edit your own encounter rooms."}
+                faction = str(payload.get("faction") or "enemy").strip().lower()
+                if faction not in ("enemy", "player"):
+                    faction = "enemy"
+                enc_tokens = enc.setdefault("tokens", [])
+                ew = float(enc.get("width", 1600))
+                eh = float(enc.get("height", 1000))
+                added: list[dict[str, Any]] = []
+
+                if faction == "player":
+                    target_pid = str(payload.get("owner_player_id") or "")
+                    target_p = self.find_player(target_pid)
+                    if not target_p:
+                        return {"ok": False, "error": "Selected player not found."}
+                    if any(t.get("owner_player_id") == target_pid for t in enc_tokens):
+                        return {"ok": False, "error": "That player is already placed in this room."}
+                    idx_p = sum(1 for t in enc_tokens if t.get("faction") == "player")
+                    px = float(payload["x"]) if "x" in payload and payload["x"] is not None else 240.0 + (idx_p // 6) * 100.0
+                    py = float(payload["y"]) if "y" in payload and payload["y"] is not None else 220.0 + (idx_p % 6) * 105.0
+                    btok = {
+                        "id": new_id("btok"),
+                        "name": str((target_p.get("sheet") or {}).get("character_name") or target_p["name"])[:48],
+                        "faction": "player",
+                        "owner_player_id": target_p["id"],
+                        "size": "medium",
+                        "x": round(max(20.0, min(ew - 20.0, px)), 1),
+                        "y": round(max(20.0, min(eh - 20.0, py)), 1),
+                        "color": str(target_p.get("color") or "#2563eb"),
+                    }
+                    enc_tokens.append(btok)
+                    added.append(btok)
+                else:
+                    base_name = str(payload.get("name") or "Monster").strip()[:48] or "Monster"
+                    size = str(payload.get("size") or "medium").strip().lower()
+                    if size not in TOKEN_SIZE_SCALES:
+                        size = "medium"
+                    try:
+                        count = max(1, min(10, int(payload.get("count", 1))))
+                    except (TypeError, ValueError):
+                        count = 1
+                    existing_e = sum(1 for t in enc_tokens if t.get("faction") == "enemy")
+                    for i in range(count):
+                        seq = existing_e + i
+                        if "x" in payload and payload["x"] is not None:
+                            px = float(payload["x"]) + (i % 3) * 84.0
+                        else:
+                            px = 1120.0 + (seq % 4) * 95.0
+                        if "y" in payload and payload["y"] is not None:
+                            py = float(payload["y"]) + (i // 3) * 84.0
+                        else:
+                            py = 240.0 + ((seq // 4) % 5) * 105.0
+                        lbl = f"{base_name} {i + 1}" if count > 1 else base_name
+                        btok = {
+                            "id": new_id("btok"),
+                            "name": lbl[:48],
+                            "faction": "enemy",
+                            "owner_player_id": None,
+                            "size": size,
+                            "x": round(max(20.0, min(ew - 20.0, px)), 1),
+                            "y": round(max(20.0, min(eh - 20.0, py)), 1),
+                            "color": "#dc2626",
+                        }
+                        enc_tokens.append(btok)
+                        added.append(btok)
+
+                enc["updated_at"] = now_ts()
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "tokens": copy.deepcopy(added)}
+
+            if action == "builder_move_token":
+                if not (is_dm or self.is_encounter_builder(player_id)):
+                    return {"ok": False, "error": "Encounter Builder permission required."}
+                enc = self.find_builder_encounter(payload.get("encounter_id"))
+                if not enc:
+                    return {"ok": False, "error": "Encounter room not found."}
+                if not is_dm and enc.get("owner_player_id") != player_id:
+                    return {"ok": False, "error": "You can only edit your own encounter rooms."}
+                tid = str(payload.get("token_id") or "")
+                tok = next((t for t in enc.get("tokens", []) if t["id"] == tid), None)
+                if not tok:
+                    return {"ok": False, "error": "Token not found in encounter room."}
+                ew = float(enc.get("width", 1600))
+                eh = float(enc.get("height", 1000))
+                try:
+                    nx = max(20.0, min(ew - 20.0, float(payload.get("x", tok["x"]))))
+                    ny = max(20.0, min(eh - 20.0, float(payload.get("y", tok["y"]))))
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": "Invalid token coordinates."}
+                tok["x"] = round(nx, 1)
+                tok["y"] = round(ny, 1)
+                enc["updated_at"] = now_ts()
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "builder_remove_token":
+                if not (is_dm or self.is_encounter_builder(player_id)):
+                    return {"ok": False, "error": "Encounter Builder permission required."}
+                enc = self.find_builder_encounter(payload.get("encounter_id"))
+                if not enc:
+                    return {"ok": False, "error": "Encounter room not found."}
+                if not is_dm and enc.get("owner_player_id") != player_id:
+                    return {"ok": False, "error": "You can only edit your own encounter rooms."}
+                tid = str(payload.get("token_id") or "")
+                before = len(enc.get("tokens", []))
+                enc["tokens"] = [t for t in enc.get("tokens", []) if t["id"] != tid]
+                if len(enc["tokens"]) == before:
+                    return {"ok": False, "error": "Token not found."}
+                enc["updated_at"] = now_ts()
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "builder_request_load_encounter":
+                if not (is_dm or self.is_encounter_builder(player_id)):
+                    return {"ok": False, "error": "Encounter Builder permission required."}
+                enc = self.find_builder_encounter(payload.get("encounter_id"))
+                if not enc:
+                    return {"ok": False, "error": "Encounter room not found."}
+                if not is_dm and enc.get("owner_player_id") != player_id:
+                    return {"ok": False, "error": "You can only request to load your own encounter rooms."}
+                if is_dm:
+                    # DM skips approval queue and loads immediately
+                    return await self.handle_action(
+                        conn=conn,
+                        action="load_builder_encounter",
+                        payload={"encounter_id": enc["id"]},
+                        bypass_permissions=True,
+                        override_role="dm",
+                        override_player_id=player_id,
+                    )
+                for a in self.state.get("approvals", []):
+                    if (
+                        a.get("action_type") == "load_builder_encounter"
+                        and (a.get("payload") or {}).get("encounter_id") == enc["id"]
+                    ):
+                        return {"ok": False, "error": "Load request is already waiting for DM approval."}
+                me = self.find_player(player_id)
+                req_name = ((me.get("sheet") or {}).get("character_name") or me["name"]) if me else "Encounter Builder"
+                bg = next((b for b in ENCOUNTER_BUILDER_BACKGROUNDS if b["id"] == enc.get("background_id")), None)
+                bg_name = bg["name"] if bg else "Custom"
+                enemy_cnt = sum(1 for t in enc.get("tokens", []) if t.get("faction") == "enemy")
+                player_cnt = sum(1 for t in enc.get("tokens", []) if t.get("faction") == "player")
+                req = {
+                    "id": new_id("apr"),
+                    "player_id": player_id,
+                    "player_name": req_name,
+                    "action_type": "load_builder_encounter",
+                    "summary": f"Load Encounter Room '{enc['name']}' ({bg_name} · {enemy_cnt} monsters, {player_cnt} players)",
+                    "payload": {"encounter_id": enc["id"]},
+                    "created_at": now_ts(),
+                }
+                self.state.setdefault("approvals", []).append(req)
+                self.save()
+                await self.broadcast_state()
+                await self.send_toast(
+                    f"{req_name} requested to load encounter room '{enc['name']}'",
+                    level="warning",
+                    target_role="dm",
+                )
+                return {"ok": True, "request": req}
+
+            if action == "load_builder_encounter":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can approve and load an encounter room."}
+                enc = self.find_builder_encounter(payload.get("encounter_id"))
+                if not enc:
+                    return {"ok": False, "error": "Encounter room no longer exists."}
+
+                prev_abc = self.state.get("active_builder_combat")
+                prev_map_id = None
+                if isinstance(prev_abc, dict) and prev_abc.get("previous_map_id"):
+                    if self.find_map(prev_abc["previous_map_id"]):
+                        prev_map_id = prev_abc["previous_map_id"]
+                if not prev_map_id:
+                    cur_m = self.find_map(self.state.get("active_map_id"))
+                    if cur_m and cur_m.get("map_kind") != "builder_encounter":
+                        prev_map_id = cur_m["id"]
+                    else:
+                        first_std = next(
+                            (m for m in self.state.get("maps", []) if m.get("map_kind") != "builder_encounter"),
+                            None,
+                        )
+                        prev_map_id = first_std["id"] if first_std else self.state.get("active_map_id")
+
+                # Remove any previous live builder_encounter map and its enemy tokens cleanly
+                old_builder_map_ids = {
+                    m["id"] for m in self.state.get("maps", []) if m.get("map_kind") == "builder_encounter"
+                }
+                if old_builder_map_ids:
+                    self.state["maps"] = [
+                        m for m in self.state.get("maps", []) if m["id"] not in old_builder_map_ids
+                    ]
+                    removed_tok_ids = {
+                        t["id"]
+                        for t in self.state.get("tokens", [])
+                        if t["map_id"] in old_builder_map_ids and t.get("faction") != "player"
+                    }
+                    self.state["tokens"] = [
+                        t
+                        for t in self.state.get("tokens", [])
+                        if not (t["map_id"] in old_builder_map_ids and t.get("faction") != "player")
+                    ]
+                    if removed_tok_ids:
+                        self.state["initiative"]["entries"] = [
+                            e
+                            for e in self.state["initiative"].get("entries", [])
+                            if e.get("token_id") not in removed_tok_ids
+                        ]
+
+                live_map = {
+                    "id": new_id("map"),
+                    "name": enc["name"],
+                    "map_kind": "builder_encounter",
+                    "builder_encounter_id": enc["id"],
+                    "builder_owner_player_id": enc.get("owner_player_id"),
+                    "image_url": _sanitize_local_image_url(enc.get("image_url"), "/static/assets/battle_bg_cave.svg"),
+                    "width": int(enc.get("width", 1600)),
+                    "height": int(enc.get("height", 1000)),
+                    "grid_enabled": bool(enc.get("grid_enabled", True)),
+                    "grid_size": max(24, min(160, int(enc.get("grid_size", 64)))),
+                    "grid_opacity": 0.2,
+                    "grid_offset_x": 0,
+                    "grid_offset_y": 0,
+                    "snap_to_grid": True,
+                    "fog_enabled": False,
+                    "fog_default_hidden": False,
+                    "fog_texture_opacity": 0.65,
+                    "fog_strokes": [],
+                    "exploration_mode": False,
+                    "no_go_strokes": [],
+                    "no_go_visible_to_players": False,
+                    "zones": [],
+                    "markers": [],
+                    "annotations": [],
+                    "portals": [],
+                    "decorations": [],
+                }
+                self.state["maps"].append(live_map)
+
+                placed_player_ids: set[str] = set()
+                for bt in enc.get("tokens", []):
+                    if bt.get("faction") == "player" and bt.get("owner_player_id"):
+                        pid = bt["owner_player_id"]
+                        target_p = self.find_player(pid)
+                        if not target_p:
+                            continue
+                        placed_player_ids.add(pid)
+                        existing_tok = next(
+                            (t for t in self.state["tokens"] if t.get("owner_player_id") == pid and t.get("faction") == "player"),
+                            None,
+                        )
+                        if existing_tok:
+                            existing_tok["map_id"] = live_map["id"]
+                            existing_tok["x"] = round(float(bt.get("x", 240)), 1)
+                            existing_tok["y"] = round(float(bt.get("y", 240)), 1)
+                            existing_tok["hidden"] = False
+                        else:
+                            sh = target_p.get("sheet") or {}
+                            self.state["tokens"].append(
+                                {
+                                    "id": new_id("tok"),
+                                    "map_id": live_map["id"],
+                                    "name": str(sh.get("character_name") or target_p["name"]),
+                                    "faction": "player",
+                                    "owner_player_id": pid,
+                                    "size": "medium",
+                                    "x": round(float(bt.get("x", 240)), 1),
+                                    "y": round(float(bt.get("y", 240)), 1),
+                                    "hp": int(sh.get("hp", 20)),
+                                    "max_hp": max(1, int(sh.get("max_hp", 20))),
+                                    "temp_hp": int(sh.get("temp_hp", 0)),
+                                    "hidden": False,
+                                    "conditions": list(sh.get("conditions") or []),
+                                    "color": str(target_p.get("color") or "#2563eb"),
+                                    "notes": "",
+                                }
+                            )
+                    else:
+                        sz = str(bt.get("size") or "medium").lower()
+                        if sz not in TOKEN_SIZE_SCALES:
+                            sz = "medium"
+                        self.state["tokens"].append(
+                            {
+                                "id": new_id("tok"),
+                                "map_id": live_map["id"],
+                                "name": str(bt.get("name") or "Monster")[:48],
+                                "faction": "enemy",
+                                "owner_player_id": None,
+                                "size": sz,
+                                "x": round(float(bt.get("x", 1100)), 1),
+                                "y": round(float(bt.get("y", 400)), 1),
+                                "hp": 10,
+                                "max_hp": 10,
+                                "temp_hp": 0,
+                                "hidden": False,
+                                "conditions": [],
+                                "color": "#dc2626",
+                                "notes": "",
+                            }
+                        )
+
+                # Move any remaining seated player tokens left on old deleted builder maps onto live_map
+                if old_builder_map_ids:
+                    for t in self.state["tokens"]:
+                        if t["map_id"] in old_builder_map_ids and t.get("faction") == "player":
+                            t["map_id"] = live_map["id"]
+
+                self.state["active_map_id"] = live_map["id"]
+                self.state["active_builder_combat"] = {
+                    "map_id": live_map["id"],
+                    "encounter_id": enc["id"],
+                    "encounter_name": enc["name"],
+                    "owner_player_id": enc.get("owner_player_id"),
+                    "previous_map_id": prev_map_id,
+                }
+                self.save()
+                await self.broadcast_state()
+                await self.send_toast(f"Encounter room loaded: {enc['name']}!", level="success")
+                return {"ok": True, "map_id": live_map["id"]}
+
+            if action == "builder_live_add_token":
+                if not (is_dm or self.is_encounter_builder(player_id)):
+                    return {"ok": False, "error": "Encounter Builder permission required."}
+                active_m = self.find_map(self.state.get("active_map_id"))
+                if not active_m or active_m.get("map_kind") != "builder_encounter":
+                    return {"ok": False, "error": "No Encounter Builder combat map is currently active."}
+                faction = str(payload.get("faction") or "enemy").strip().lower()
+                mw = float(active_m.get("width", 1600))
+                mh = float(active_m.get("height", 1000))
+                if faction == "player":
+                    target_pid = str(payload.get("owner_player_id") or "")
+                    target_p = self.find_player(target_pid)
+                    if not target_p:
+                        return {"ok": False, "error": "Player not found."}
+                    existing_tok = next(
+                        (t for t in self.state["tokens"] if t.get("owner_player_id") == target_pid and t.get("faction") == "player"),
+                        None,
+                    )
+                    px = round(max(20.0, min(mw - 20.0, float(payload.get("x", 260)))), 1)
+                    py = round(max(20.0, min(mh - 20.0, float(payload.get("y", 420)))), 1)
+                    if existing_tok:
+                        existing_tok["map_id"] = active_m["id"]
+                        existing_tok["x"] = px
+                        existing_tok["y"] = py
+                        existing_tok["hidden"] = False
+                        self.save()
+                        await self.broadcast_state()
+                        return {"ok": True, "token_id": existing_tok["id"]}
+                    sh = target_p.get("sheet") or {}
+                    tok = {
+                        "id": new_id("tok"),
+                        "map_id": active_m["id"],
+                        "name": str(sh.get("character_name") or target_p["name"]),
+                        "faction": "player",
+                        "owner_player_id": target_pid,
+                        "size": "medium",
+                        "x": px,
+                        "y": py,
+                        "hp": int(sh.get("hp", 20)),
+                        "max_hp": max(1, int(sh.get("max_hp", 20))),
+                        "temp_hp": int(sh.get("temp_hp", 0)),
+                        "hidden": False,
+                        "conditions": list(sh.get("conditions") or []),
+                        "color": str(target_p.get("color") or "#2563eb"),
+                        "notes": "",
+                    }
+                    self.state["tokens"].append(tok)
+                    self.save()
+                    await self.broadcast_state()
+                    return {"ok": True, "token_id": tok["id"]}
+
+                base_name = str(payload.get("name") or "Monster").strip()[:48] or "Monster"
+                sz = str(payload.get("size") or "medium").lower()
+                if sz not in TOKEN_SIZE_SCALES:
+                    sz = "medium"
+                try:
+                    count = max(1, min(6, int(payload.get("count", 1))))
+                except (TypeError, ValueError):
+                    count = 1
+                created_ids: list[str] = []
+                existing_e = sum(
+                    1 for t in self.state["tokens"] if t["map_id"] == active_m["id"] and t.get("faction") == "enemy"
+                )
+                for i in range(count):
+                    seq = existing_e + i
+                    px = float(payload["x"]) + (i % 3) * 84.0 if "x" in payload and payload["x"] is not None else 1100.0 + (seq % 4) * 95.0
+                    py = float(payload["y"]) + (i // 3) * 84.0 if "y" in payload and payload["y"] is not None else 240.0 + ((seq // 4) % 5) * 105.0
+                    tok = {
+                        "id": new_id("tok"),
+                        "map_id": active_m["id"],
+                        "name": f"{base_name} {i + 1}"[:48] if count > 1 else base_name,
+                        "faction": "enemy",
+                        "owner_player_id": None,
+                        "size": sz,
+                        "x": round(max(20.0, min(mw - 20.0, px)), 1),
+                        "y": round(max(20.0, min(mh - 20.0, py)), 1),
+                        "hp": 10,
+                        "max_hp": 10,
+                        "temp_hp": 0,
+                        "hidden": False,
+                        "conditions": [],
+                        "color": "#dc2626",
+                        "notes": "",
+                    }
+                    self.state["tokens"].append(tok)
+                    created_ids.append(tok["id"])
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True, "token_ids": created_ids}
+
+            if action == "builder_live_remove_token":
+                if not (is_dm or self.is_encounter_builder(player_id)):
+                    return {"ok": False, "error": "Encounter Builder permission required."}
+                active_m = self.find_map(self.state.get("active_map_id"))
+                if not active_m or active_m.get("map_kind") != "builder_encounter":
+                    return {"ok": False, "error": "No Encounter Builder combat map is currently active."}
+                tok = self.find_token(payload.get("token_id"))
+                if not tok or tok["map_id"] != active_m["id"]:
+                    return {"ok": False, "error": "Token not found on active encounter map."}
+                if tok.get("faction") != "enemy" and not is_dm:
+                    return {"ok": False, "error": "Encounter Builders can only remove monster tokens from live combat."}
+                self.state["tokens"] = [t for t in self.state["tokens"] if t["id"] != tok["id"]]
+                self.state["initiative"]["entries"] = [
+                    e for e in self.state["initiative"].get("entries", []) if e.get("token_id") != tok["id"]
+                ]
+                self.save()
+                await self.broadcast_state()
+                return {"ok": True}
+
+            if action == "close_builder_combat":
+                if not is_dm:
+                    return {"ok": False, "error": "Only the DM can close an active encounter combat."}
+                abc = self.state.get("active_builder_combat")
+                prev_id = abc.get("previous_map_id") if isinstance(abc, dict) else None
+                return_map = self.find_map(prev_id) if prev_id else None
+                if not return_map or return_map.get("map_kind") == "builder_encounter":
+                    return_map = next(
+                        (m for m in self.state.get("maps", []) if m.get("map_kind") != "builder_encounter"),
+                        None,
+                    )
+                if not return_map:
+                    return {"ok": False, "error": "No campaign map available to return to."}
+
+                builder_map_ids = {
+                    m["id"] for m in self.state.get("maps", []) if m.get("map_kind") == "builder_encounter"
+                }
+                removed_tok_ids = {
+                    t["id"]
+                    for t in self.state.get("tokens", [])
+                    if t["map_id"] in builder_map_ids and t.get("faction") != "player"
+                }
+                self.state["maps"] = [
+                    m for m in self.state.get("maps", []) if m["id"] not in builder_map_ids
+                ]
+                rw = float(return_map.get("width", 1400))
+                rh = float(return_map.get("height", 900))
+                kept_tokens: list[dict[str, Any]] = []
+                p_idx = 0
+                for t in self.state.get("tokens", []):
+                    if t["map_id"] in builder_map_ids:
+                        if t.get("faction") == "player":
+                            t["map_id"] = return_map["id"]
+                            t["x"] = round(max(40.0, min(rw - 40.0, 240.0 + (p_idx % 5) * 90.0)), 1)
+                            t["y"] = round(max(40.0, min(rh - 40.0, 260.0 + (p_idx // 5) * 90.0)), 1)
+                            p_idx += 1
+                            kept_tokens.append(t)
+                    else:
+                        kept_tokens.append(t)
+                self.state["tokens"] = kept_tokens
+                if removed_tok_ids:
+                    self.state["initiative"]["entries"] = [
+                        e
+                        for e in self.state["initiative"].get("entries", [])
+                        if e.get("token_id") not in removed_tok_ids
+                    ]
+                self.state["active_map_id"] = return_map["id"]
+                self.state["active_builder_combat"] = None
+                self.save()
+                await self.broadcast_state()
+                await self.send_toast(
+                    f"DM closed combat and returned to {return_map['name']}.",
+                    level="info",
+                )
+                return {"ok": True, "return_map_id": return_map["id"]}
 
             return {"ok": False, "error": f"Unknown action: {action}"}
 

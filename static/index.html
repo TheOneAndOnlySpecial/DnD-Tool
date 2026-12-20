@@ -176,6 +176,10 @@
           <span class="rail-label">Merchant</span>
           <span id="rail-shop-badge" class="rail-badge rail-badge-grad hidden">OPEN</span>
         </button>
+        <button id="rail-btn-encounter-builder" class="rail-btn hidden" data-panel="encounter-builder" data-tooltip="Encounter Builder" data-help="Build location-only encounter rooms with premade battle backgrounds, place monsters &amp; party tokens (your hero is Green), and request the DM to load them." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+          <span class="rail-label">Encounter Builder</span>
+        </button>
 
         <!-- DM-Only Creation & Control Suite -->
         <div class="rail-divider" id="rail-dm-divider"></div>
@@ -287,6 +291,9 @@
           <span id="top-map-name" class="topbar-meta"></span>
         </div>
         <div class="topbar-right">
+          <button id="btn-top-close-combat" class="btn btn-xs btn-danger-ghost hidden" type="button" data-help="Close the active Encounter Builder combat room, remove temporary monsters, and return everyone to the previous campaign map.">
+            Close Combat
+          </button>
           <button id="btn-top-pointer-mode" class="btn btn-xs btn-toggle" type="button" data-help="Lock player interfaces to map-only view so players can only point with their live cursor on the map (DM panels stay 100% unlocked).">
             Pointer Mode: Off
           </button>

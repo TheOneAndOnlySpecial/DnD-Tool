@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" width="1600" height="1000">
+  <defs>
+    <pattern id="planks" width="128" height="36" patternUnits="userSpaceOnUse">
+      <rect width="128" height="36" fill="#6b4629"/>
+      <rect x="0" y="0" width="128" height="34" fill="#774f2f"/>
+      <line x1="0" y1="35" x2="128" y2="35" stroke="#452b17" stroke-width="2"/>
+      <line x1="64" y1="0" x2="64" y2="18" stroke="#4b2f19" stroke-width="1.5"/>
+      <line x1="18" y1="18" x2="18" y2="36" stroke="#4b2f19" stroke-width="1.5"/>
+    </pattern>
+    <radialGradient id="hearthGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#f59e0b" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="tvShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#000" flood-opacity="0.5"/>
+    </filter>
+  </defs>
+  <!-- Dark outer backdrop -->
+  <rect width="1600" height="1000" fill="#1b1613"/>
+  <!-- Tavern timber floor -->
+  <rect x="110" y="90" width="1380" height="820" rx="10" fill="url(#planks)" stroke="#2c1d13" stroke-width="24"/>
+  <!-- Woven center rug -->
+  <rect x="520" y="340" width="520" height="310" rx="8" fill="#6e272b" stroke="#a67c52" stroke-width="8"/>
+  <rect x="546" y="366" width="468" height="258" rx="4" fill="none" stroke="#d4af7a" stroke-width="2" stroke-dasharray="10 6" opacity="0.65"/>
+  <!-- Long Bar Counter (north-east) -->
+  <g filter="url(#tvShadow)">
+    <path d="M980,104 L1476,104 L1476,300 L1418,300 L1418,195 L1035,195 L1035,310 L980,310 Z" fill="#462b17" stroke="#261509" stroke-width="4"/>
+    <rect x="986" y="182" width="484" height="22" rx="4" fill="#8b5a34" stroke="#2c190c" stroke-width="2"/>
+    <!-- Bar stools -->
+    <g fill="#59361d" stroke="#261509" stroke-width="2.5">
+      <circle cx="1075" cy="232" r="14"/><circle cx="1145" cy="232" r="14"/><circle cx="1215" cy="232" r="14"/>
+      <circle cx="1285" cy="232" r="14"/><circle cx="1355" cy="232" r="14"/>
+    </g>
+    <!-- Ale kegs behind bar -->
+    <g fill="#5a3820" stroke="#2b190d" stroke-width="3">
+      <ellipse cx="1140" cy="140" rx="22" ry="18"/>
+      <ellipse cx="1195" cy="140" rx="22" ry="18"/>
+      <ellipse cx="1250" cy="140" rx="22" ry="18"/>
+    </g>
+  </g>
+  <!-- Stone hearth fireplace (west wall) -->
+  <circle cx="150" cy="495" r="150" fill="url(#hearthGlow)"/>
+  <g filter="url(#tvShadow)">
+    <rect x="98" y="405" width="76" height="180" rx="4" fill="#5b5752" stroke="#272523" stroke-width="5"/>
+    <rect x="112" y="438" width="46" height="114" rx="4" fill="#221916"/>
+    <circle cx="138" cy="495" r="20" fill="#f97316"/>
+    <circle cx="138" cy="495" r="10" fill="#fde047"/>
+  </g>
+  <!-- Wooden stairs (south-east) -->
+  <g fill="#5a3a22" stroke="#2b1a0e" stroke-width="3">
+    <rect x="1310" y="715" width="166" height="182"/>
+    <line x1="1310" y1="745" x2="1476" y2="745"/>
+    <line x1="1310" y1="775" x2="1476" y2="775"/>
+    <line x1="1310" y1="805" x2="1476" y2="805"/>
+    <line x1="1310" y1="835" x2="1476" y2="835"/>
+    <line x1="1310" y1="865" x2="1476" y2="865"/>
+  </g>
+  <!-- Round & rectangular tavern tables -->
+  <g filter="url(#tvShadow)" stroke="#2b180b" stroke-width="3.5">
+    <circle cx="330" cy="245" r="54" fill="#8b5a34"/>
+    <circle cx="670" cy="235" r="52" fill="#8b5a34"/>
+    <circle cx="345" cy="740" r="54" fill="#8b5a34"/>
+    <rect x="645" y="715" width="175" height="68" rx="8" fill="#8b5a34"/>
+    <rect x="1030" y="555" width="145" height="66" rx="8" fill="#8b5a34"/>
+  </g>
+  <!-- Benches / chairs -->
+  <g fill="#5c381f" stroke="#29170b" stroke-width="2.5">
+    <rect x="260" y="232" width="18" height="26" rx="4"/><rect x="384" y="232" width="18" height="26" rx="4"/>
+    <rect x="600" y="222" width="18" height="26" rx="4"/><rect x="722" y="222" width="18" height="26" rx="4"/>
+    <rect x="655" y="690" width="155" height="18" rx="4"/><rect x="655" y="790" width="155" height="18" rx="4"/>
+    <rect x="1040" y="530" width="125" height="18" rx="4"/><rect x="1040" y="628" width="125" height="18" rx="4"/>
+  </g>
+  <!-- Entryway doors (south center) -->
+  <rect x="860" y="896" width="130" height="24" fill="#4e3018" stroke="#1e1209" stroke-width="3"/>
+</svg>

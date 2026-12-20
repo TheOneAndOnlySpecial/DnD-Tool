@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" width="1600" height="1000">
+  <defs>
+    <pattern id="cryptTile" width="64" height="64" patternUnits="userSpaceOnUse">
+      <rect width="64" height="64" fill="#25242c"/>
+      <rect x="2" y="2" width="60" height="60" fill="#2e2d36"/>
+      <path d="M8,16 L24,28 L18,46" stroke="#1c1b22" stroke-width="1.5" fill="none" opacity="0.6"/>
+    </pattern>
+    <radialGradient id="runeGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.38"/>
+      <stop offset="70%" stop-color="#6b21a8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#6b21a8" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="crShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000" flood-opacity="0.72"/>
+    </filter>
+  </defs>
+  <rect width="1600" height="1000" fill="#100f14"/>
+  <!-- Crypt floor with burial alcoves -->
+  <path d="M160,120 L1440,120 L1440,260 L1520,260 L1520,420 L1440,420 L1440,580 L1520,580 L1520,740 L1440,740 L1440,880 L160,880 L160,740 L80,740 L80,580 L160,580 L160,420 L80,420 L80,260 L160,260 Z" fill="url(#cryptTile)" stroke="#09080c" stroke-width="20"/>
+  <!-- Central runic ritual circle -->
+  <circle cx="800" cy="500" r="245" fill="url(#runeGlow)"/>
+  <g stroke="#c084fc" fill="none" opacity="0.65">
+    <circle cx="800" cy="500" r="165" stroke-width="4"/>
+    <circle cx="800" cy="500" r="138" stroke-width="2" stroke-dasharray="12 8"/>
+    <circle cx="800" cy="500" r="46" stroke-width="3"/>
+    <polygon points="800,340 938,580 662,580" stroke-width="2.5"/>
+    <polygon points="800,660 938,420 662,420" stroke-width="2.5"/>
+  </g>
+  <!-- Stone sarcophagi -->
+  <g filter="url(#crShadow)" stroke="#1b1a21" stroke-width="4">
+    <rect x="260" y="210" width="120" height="62" rx="6" fill="#4f4c59"/>
+    <rect x="275" y="222" width="90" height="38" rx="4" fill="#635f70"/>
+    <rect x="260" y="728" width="120" height="62" rx="6" fill="#4f4c59"/>
+    <rect x="275" y="740" width="90" height="38" rx="4" fill="#635f70"/>
+    <rect x="1220" y="210" width="120" height="62" rx="6" fill="#4f4c59"/>
+    <rect x="1235" y="222" width="90" height="38" rx="4" fill="#635f70"/>
+    <rect x="1220" y="728" width="120" height="62" rx="6" fill="#4f4c59"/>
+    <rect x="1235" y="740" width="90" height="38" rx="4" fill="#635f70"/>
+    <!-- Flanked crypt columns -->
+    <circle cx="520" cy="270" r="30" fill="#3a3842"/>
+    <circle cx="1080" cy="270" r="30" fill="#3a3842"/>
+    <circle cx="520" cy="730" r="30" fill="#3a3842"/>
+    <circle cx="1080" cy="730" r="30" fill="#3a3842"/>
+  </g>
+  <!-- Subtle scattered bone accents -->
+  <g stroke="#d6d3d1" stroke-width="4" stroke-linecap="round" opacity="0.45">
+    <line x1="430" y1="620" x2="452" y2="635"/>
+    <line x1="1150" y1="390" x2="1172" y2="374"/>
+    <line x1="710" y1="790" x2="736" y2="795"/>
+  </g>
+</svg>

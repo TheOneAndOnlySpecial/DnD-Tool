@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" width="1600" height="1000">
+  <defs>
+    <linearGradient id="chasmGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#171921"/>
+      <stop offset="50%" stop-color="#0d0e13"/>
+      <stop offset="100%" stop-color="#181a24"/>
+    </linearGradient>
+    <linearGradient id="trailGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#6f6e75"/>
+      <stop offset="50%" stop-color="#8b888c"/>
+      <stop offset="100%" stop-color="#5d5c63"/>
+    </linearGradient>
+    <filter id="mtShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000" flood-opacity="0.72"/>
+    </filter>
+  </defs>
+  <!-- Deep chasm background -->
+  <rect width="1600" height="1000" fill="url(#chasmGrad)"/>
+  <!-- Cliff ridge depths -->
+  <path d="M0,185 C260,150 470,220 790,175 C1110,130 1320,210 1600,165 L1600,825 C1320,860 1070,790 790,835 C510,880 260,805 0,845 Z" fill="#32333b"/>
+  <!-- Playable cliffside mountain pass -->
+  <path d="M0,260 C270,225 495,285 785,250 C1080,215 1320,275 1600,235 L1600,750 C1310,790 1060,725 785,765 C500,805 270,740 0,775 Z" fill="url(#trailGrad)" stroke="#1e2026" stroke-width="14"/>
+  <!-- Worn mountain path -->
+  <path d="M0,455 C280,430 510,490 800,450 C1090,410 1320,465 1600,435 L1600,565 C1320,595 1090,540 800,580 C510,620 280,560 0,585 Z" fill="#a1988e" opacity="0.52"/>
+  <!-- Snowdrifts -->
+  <g fill="#e5e7eb" opacity="0.75">
+    <ellipse cx="260" cy="275" rx="140" ry="38" transform="rotate(-6 260 275)"/>
+    <ellipse cx="1020" cy="255" rx="165" ry="42" transform="rotate(4 1020 255)"/>
+    <ellipse cx="1390" cy="725" rx="150" ry="40" transform="rotate(-5 1390 725)"/>
+    <ellipse cx="520" cy="740" rx="135" ry="34" transform="rotate(6 520 740)"/>
+    <ellipse cx="130" cy="720" rx="100" ry="32"/>
+  </g>
+  <!-- Jagged boulder cover -->
+  <g filter="url(#mtShadow)" stroke="#25262c" stroke-width="4">
+    <polygon points="390,340 445,305 505,345 480,405 405,395" fill="#4f515c"/>
+    <polygon points="1110,335 1170,300 1225,345 1195,400 1125,390" fill="#4b4d57"/>
+    <polygon points="735,610 805,575 865,615 840,675 755,670" fill="#52545e"/>
+    <polygon points="270,580 320,548 365,585 340,635 280,628" fill="#4a4c57"/>
+    <polygon points="1240,565 1300,535 1345,575 1318,625 1252,618" fill="#4d4f59"/>
+  </g>
+  <!-- Subtle cliff edge highlights -->
+  <g stroke="#cbd5e1" stroke-opacity="0.22" stroke-width="3" fill="none">
+    <path d="M20,275 C270,242 495,300 785,265 C1080,230 1320,290 1580,250"/>
+    <path d="M20,760 C270,725 500,790 785,750 C1060,710 1310,775 1580,735"/>
+  </g>
+</svg>

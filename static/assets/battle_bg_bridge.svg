@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" width="1600" height="1000">
+  <defs>
+    <linearGradient id="riverGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1d4d61"/>
+      <stop offset="50%" stop-color="#2c6f88"/>
+      <stop offset="100%" stop-color="#1a4557"/>
+    </linearGradient>
+    <linearGradient id="bankGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#3f5a30"/>
+      <stop offset="100%" stop-color="#2e4223"/>
+    </linearGradient>
+    <filter id="brShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#09151c" flood-opacity="0.6"/>
+    </filter>
+  </defs>
+  <!-- Grassy riverbanks -->
+  <rect width="1600" height="1000" fill="url(#bankGrad)"/>
+  <!-- Flowing river channel (north-south) -->
+  <path d="M590,0 C560,210 610,360 545,540 C485,710 580,860 540,1000 L1060,1000 C1105,840 1010,695 1065,525 C1115,365 1055,205 1020,0 Z" fill="#8b7d65" opacity="0.72"/>
+  <path d="M625,0 C595,210 645,360 580,540 C520,710 615,860 575,1000 L1025,1000 C1070,840 975,695 1030,525 C1080,365 1020,205 985,0 Z" fill="url(#riverGrad)"/>
+  <!-- Flowing foam lines -->
+  <g stroke="#bae6fd" stroke-opacity="0.34" stroke-width="4" fill="none" stroke-linecap="round">
+    <path d="M720,40 C705,150 740,260 710,370"/>
+    <path d="M870,90 C885,200 845,310 865,420"/>
+    <path d="M685,620 C670,730 710,835 685,950"/>
+    <path d="M905,600 C920,720 880,830 910,960"/>
+    <path d="M790,710 C775,800 810,880 795,970"/>
+  </g>
+  <!-- Dirt approach road -->
+  <path d="M0,410 L1600,410 L1600,590 L0,590 Z" fill="#7a6447" opacity="0.75"/>
+  <!-- Wide stone bridge -->
+  <g filter="url(#brShadow)">
+    <rect x="520" y="385" width="560" height="230" rx="8" fill="#8a857b" stroke="#423e38" stroke-width="8"/>
+    <!-- Bridge flagstone lines -->
+    <g stroke="#5e5a52" stroke-width="2.5" opacity="0.65">
+      <line x1="600" y1="400" x2="600" y2="600"/><line x1="680" y1="400" x2="680" y2="600"/>
+      <line x1="760" y1="400" x2="760" y2="600"/><line x1="840" y1="400" x2="840" y2="600"/>
+      <line x1="920" y1="400" x2="920" y2="600"/><line x1="1000" y1="400" x2="1000" y2="600"/>
+      <line x1="530" y1="462" x2="1070" y2="462"/><line x1="530" y1="538" x2="1070" y2="538"/>
+    </g>
+    <!-- Parapet walls & stone posts -->
+    <rect x="512" y="374" width="576" height="24" rx="4" fill="#a8a296" stroke="#3d3933" stroke-width="4"/>
+    <rect x="512" y="602" width="576" height="24" rx="4" fill="#a8a296" stroke="#3d3933" stroke-width="4"/>
+    <g fill="#736e65" stroke="#302d28" stroke-width="3">
+      <rect x="506" y="366" width="36" height="36" rx="4"/><rect x="1058" y="366" width="36" height="36" rx="4"/>
+      <rect x="506" y="598" width="36" height="36" rx="4"/><rect x="1058" y="598" width="36" height="36" rx="4"/>
+      <rect x="782" y="366" width="36" height="36" rx="4"/><rect x="782" y="598" width="36" height="36" rx="4"/>
+    </g>
+  </g>
+  <!-- Stepping stones / river boulders -->
+  <g fill="#6b6e6c" stroke="#323534" stroke-width="3">
+    <ellipse cx="735" cy="185" rx="34" ry="26"/>
+    <ellipse cx="835" cy="215" rx="28" ry="22"/>
+    <ellipse cx="920" cy="190" rx="32" ry="24"/>
+    <ellipse cx="715" cy="805" rx="36" ry="26"/>
+    <ellipse cx="845" cy="790" rx="30" ry="22"/>
+  </g>
+  <!-- Trees framing west and east banks -->
+  <g filter="url(#brShadow)" fill="#24421c" stroke="#13250f" stroke-width="4">
+    <circle cx="150" cy="175" r="78"/><circle cx="320" cy="120" r="64"/><circle cx="195" cy="835" r="82"/>
+    <circle cx="1415" cy="165" r="80"/><circle cx="1275" cy="115" r="62"/><circle cx="1435" cy="840" r="84"/>
+  </g>
+</svg>

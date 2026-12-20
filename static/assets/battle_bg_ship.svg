@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" width="1600" height="1000">
+  <defs>
+    <linearGradient id="seaGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f344d"/>
+      <stop offset="50%" stop-color="#174c6e"/>
+      <stop offset="100%" stop-color="#0a2538"/>
+    </linearGradient>
+    <pattern id="deckPlank" width="96" height="28" patternUnits="userSpaceOnUse">
+      <rect width="96" height="28" fill="#8b6239"/>
+      <rect x="0" y="0" width="96" height="26" fill="#996e43"/>
+      <line x1="0" y1="27" x2="96" y2="27" stroke="#5c3e20" stroke-width="2"/>
+      <line x1="48" y1="0" x2="48" y2="14" stroke="#624222" stroke-width="1.5"/>
+    </pattern>
+    <filter id="spShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#05131d" flood-opacity="0.7"/>
+    </filter>
+  </defs>
+  <!-- Deep ocean water -->
+  <rect width="1600" height="1000" fill="url(#seaGrad)"/>
+  <g stroke="#7dd3fc" stroke-opacity="0.2" stroke-width="3" fill="none" stroke-linecap="round">
+    <path d="M70,150 Q140,130 210,150 T350,150"/>
+    <path d="M1190,170 Q1260,150 1330,170 T1470,170"/>
+    <path d="M120,860 Q190,840 260,860 T400,860"/>
+    <path d="M1100,850 Q1170,830 1240,850 T1380,850"/>
+    <path d="M60,520 Q110,505 160,520"/>
+    <path d="M1440,510 Q1490,495 1540,510"/>
+  </g>
+  <!-- Wooden harbor pier (bottom edge) -->
+  <g filter="url(#spShadow)">
+    <rect x="0" y="810" width="1600" height="190" fill="#5e432a" stroke="#302112" stroke-width="6"/>
+    <g stroke="#3d2b1a" stroke-width="3" opacity="0.65">
+      <line x1="80" y1="810" x2="80" y2="1000"/><line x1="160" y1="810" x2="160" y2="1000"/>
+      <line x1="240" y1="810" x2="240" y2="1000"/><line x1="320" y1="810" x2="320" y2="1000"/>
+      <line x1="400" y1="810" x2="400" y2="1000"/><line x1="480" y1="810" x2="480" y2="1000"/>
+      <line x1="560" y1="810" x2="560" y2="1000"/><line x1="640" y1="810" x2="640" y2="1000"/>
+      <line x1="720" y1="810" x2="720" y2="1000"/><line x1="800" y1="810" x2="800" y2="1000"/>
+      <line x1="880" y1="810" x2="880" y2="1000"/><line x1="960" y1="810" x2="960" y2="1000"/>
+      <line x1="1040" y1="810" x2="1040" y2="1000"/><line x1="1120" y1="810" x2="1120" y2="1000"/>
+      <line x1="1200" y1="810" x2="1200" y2="1000"/><line x1="1280" y1="810" x2="1280" y2="1000"/>
+      <line x1="1360" y1="810" x2="1360" y2="1000"/><line x1="1440" y1="810" x2="1440" y2="1000"/>
+      <line x1="1520" y1="810" x2="1520" y2="1000"/>
+    </g>
+  </g>
+  <!-- Wooden ship hull -->
+  <g filter="url(#spShadow)">
+    <path d="M210,335 C340,210 1010,200 1245,250 C1385,280 1485,375 1510,455 C1485,535 1385,630 1245,660 C1010,710 340,700 210,575 C170,515 170,395 210,335 Z" fill="#4f3318" stroke="#241608" stroke-width="10"/>
+    <!-- Planked inner deck -->
+    <path d="M235,355 C355,240 1000,232 1225,278 C1345,302 1435,382 1460,455 C1435,528 1345,608 1225,632 C1000,678 355,670 235,555 C202,505 202,405 235,355 Z" fill="url(#deckPlank)" stroke="#301e0c" stroke-width="6"/>
+    <!-- Raised quarterdeck (stern/left) -->
+    <rect x="218" y="295" width="235" height="320" rx="22" fill="#734e2c" stroke="#301e0c" stroke-width="5"/>
+    <!-- Cargo grate center -->
+    <rect x="760" y="395" width="165" height="120" rx="6" fill="#2d1e10" stroke="#52371d" stroke-width="5"/>
+    <g stroke="#52371d" stroke-width="3">
+      <line x1="795" y1="395" x2="795" y2="515"/><line x1="830" y1="395" x2="830" y2="515"/>
+      <line x1="865" y1="395" x2="865" y2="515"/><line x1="900" y1="395" x2="900" y2="515"/>
+      <line x1="760" y1="435" x2="925" y2="435"/><line x1="760" y1="475" x2="925" y2="475"/>
+    </g>
+    <!-- Masts -->
+    <circle cx="620" cy="455" r="24" fill="#4f3319" stroke="#1e1207" stroke-width="4"/>
+    <circle cx="1065" cy="455" r="20" fill="#4f3319" stroke="#1e1207" stroke-width="4"/>
+    <!-- Gangplank connecting ship to wooden dock -->
+    <rect x="655" y="655" width="76" height="190" rx="4" fill="#8b6239" stroke="#2c1b0a" stroke-width="4"/>
+    <rect x="975" y="655" width="76" height="190" rx="4" fill="#8b6239" stroke="#2c1b0a" stroke-width="4"/>
+    <!-- Dock bollards -->
+    <g fill="#3a2818" stroke="#1c130a" stroke-width="3">
+      <circle cx="480" cy="842" r="14"/><circle cx="1220" cy="842" r="14"/>
+    </g>
+    <!-- Cargo crates on dock -->
+    <g fill="#7c5633" stroke="#2e1d0d" stroke-width="3">
+      <rect x="145" y="860" width="68" height="68" rx="4"/>
+      <rect x="225" y="882" width="52" height="52" rx="4"/>
+      <rect x="1320" y="868" width="74" height="64" rx="4"/>
+    </g>
+  </g>
+</svg>

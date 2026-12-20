@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" width="1600" height="1000">
+  <defs>
+    <radialGradient id="gladeGrad" cx="50%" cy="50%" r="60%">
+      <stop offset="0%" stop-color="#4e6b38"/>
+      <stop offset="60%" stop-color="#354c28"/>
+      <stop offset="100%" stop-color="#1b2914"/>
+    </radialGradient>
+    <radialGradient id="fireGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#fb923c" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#fb923c" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="tShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#0b1208" flood-opacity="0.65"/>
+    </filter>
+  </defs>
+  <rect width="1600" height="1000" fill="url(#gladeGrad)"/>
+  <!-- Winding dirt trail -->
+  <path d="M-20,490 C260,460 440,560 760,515 C1060,470 1280,520 1620,475 L1620,575 C1280,620 1060,570 760,615 C440,660 260,560 -20,590 Z" fill="#7c6346" opacity="0.58"/>
+  <!-- Mossy clear patches -->
+  <ellipse cx="800" cy="500" rx="430" ry="265" fill="#54733d" opacity="0.35"/>
+  <!-- Fallen logs -->
+  <g filter="url(#tShadow)">
+    <rect x="460" y="340" width="175" height="28" rx="14" transform="rotate(-22 548 354)" fill="#5c4028" stroke="#2d1e12" stroke-width="4"/>
+    <rect x="975" y="640" width="165" height="26" rx="13" transform="rotate(18 1058 653)" fill="#583c24" stroke="#2b1c10" stroke-width="4"/>
+    <!-- Mossy boulders -->
+    <polygon points="1090,340 1140,310 1185,345 1165,388 1102,382" fill="#5c625b" stroke="#2d322c" stroke-width="4"/>
+    <polygon points="440,670 495,642 535,682 505,725 450,712" fill="#595f58" stroke="#2c302b" stroke-width="4"/>
+  </g>
+  <!-- Campfire ring -->
+  <circle cx="800" cy="500" r="105" fill="url(#fireGlow)"/>
+  <g fill="#73716c" stroke="#363532" stroke-width="2">
+    <circle cx="776" cy="492" r="7"/><circle cx="788" cy="477" r="7"/><circle cx="808" cy="477" r="7"/>
+    <circle cx="822" cy="492" r="7"/><circle cx="820" cy="512" r="7"/><circle cx="800" cy="522" r="7"/>
+    <circle cx="780" cy="512" r="7"/>
+  </g>
+  <circle cx="800" cy="500" r="12" fill="#f97316"/>
+  <circle cx="800" cy="499" r="6" fill="#fde047"/>
+  <!-- Outer dense forest canopies -->
+  <g filter="url(#tShadow)">
+    <g fill="#1f3b18" stroke="#11220d" stroke-width="4">
+      <circle cx="110" cy="110" r="95"/><circle cx="240" cy="80" r="82"/><circle cx="385" cy="95" r="76"/>
+      <circle cx="560" cy="60" r="74"/><circle cx="1040" cy="60" r="76"/><circle cx="1220" cy="85" r="88"/>
+      <circle cx="1370" cy="105" r="96"/><circle cx="1510" cy="130" r="98"/>
+      <circle cx="85" cy="280" r="86"/><circle cx="75" cy="720" r="92"/><circle cx="145" cy="895" r="102"/>
+      <circle cx="320" cy="925" r="84"/><circle cx="520" cy="940" r="76"/><circle cx="1090" cy="945" r="78"/>
+      <circle cx="1285" cy="920" r="88"/><circle cx="1465" cy="890" r="104"/><circle cx="1525" cy="700" r="94"/>
+      <circle cx="1515" cy="295" r="88"/>
+    </g>
+    <!-- Upper lighter leaf crowns -->
+    <g fill="#2e5623" opacity="0.88">
+      <circle cx="102" cy="102" r="65"/><circle cx="232" cy="74" r="55"/><circle cx="378" cy="88" r="50"/>
+      <circle cx="1212" cy="78" r="58"/><circle cx="1360" cy="96" r="64"/><circle cx="1502" cy="122" r="66"/>
+      <circle cx="78" cy="272" r="56"/><circle cx="68" cy="712" r="60"/><circle cx="138" cy="885" r="68"/>
+      <circle cx="312" cy="918" r="54"/><circle cx="1276" cy="910" r="58"/><circle cx="1456" cy="880" r="68"/>
+      <circle cx="1516" cy="692" r="60"/><circle cx="1506" cy="288" r="58"/>
+    </g>
+  </g>
+</svg>

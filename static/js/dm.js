@@ -52,7 +52,7 @@ export class DMControlsController {
                     <span class="dot ${p.connected ? "dot-online" : "dot-offline"}"></span>
                     <div class="seat-avatar" style="width:26px; height:26px; font-size:10.5px; background:${esc(p.color)};">${esc(initials(s.character_name || p.name))}</div>
                     <div>
-                      <strong>${esc(s.character_name || p.name)}</strong>
+                      <strong>${esc(s.character_name || p.name)}</strong>${perms.is_encounter_builder ? ` <span class="badge badge-eb" style="margin-left:4px;">Encounter Builder</span>` : ""}
                       <div style="font-size:11px; color:var(--text-muted);">${esc(p.name)} · Lvl ${s.level ?? 1} ${esc(s.class_name || "")} · ${s.hp ?? 0}/${s.max_hp ?? 1} HP</div>
                     </div>
                   </div>
@@ -70,6 +70,7 @@ export class DMControlsController {
                   <label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input type="checkbox" data-perm-pid="${esc(p.id)}" data-perm-key="can_view_other_sheets" ${perms.can_view_other_sheets !== false ? "checked" : ""} /> View others</label>
                   <label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input type="checkbox" data-perm-pid="${esc(p.id)}" data-perm-key="can_add_to_shared" ${perms.can_add_to_shared !== false ? "checked" : ""} /> Put in Bag</label>
                   <label style="display:flex; align-items:center; gap:6px; cursor:pointer;"><input type="checkbox" data-perm-pid="${esc(p.id)}" data-perm-key="can_take_from_shared" ${perms.can_take_from_shared !== false ? "checked" : ""} /> Take from Bag</label>
+                  <label style="display:flex; align-items:center; gap:6px; cursor:pointer; grid-column:1 / -1; color:${perms.is_encounter_builder ? "#86efac" : "var(--text-secondary)"};"><input type="checkbox" data-perm-pid="${esc(p.id)}" data-perm-key="is_encounter_builder" ${perms.is_encounter_builder ? "checked" : ""} /> Encounter Builder (Build Rooms, Move All Tokens, Green Self-Token, No Stats/Other Rooms)</label>
                 </div>
               </div>`;
           })
@@ -96,7 +97,23 @@ export class DMControlsController {
           .join("")
       : `<div style="color:var(--text-muted); font-size:12px;">No linked rooms yet — create rooms in Map Studio to manage room locks here.</div>`;
 
+    const activeBuilderCombat = state.active_builder_combat || null;
+    const activeBuilderHtml = activeBuilderCombat
+      ? `
+      <div class="panel-card eb-live-card">
+        <div class="panel-card-header">
+          <div style="display:flex; align-items:center; gap:6px;">
+            <span class="badge badge-eb">ACTIVE COMBAT</span>
+            <h3 style="margin:0;">${esc(activeBuilderCombat.encounter_name || "Encounter Room")}</h3>
+          </div>
+          <button type="button" class="btn btn-xs btn-danger-ghost" id="dm-btn-close-builder-combat">Close Combat</button>
+        </div>
+        <div class="setting-desc">Closes the temporary encounter map, removes encounter monsters, and returns everyone to the previous campaign map.</div>
+      </div>`
+      : "";
+
     container.innerHTML = `
+      ${activeBuilderHtml}
       <div class="panel-card" style="background:var(--grad-upgrade);">
         <div class="panel-card-header">
           <h3>Master Control &amp; Screen Mirror</h3>
@@ -146,6 +163,9 @@ export class DMControlsController {
       </div>
     `;
 
+    container.querySelector("#dm-btn-close-builder-combat")?.addEventListener("click", () => {
+      this.ctx.sendAction("close_builder_combat", {});
+    });
     container.querySelector("#dm-players-master-ctrl")?.addEventListener("change", async (e) => {
       await this.ctx.sendAction("update_settings", { master_control_active: e.target.checked });
       if (e.target.checked) {

@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" width="1600" height="1000">
+  <defs>
+    <radialGradient id="sandGrad" cx="50%" cy="50%" r="52%">
+      <stop offset="0%" stop-color="#d2b483"/>
+      <stop offset="55%" stop-color="#b49260"/>
+      <stop offset="100%" stop-color="#876b43"/>
+    </radialGradient>
+    <radialGradient id="outerStone" cx="50%" cy="50%" r="72%">
+      <stop offset="0%" stop-color="#47444c"/>
+      <stop offset="100%" stop-color="#222026"/>
+    </radialGradient>
+    <filter id="pShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+  <!-- Tiered spectator stone background -->
+  <rect width="1600" height="1000" fill="url(#outerStone)"/>
+  <!-- Outer tiers -->
+  <ellipse cx="800" cy="500" rx="790" ry="485" fill="#2d2b32" stroke="#18171c" stroke-width="6"/>
+  <ellipse cx="800" cy="500" rx="745" ry="450" fill="#3a3740" stroke="#1f1e24" stroke-width="5"/>
+  <ellipse cx="800" cy="500" rx="700" ry="418" fill="#46424d" stroke="#222026" stroke-width="5"/>
+  <ellipse cx="800" cy="500" rx="655" ry="386" fill="#524d59" stroke="#232128" stroke-width="6"/>
+  <!-- Radial stair aisles -->
+  <g stroke="#2a2730" stroke-width="26" opacity="0.65">
+    <line x1="800" y1="0" x2="800" y2="140"/>
+    <line x1="800" y1="860" x2="800" y2="1000"/>
+    <line x1="0" y1="500" x2="180" y2="500"/>
+    <line x1="1420" y1="500" x2="1600" y2="500"/>
+    <line x1="220" y1="80" x2="360" y2="210"/>
+    <line x1="1380" y1="80" x2="1240" y2="210"/>
+    <line x1="220" y1="920" x2="360" y2="790"/>
+    <line x1="1380" y1="920" x2="1240" y2="790"/>
+  </g>
+  <!-- Arena sand floor -->
+  <ellipse cx="800" cy="500" rx="615" ry="355" fill="url(#sandGrad)" stroke="#3e3932" stroke-width="18"/>
+  <ellipse cx="800" cy="500" rx="590" ry="332" fill="none" stroke="#8a7048" stroke-width="4" opacity="0.45"/>
+  <!-- Fighting circle markings -->
+  <ellipse cx="800" cy="500" rx="220" ry="135" fill="none" stroke="#8a6c40" stroke-width="4" stroke-dasharray="14 10" opacity="0.5"/>
+  <circle cx="800" cy="500" r="32" fill="#9c7c4e" opacity="0.45" stroke="#6f5532" stroke-width="3"/>
+  <!-- Sand scuffle textures -->
+  <g fill="#7c5d36" opacity="0.22">
+    <ellipse cx="590" cy="410" rx="95" ry="42" transform="rotate(-14 590 410)"/>
+    <ellipse cx="1010" cy="590" rx="110" ry="48" transform="rotate(18 1010 590)"/>
+    <ellipse cx="760" cy="660" rx="80" ry="28" transform="rotate(-6 760 660)"/>
+  </g>
+  <!-- Iron gate alcoves (west & east) -->
+  <g fill="#1b1a1f" stroke="#5c5763" stroke-width="5">
+    <rect x="145" y="440" width="52" height="120" rx="6"/>
+    <rect x="1403" y="440" width="52" height="120" rx="6"/>
+  </g>
+  <g stroke="#9ca3af" stroke-width="4" opacity="0.85">
+    <line x1="194" y1="452" x2="194" y2="548"/>
+    <line x1="1406" y1="452" x2="1406" y2="548"/>
+    <line x1="194" y1="470" x2="150" y2="470"/><line x1="194" y1="500" x2="150" y2="500"/><line x1="194" y1="530" x2="150" y2="530"/>
+    <line x1="1406" y1="470" x2="1450" y2="470"/><line x1="1406" y1="500" x2="1450" y2="500"/><line x1="1406" y1="530" x2="1450" y2="530"/>
+  </g>
+  <!-- Arena stone pillars -->
+  <g filter="url(#pShadow)" fill="#6e685f" stroke="#36322d" stroke-width="5">
+    <circle cx="525" cy="360" r="32"/>
+    <circle cx="1075" cy="360" r="32"/>
+    <circle cx="525" cy="640" r="32"/>
+    <circle cx="1075" cy="640" r="32"/>
+  </g>
+  <g fill="#9e9689" opacity="0.7">
+    <circle cx="521" cy="355" r="20"/>
+    <circle cx="1071" cy="355" r="20"/>
+    <circle cx="521" cy="635" r="20"/>
+    <circle cx="1071" cy="635" r="20"/>
+  </g>
+  <!-- Subtle red-brown battle stains / shields & wooden dummy props -->
+  <g stroke="#5c422c" stroke-width="3" fill="#7c5636">
+    <rect x="786" y="210" width="28" height="12" rx="3"/>
+    <rect x="786" y="778" width="28" height="12" rx="3"/>
+  </g>
+</svg>

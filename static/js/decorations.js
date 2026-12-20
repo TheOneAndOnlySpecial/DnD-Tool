@@ -659,7 +659,7 @@ function _drawStatusGlyph(g, glyph, cx, cy, sz) {
 }
 
 export function drawSculptedToken(g, tok, tx, ty, r, opts) {
-  const { now, zoom, dm, isSelected, isMine, isActiveTurn, resizingToken, drawSize } = opts;
+  const { now, zoom, dm, isSelected, isMine, isEncounterBuilderMine, isActiveTurn, resizingToken, drawSize } = opts;
   const isEnemy = tok.faction === "enemy";
   const isAlly = tok.faction === "ally";
   const isDefeated = tok.hp !== null && tok.hp !== undefined && tok.hp <= 0;
@@ -857,8 +857,18 @@ export function drawSculptedToken(g, tok, tx, ty, r, opts) {
     g.lineWidth = 1.6;
     g.stroke();
   } else {
-    // Sculpted Ally (Blue) / Player Medallion
-    const baseFill = isAlly ? "#2563eb" : tok.color || "#2563eb";
+    // Sculpted Ally (Blue) / Player Medallion (Encounter Builder's own token renders vibrant Green!)
+    const useGreenSelf = Boolean(isEncounterBuilderMine);
+    if (useGreenSelf && !isDefeated) {
+      const ebAura = g.createRadialGradient(tx, ty, r * 0.72, tx, ty, r + 9);
+      ebAura.addColorStop(0, "rgba(34, 197, 94, 0.36)");
+      ebAura.addColorStop(1, "rgba(34, 197, 94, 0)");
+      g.fillStyle = ebAura;
+      g.beginPath();
+      g.arc(tx, ty, r + 9, 0, Math.PI * 2);
+      g.fill();
+    }
+    const baseFill = useGreenSelf ? "#16a34a" : isAlly ? "#2563eb" : tok.color || "#2563eb";
     g.beginPath();
     g.arc(tx, ty, r, 0, Math.PI * 2);
     g.fillStyle = baseFill;
@@ -881,14 +891,14 @@ export function drawSculptedToken(g, tok, tx, ty, r, opts) {
 
     g.lineWidth = isSelected ? 3.8 : primaryStatus ? 3.4 : isMine ? 3.5 : 2.6;
     if (isInvisible) g.setLineDash([4, 3]);
-    g.strokeStyle = isSelected ? "#ffffff" : primaryStatus ? primaryStatus.rim : "#bfdbfe";
+    g.strokeStyle = isSelected ? "#ffffff" : primaryStatus ? primaryStatus.rim : useGreenSelf ? "#86efac" : "#bfdbfe";
     g.stroke();
     g.setLineDash([]);
 
     if (tok.faction === "player") {
       g.beginPath();
       g.arc(tx, ty, Math.max(4, r - 4), 0, Math.PI * 2);
-      g.strokeStyle = primaryStatus ? primaryStatus.rim : "rgba(255,255,255,0.35)";
+      g.strokeStyle = primaryStatus ? primaryStatus.rim : useGreenSelf ? "rgba(220,252,231,0.68)" : "rgba(255,255,255,0.35)";
       g.lineWidth = 1.4;
       g.stroke();
     }
@@ -952,10 +962,10 @@ export function drawSculptedToken(g, tok, tx, ty, r, opts) {
   g.beginPath();
   g.roundRect(tx - pillW / 2, pillY, pillW, pillH, 6);
   g.fill();
-  g.strokeStyle = isEnemy ? "rgba(239,68,68,0.45)" : isMine ? "rgba(147,197,253,0.45)" : "rgba(255,255,255,0.14)";
+  g.strokeStyle = isEnemy ? "rgba(239,68,68,0.45)" : isEncounterBuilderMine ? "#4ade80" : isMine ? "rgba(147,197,253,0.45)" : "rgba(255,255,255,0.14)";
   g.lineWidth = 1;
   g.stroke();
-  g.fillStyle = isMine ? "#93c5fd" : "#f4f5f7";
+  g.fillStyle = isEncounterBuilderMine ? "#86efac" : isMine ? "#93c5fd" : "#f4f5f7";
   g.fillText(labelText, tx, pillY + pillH / 2 + 0.5);
 
   // Rounded Sleek HP Bar or Status

@@ -7,6 +7,7 @@
 import { BuildersController } from "./builders.js";
 import { DictionaryController } from "./dictionary.js";
 import { DMControlsController } from "./dm.js";
+import { EncounterBuilderController } from "./encounter_builder.js";
 import { EnemyTrackerController } from "./enemies.js";
 import { FogStudioController } from "./fog.js";
 import { InventoryController } from "./inventory.js";
@@ -35,6 +36,7 @@ const PANEL_TITLES = {
   dice: "Dice & Physical Rolls",
   journal: "Handouts & Party Codex",
   merchant: "Merchant & Town Economy",
+  "encounter-builder": "Encounter Builder",
   "roll-calls": "Group Roll Calls & Blind Rolls",
   upgrades: "Presaved Player Upgrades",
   players: "Player Management",
@@ -119,6 +121,7 @@ class TabletopApp {
       this.dictCtrl = new DictionaryController(ctx);
       this.rollPromptsCtrl = new RollPromptsController(ctx);
       this.merchantCtrl = new MerchantController(ctx);
+      this.encounterBuilderCtrl = new EncounterBuilderController(ctx);
     }
 
     this._initTheme();
@@ -568,6 +571,9 @@ class TabletopApp {
     };
     document.getElementById("btn-top-pointer-mode")?.addEventListener("click", togglePointerMode);
     document.getElementById("btn-rail-pointer-mode")?.addEventListener("click", togglePointerMode);
+    document.getElementById("btn-top-close-combat")?.addEventListener("click", async () => {
+      await this.sendAction("close_builder_combat", {});
+    });
 
     document.getElementById("btn-top-approvals")?.addEventListener("click", () => this.openPanel("players"));
     document.getElementById("btn-top-init")?.addEventListener("click", () => {
@@ -680,6 +686,7 @@ class TabletopApp {
     if (!isDM && this.state?.settings?.pointer_mode_active) return;
     const dmOnly = new Set(["roll-calls", "upgrades", "players", "map-builder", "room-builder", "enemies", "items", "settings"]);
     if (dmOnly.has(panelName) && !isDM) return;
+    if (panelName === "encounter-builder" && !isDM && !this.state?.viewer?.permissions?.is_encounter_builder) return;
 
     if (panelName === "sheet") {
       if (opts.playerId) this.sheetCtrl.setTargetPlayer(opts.playerId);
@@ -1215,6 +1222,17 @@ class TabletopApp {
           zn: (am?.zones || []).map((z) => [z.id, z.name, z.revealed]),
         });
       }
+      case "encounter-builder": {
+        const am = this.mapCtrl.getActiveMap();
+        return base + JSON.stringify({
+          be: s.builder_encounters,
+          abc: s.active_builder_combat,
+          aid: s.active_map_id,
+          apr: (s.approvals || []).filter((a) => a.action_type === "load_builder_encounter").map((a) => [a.id, a.payload?.encounter_id]),
+          p: (s.players || []).map((x) => [x.id, x.name, x.sheet?.character_name, x.color]),
+          lt: am && am.map_kind === "builder_encounter" ? (s.tokens || []).filter((t) => t.map_id === am.id).map((t) => [t.id, t.name, t.faction, t.owner_player_id, t.x, t.y]) : [],
+        });
+      }
       case "dictionary":
         return base + String((this.compendium?.monsters || []).length);
       default:
@@ -1250,7 +1268,8 @@ class TabletopApp {
         this.activePanel === "fog" ||
         this.activePanel === "roll-calls" ||
         this.activePanel === "journal" ||
-        this.activePanel === "merchant") &&
+        this.activePanel === "merchant" ||
+        this.activePanel === "encounter-builder") &&
       isTypingInPanel
     ) {
       return;
@@ -1281,6 +1300,8 @@ class TabletopApp {
       this.journalCtrl.renderPanel(body);
     } else if (this.activePanel === "merchant") {
       this.merchantCtrl.renderPanel(body);
+    } else if (this.activePanel === "encounter-builder") {
+      this.encounterBuilderCtrl.renderInto(body);
     } else if (this.activePanel === "upgrades") {
       this.upgradesCtrl.renderInto(body);
     } else if (this.activePanel === "dice") {

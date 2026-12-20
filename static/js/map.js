@@ -3131,10 +3131,14 @@ export class BattleMapController {
         this._showContextMenuAt(clientX, clientY, `${tok.name} (${tok.size})`, items);
       } else {
         const isMyTok = tok.owner_player_id && tok.owner_player_id === state.viewer?.player_id;
+        const isEB = Boolean(state.viewer?.permissions?.is_encounter_builder);
+        const canRemoveLiveEnemy = isEB && map?.map_kind === "builder_encounter" && tok.faction === "enemy";
+        const showSheetOpt = tok.owner_player_id && (!isEB || isMyTok);
         const items = [
-          ...(tok.owner_player_id ? [{ label: isMyTok ? "Edit My Character Sheet" : "Inspect Sheet", onClick: () => this.ctx.openPanel("sheet", { playerId: tok.owner_player_id }) }] : []),
+          ...(showSheetOpt ? [{ label: isMyTok ? "Edit My Character Sheet" : "Inspect Sheet", onClick: () => this.ctx.openPanel("sheet", { playerId: tok.owner_player_id }) }] : []),
           ...(isMyTok ? [{ label: "Status Effects…", hint: "Fire/Ice/Poison", onClick: () => this.openStatusEffectsModal(tok) }] : []),
           { label: "Ping Location", onClick: () => this.ctx.sendAction("map_ping", { x: tok.x, y: tok.y, map_id: map.id }) },
+          ...(canRemoveLiveEnemy ? ["---", { label: "Remove Monster", danger: true, onClick: () => { this.ctx.sendAction("builder_live_remove_token", { token_id: tok.id }); this.selectedTokenId = null; this.renderQuickbar(); } }] : []),
           ...(!tok.can_move ? [{ label: "Ask DM to Move Token", onClick: () => this.ctx.sendAction("request_approval", { action_type: "update_player_permissions", summary: `Allow moving ${tok.name}`, payload: { player_id: state.viewer?.player_id, permissions: { controlled_token_ids: [...(state.viewer?.permissions?.controlled_token_ids || []), tok.id] } } }) }] : []),
         ];
         this._showContextMenuAt(clientX, clientY, tok.name, items);
@@ -3687,16 +3691,25 @@ export class BattleMapController {
     if (!dm) {
       const hpText = tok.hp !== null && tok.hp !== undefined ? `${tok.hp}/${tok.max_hp}${tok.temp_hp ? ` (+${tok.temp_hp})` : ""} HP` : tok.hp_status || "";
       const isMine = tok.owner_player_id === state.viewer?.player_id;
+      const isEB = Boolean(state.viewer?.permissions?.is_encounter_builder);
+      const showSheetBtn = tok.owner_player_id && (!isEB || isMine);
+      const canRemoveLiveEnemy = isEB && map?.map_kind === "builder_encounter" && tok.faction === "enemy";
       this.quickbar.innerHTML = `
-        <span class="badge ${tok.faction === "enemy" ? "badge-enemy" : "badge-ally"}">${esc(tok.faction.toUpperCase())}</span>
+        <span class="badge ${tok.faction === "enemy" ? "badge-enemy" : (isEB && isMine) ? "badge-eb" : "badge-ally"}">${esc((isEB && isMine) ? "YOU" : tok.faction.toUpperCase())}</span>
         <strong>${esc(tok.name)}</strong>
         <span class="badge">${esc(tok.size)}</span>
         ${hpText ? `<span class="mono" style="color:var(--text-secondary);">${esc(hpText)}</span>` : ""}
-        ${tok.owner_player_id ? `<button id="btn-open-tok-sheet" class="btn btn-primary btn-xs" type="button">${isMine ? "Edit My Stats" : "View Sheet"}</button>` : ""}
+        ${showSheetBtn ? `<button id="btn-open-tok-sheet" class="btn btn-primary btn-xs" type="button">${isMine ? "Edit My Stats" : "View Sheet"}</button>` : ""}
+        ${canRemoveLiveEnemy ? `<button id="btn-eb-del-tok" class="btn btn-xs btn-danger-ghost" type="button">Remove</button>` : ""}
         <button id="btn-tok-more" class="btn btn-xs" type="button" aria-label="More token actions">⋯</button>
         <button id="btn-close-qbar" class="btn btn-ghost btn-xs" type="button" aria-label="Close quickbar">✕</button>
       `;
       this.quickbar.querySelector("#btn-open-tok-sheet")?.addEventListener("click", () => this.ctx.openPanel("sheet", { playerId: tok.owner_player_id }));
+      this.quickbar.querySelector("#btn-eb-del-tok")?.addEventListener("click", () => {
+        this.ctx.sendAction("builder_live_remove_token", { token_id: tok.id });
+        this.selectedTokenId = null;
+        this.renderQuickbar();
+      });
       this.quickbar.querySelector("#btn-tok-more")?.addEventListener("click", (ev) => openTokCtx(ev.currentTarget));
       this.quickbar.querySelector("#btn-close-qbar")?.addEventListener("click", () => { this.selectedTokenId = null; this.renderQuickbar(); });
       return;
@@ -4408,6 +4421,7 @@ export class BattleMapController {
 
     // Draw Sculpted Tokens (Remade Enemy Medallions + Polished Ally/Hero Markers)
     const myPlayerId = state.viewer?.player_id;
+    const isEncounterBuilder = !dm && Boolean(state.viewer?.permissions?.is_encounter_builder);
     for (const tok of this.getMapTokens()) {
       const tx = this.draggingToken && this.draggingToken.tokenId === tok.id ? this.draggingToken.curX : tok.x;
       const ty = this.draggingToken && this.draggingToken.tokenId === tok.id ? this.draggingToken.curY : tok.y;
@@ -4423,6 +4437,7 @@ export class BattleMapController {
         dm,
         isSelected,
         isMine,
+        isEncounterBuilderMine: isEncounterBuilder && isMine,
         isActiveTurn,
         resizingToken: this.resizingToken,
         drawSize,

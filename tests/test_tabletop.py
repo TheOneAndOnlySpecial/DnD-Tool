@@ -68,6 +68,7 @@ class TabletopEndToEndTest(unittest.TestCase):
             "import os, pathlib; "
             "import server.main as sm; "
             f"sm.manager = sm.CampaignManager(pathlib.Path({cls._tmpdir.name!r}) / 'test.db', dm_pin='4242'); "
+            "sm.player_auth_limiter.max_hits = 200; "
             "import uvicorn; "
             f"uvicorn.run(sm.app, host='127.0.0.1', port={TEST_PORT}, ws='wsproto', log_level='error')"
         )
@@ -2028,6 +2029,225 @@ class TabletopEndToEndTest(unittest.TestCase):
         finally:
             if ws_pop:
                 ws_pop.close()
+            ws_dm.close()
+
+    def test_rk_v212_encounter_builder_role_and_approval_flow(self):
+        """Verify v2.1.2 Encounter Builder role: room/stat isolation, premade BGs, move all tokens, approval load & DM close."""
+        # 1. Verify all 10 premade battle map SVG backgrounds serve cleanly with HTTP 200
+        bg_ids = (
+            "cave", "arena", "battlefield", "forest", "tavern",
+            "dungeon", "bridge", "crypt", "mountain", "ship",
+        )
+        for bg_id in bg_ids:
+            with urllib.request.urlopen(f"{BASE_URL}/static/assets/battle_bg_{bg_id}.svg", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                body = resp.read().decode("utf-8")
+                self.assertIn("<svg", body)
+
+        # Verify frontend Encounter Builder & green self-token contract
+        with urllib.request.urlopen(f"{BASE_URL}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+        self.assertIn('id="rail-btn-encounter-builder"', html)
+        self.assertIn('id="btn-top-close-combat"', html)
+
+        with urllib.request.urlopen(f"{BASE_URL}/static/js/decorations.js", timeout=5) as resp:
+            dec_js = resp.read().decode("utf-8")
+        self.assertIn("isEncounterBuilderMine", dec_js)
+        self.assertIn("#16a34a", dec_js)
+
+        with urllib.request.urlopen(f"{BASE_URL}/static/js/encounter_builder.js", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            eb_js = resp.read().decode("utf-8")
+        self.assertIn("EncounterBuilderController", eb_js)
+
+        # 2. Full End-to-End WebSocket workflow
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        dm_token = dm_auth["token"]
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_token}", timeout=5)
+        ws_eb = None
+        ws_p2 = None
+        try:
+            ws_recv_until(ws_dm, "state")
+            ws_call(ws_dm, "eb_reset", "reset_campaign", {})
+
+            _, p1_auth = http_json("POST", "/api/auth/player", {"name": "Alice", "character_name": "Aria"})
+            _, p2_auth = http_json("POST", "/api/auth/player", {"name": "Bob", "character_name": "Bram"})
+            p1_id, p1_tok = p1_auth["player_id"], p1_auth["token"]
+            p2_id, p2_tok = p2_auth["player_id"], p2_auth["token"]
+
+            ws_eb = websocket.create_connection(f"{WS_URL}?role=player&player_id={p1_id}&token={p1_tok}", timeout=5)
+            ws_p2 = websocket.create_connection(f"{WS_URL}?role=player&player_id={p2_id}&token={p2_tok}", timeout=5)
+            st_eb_init = ws_recv_until(ws_eb, "state")["data"]
+            ws_recv_until(ws_p2, "state")
+
+            starter_map_id = st_eb_init["active_map_id"]
+
+            # Normal player CANNOT create encounter rooms or move other players / enemies
+            ack_denied, _ = ws_call(
+                ws_eb, "eb_create_denied", "builder_create_encounter", {"name": "No Perm", "background_id": "cave"}
+            )
+            self.assertFalse(ack_denied["ok"])
+
+            enemy_tok = next(t for t in st_eb_init["tokens"] if t["faction"] == "enemy")
+            p1_tok_obj = next(t for t in st_eb_init["tokens"] if t.get("owner_player_id") == p1_id)
+            p2_tok_obj = next(t for t in st_eb_init["tokens"] if t.get("owner_player_id") == p2_id)
+            ack_mv_denied, _ = ws_call(ws_eb, "eb_mv_en_no", "move_token", {"token_id": enemy_tok["id"], "x": 500, "y": 400})
+            self.assertFalse(ack_mv_denied["ok"])
+
+            # DM creates a separate unlocked room & assigns Alice as Encounter Builder
+            ack_rm, _ = ws_call(
+                ws_dm,
+                "eb_dm_room",
+                "create_blank_room",
+                {"name": "DM Secret Vault"},
+            )
+            self.assertTrue(ack_rm["ok"])
+            secret_room_id = ack_rm["map"]["id"]
+
+            # Explicitly set DM room unlocked just in case add_map defaults locked
+            ws_call(ws_dm, "eb_dm_unlock", "set_room_lock", {"map_id": secret_room_id, "locked": False})
+
+            ack_assign, _ = ws_call(
+                ws_dm,
+                "eb_assign",
+                "update_player_permissions",
+                {"player_id": p1_id, "permissions": {"is_encounter_builder": True}},
+            )
+            self.assertTrue(ack_assign["ok"])
+
+            # Fetch latest state for Encounter Builder (Alice)
+            # Send a harmless ping/action? Better: drain up to current state by reading after assign
+            st_eb = None
+            ws_eb.settimeout(2.0)
+            while True:
+                try:
+                    m = json.loads(ws_eb.recv())
+                    if m.get("type") == "state":
+                        st_eb = m["data"]
+                except Exception:
+                    break
+            ws_eb.settimeout(5.0)
+            self.assertIsNotNone(st_eb)
+            self.assertTrue(st_eb["viewer"]["permissions"]["is_encounter_builder"])
+            self.assertEqual(len(st_eb["encounter_builder_backgrounds"]), 10)
+
+            # Isolation check: Encounter Builder MUST NOT see DM's other room (even unlocked!)
+            eb_map_ids = {m["id"] for m in st_eb["maps"]}
+            self.assertEqual(eb_map_ids, {starter_map_id})
+            self.assertNotIn(secret_room_id, eb_map_ids)
+
+            # Zero stats check on ALL enemy tokens AND other players' tokens/sheets
+            eb_enemy = next(t for t in st_eb["tokens"] if t["id"] == enemy_tok["id"])
+            for k in ("hp", "max_hp", "temp_hp", "hp_ratio", "hp_status"):
+                self.assertIsNone(eb_enemy.get(k))
+            eb_p2_tok = next(t for t in st_eb["tokens"] if t["id"] == p2_tok_obj["id"])
+            for k in ("hp", "max_hp", "temp_hp", "hp_ratio", "hp_status"):
+                self.assertIsNone(eb_p2_tok.get(k))
+
+            eb_p2_entry = next(p for p in st_eb["players"] if p["id"] == p2_id)
+            self.assertTrue(eb_p2_entry.get("sheet_hidden"))
+            self.assertEqual(set(eb_p2_entry["sheet"].keys()), {"character_name"})
+
+            # Encounter Builder CAN move own token, other player token, AND enemy token!
+            self.assertTrue(ws_call(ws_eb, "eb_mv_self", "move_token", {"token_id": p1_tok_obj["id"], "x": 300, "y": 300})[0]["ok"])
+            self.assertTrue(ws_call(ws_eb, "eb_mv_p2", "move_token", {"token_id": p2_tok_obj["id"], "x": 380, "y": 300})[0]["ok"])
+            self.assertTrue(ws_call(ws_eb, "eb_mv_en", "move_token", {"token_id": enemy_tok["id"], "x": 700, "y": 350})[0]["ok"])
+
+            # Normal player (Bob) STILL cannot move Alice or enemies
+            self.assertFalse(ws_call(ws_p2, "p2_mv_p1", "move_token", {"token_id": p1_tok_obj["id"], "x": 100, "y": 100})[0]["ok"])
+            self.assertFalse(ws_call(ws_p2, "p2_mv_en", "move_token", {"token_id": enemy_tok["id"], "x": 100, "y": 100})[0]["ok"])
+
+            # Encounter Builder creates a draft room with Arena background, adds 2 monsters, moves one
+            ack_cr, st_after_cr = ws_call(
+                ws_eb,
+                "eb_cr_enc",
+                "builder_create_encounter",
+                {"name": "Gladiator Pit", "background_id": "arena", "include_party": True},
+            )
+            self.assertTrue(ack_cr["ok"])
+            enc_id = ack_cr["encounter"]["id"]
+            self.assertEqual(ack_cr["encounter"]["image_url"], "/static/assets/battle_bg_arena.svg")
+            self.assertEqual(len(ack_cr["encounter"]["tokens"]), 2)
+
+            ack_am, _ = ws_call(
+                ws_eb,
+                "eb_add_mon",
+                "builder_add_token",
+                {"encounter_id": enc_id, "faction": "enemy", "name": "Arena Brute", "size": "large", "count": 2},
+            )
+            self.assertTrue(ack_am["ok"])
+            self.assertEqual(len(ack_am["tokens"]), 2)
+            brute_id = ack_am["tokens"][0]["id"]
+
+            ack_mv_draft, _ = ws_call(
+                ws_eb,
+                "eb_mv_draft",
+                "builder_move_token",
+                {"encounter_id": enc_id, "token_id": brute_id, "x": 960, "y": 480},
+            )
+            self.assertTrue(ack_mv_draft["ok"])
+
+            # Normal player CANNOT see Encounter Builder's draft rooms
+            ws_p2.settimeout(1.5)
+            st_p2 = None
+            while True:
+                try:
+                    m = json.loads(ws_p2.recv())
+                    if m.get("type") == "state":
+                        st_p2 = m["data"]
+                except Exception:
+                    break
+            ws_p2.settimeout(5.0)
+            self.assertIsNotNone(st_p2)
+            self.assertEqual(st_p2["builder_encounters"], [])
+
+            # Encounter Builder requests DM to load encounter -> DM approves -> live room loads!
+            ack_req, _ = ws_call(ws_eb, "eb_req_load", "builder_request_load_encounter", {"encounter_id": enc_id})
+            self.assertTrue(ack_req["ok"])
+            req_id = ack_req["request"]["id"]
+            self.assertEqual(ack_req["request"]["action_type"], "load_builder_encounter")
+
+            ack_apr, st_dm_live = ws_call(ws_dm, "dm_apr_eb", "resolve_approval", {"request_id": req_id, "approved": True})
+            self.assertTrue(ack_apr["ok"])
+            self.assertIsNotNone(st_dm_live)
+            live_map_id = st_dm_live["active_map_id"]
+            live_map = next(m for m in st_dm_live["maps"] if m["id"] == live_map_id)
+            self.assertEqual(live_map["map_kind"], "builder_encounter")
+            self.assertEqual(live_map["image_url"], "/static/assets/battle_bg_arena.svg")
+            self.assertIsNotNone(st_dm_live["active_builder_combat"])
+
+            live_enemies = [t for t in st_dm_live["tokens"] if t["map_id"] == live_map_id and t["faction"] == "enemy"]
+            live_players = [t for t in st_dm_live["tokens"] if t["map_id"] == live_map_id and t["faction"] == "player"]
+            self.assertEqual(len(live_enemies), 2)
+            self.assertEqual(len(live_players), 2)
+
+            # Encounter Builder can add a monster live & move it on the active encounter map
+            ack_live_add, _ = ws_call(
+                ws_eb, "eb_live_add", "builder_live_add_token", {"faction": "enemy", "name": "Reinforcement", "size": "medium", "count": 1}
+            )
+            self.assertTrue(ack_live_add["ok"])
+            new_tid = ack_live_add["token_ids"][0]
+            self.assertTrue(ws_call(ws_eb, "eb_live_mv", "move_token", {"token_id": new_tid, "x": 850, "y": 500})[0]["ok"])
+
+            # Non-DM cannot close combat
+            self.assertFalse(ws_call(ws_eb, "eb_close_no", "close_builder_combat", {})[0]["ok"])
+
+            # DM closes combat -> returns everyone to previous map, removes temp map/monsters, keeps draft room
+            ack_close, st_dm_after = ws_call(ws_dm, "dm_close_eb", "close_builder_combat", {})
+            self.assertTrue(ack_close["ok"])
+            self.assertIsNone(st_dm_after["active_builder_combat"])
+            self.assertEqual(st_dm_after["active_map_id"], starter_map_id)
+            self.assertFalse(any(m["id"] == live_map_id for m in st_dm_after["maps"]))
+            self.assertTrue(any(e["id"] == enc_id for e in st_dm_after["builder_encounters"]))
+            p1_back = next(t for t in st_dm_after["tokens"] if t.get("owner_player_id") == p1_id)
+            p2_back = next(t for t in st_dm_after["tokens"] if t.get("owner_player_id") == p2_id)
+            self.assertEqual(p1_back["map_id"], starter_map_id)
+            self.assertEqual(p2_back["map_id"], starter_map_id)
+        finally:
+            if ws_eb:
+                ws_eb.close()
+            if ws_p2:
+                ws_p2.close()
             ws_dm.close()
 
 
