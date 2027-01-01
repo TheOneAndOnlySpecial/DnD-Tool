@@ -6,7 +6,7 @@
  *    tweak any field, save reusable enemy templates, or drag & drop straight onto the map.
  */
 
-import { abilityMod, esc, fmtMod } from "./utils.js";
+import { abilityMod, esc, fmtMod, renderShortName } from "./utils.js";
 
 const ABILITIES = ["str", "dex", "con", "int", "wis", "cha"];
 const ENEMY_CONDITIONS = [
@@ -229,7 +229,7 @@ export class EnemyTrackerController {
         <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:8px;">
           <div style="min-width:0; flex:1;">
             <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-              <span style="font-size:14px;">${esc(tok.name)}</span>
+              <span style="font-size:14px;">${renderShortName(tok.name, 10)}</span>
               <span class="badge ${tok.faction === "enemy" ? "badge-enemy" : "badge-ally"}">${esc(tok.faction)}</span>
               ${tok.cr ? `<span class="badge">CR ${esc(tok.cr)}</span>` : ""}
               <span class="badge">${esc(tok.size || "medium")}</span>

@@ -4,7 +4,7 @@
  *  and send a load request to the DM. Zero stat viewing/leakage for enemies or other players.
  */
 
-import { esc, initials } from "./utils.js";
+import { esc, initials, renderShortName } from "./utils.js";
 
 const SIZE_SCALES = {
   tiny: 0.55,
@@ -130,7 +130,7 @@ export class EncounterBuilderController {
                       const onMap = liveTokens.some((t) => t.owner_player_id === p.id);
                       const cname = p.sheet?.character_name || p.name;
                       const isMe = p.id === myPid;
-                      return `<button type="button" class="btn btn-xs ${onMap ? "btn-ghost" : ""}" data-eb-live-add-player="${esc(p.id)}" ${onMap ? 'title="Already on map — click to re-center"' : ""}>${isMe ? "● " : ""}${esc(cname)}${onMap ? " ✓" : " +"}</button>`;
+                      return `<button type="button" class="btn btn-xs ${onMap ? "btn-ghost" : ""}" data-eb-live-add-player="${esc(p.id)}" ${onMap ? 'title="Already on map — click to re-center"' : ""}>${isMe ? "● " : ""}${renderShortName(cname, 10)}${onMap ? " ✓" : " +"}</button>`;
                     })
                     .join("")}
                 </div>
@@ -173,11 +173,17 @@ export class EncounterBuilderController {
     if (curEnc) {
       const isPending = pendingByEncId.has(curEnc.id);
       const placed = curEnc.tokens || [];
-      const bgOptions = backgrounds
-        .map(
-          (bg) => `<option value="${esc(bg.id)}" ${curEnc.background_id === bg.id ? "selected" : ""}>${esc(bg.name)} (${esc(bg.category)})</option>`
-        )
-        .join("");
+      const cropOptHtml =
+        curEnc.background_id === "map_crop"
+          ? `<option value="map_crop" selected>Loaded Map Crop (Fog-Safe)</option>`
+          : "";
+      const bgOptions =
+        cropOptHtml +
+        backgrounds
+          .map(
+            (bg) => `<option value="${esc(bg.id)}" ${curEnc.background_id === bg.id ? "selected" : ""}>${esc(bg.name)} (${esc(bg.category)})</option>`
+          )
+          .join("");
       const quickMonsterBtns = QUICK_MONSTERS.map(
         (m) => `<button type="button" class="btn btn-xs" data-eb-qmon="${esc(m.name)}" data-eb-qsize="${esc(m.size)}">+ ${esc(m.name)}</button>`
       ).join("");
@@ -186,7 +192,7 @@ export class EncounterBuilderController {
           const already = placed.some((t) => t.owner_player_id === p.id);
           const cname = p.sheet?.character_name || p.name;
           const isMe = p.id === myPid;
-          return `<button type="button" class="btn btn-xs ${isMe ? "eb-self-chip" : ""}" data-eb-add-player="${esc(p.id)}" ${already ? "disabled" : ""}>${esc(cname)}${isMe ? " (You)" : ""}${already ? " ✓" : " +"}</button>`;
+          return `<button type="button" class="btn btn-xs ${isMe ? "eb-self-chip" : ""}" data-eb-add-player="${esc(p.id)}" ${already ? "disabled" : ""}>${renderShortName(cname, 10)}${isMe ? " (You)" : ""}${already ? " ✓" : " +"}</button>`;
         })
         .join("");
 
@@ -200,7 +206,7 @@ export class EncounterBuilderController {
               <div class="eb-token-row">
                 <div style="display:flex; align-items:center; gap:6px; min-width:0;">
                   <span class="badge ${badgeCls}">${badgeTxt}</span>
-                  <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(t.name)}</span>
+                  <span>${renderShortName(t.name, 10)}</span>
                   ${t.faction === "enemy" ? `<span style="font-size:10.5px; color:var(--text-muted);">${esc(t.size)}</span>` : ""}
                 </div>
                 <button type="button" class="btn btn-ghost btn-xs" data-eb-rm-tok="${esc(t.id)}" aria-label="Remove token">✕</button>
@@ -217,12 +223,14 @@ export class EncounterBuilderController {
           <button type="button" class="btn btn-xs btn-danger-ghost" id="eb-btn-delete-enc" title="Delete draft room">Delete</button>
         </div>
 
-        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
-          <select id="eb-edit-bg" class="select select-sm" style="flex:1; min-width:150px;" aria-label="Battle background">${bgOptions}</select>
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
+          <select id="eb-edit-bg" class="select select-sm" style="flex:1; min-width:140px;" aria-label="Battle background">${bgOptions}</select>
+          <button type="button" class="btn btn-xs" id="eb-btn-crop-edit" title="Drag a box on the loaded battle map to use what you can see (Fog of War enforced) as this encounter's background">✂️ Crop Map</button>
           <label class="switch" style="font-size:12px;">
             <input id="eb-edit-grid" type="checkbox" ${curEnc.grid_enabled !== false ? "checked" : ""} />
             <span>Grid</span>
           </label>
+          <button type="button" class="btn btn-xs btn-primary" id="eb-btn-enlarge-map" title="Open a large interactive encounter map window">⤢ Enlarge Map</button>
         </div>
 
         <div class="eb-canvas-wrap">
@@ -299,7 +307,10 @@ export class EncounterBuilderController {
               <input id="eb-new-include-party" type="checkbox" checked />
               <span>Automatically place all seated party players (your token is Green)</span>
             </label>
-            <button type="submit" class="btn btn-primary" style="width:100%;">+ Create Encounter Room</button>
+            <div style="display:flex; flex-direction:column; gap:6px;">
+              <button type="submit" class="btn btn-primary" style="width:100%;">+ Create Encounter Room</button>
+              <button type="button" id="eb-btn-crop-create" class="btn" style="width:100%;">✂️ Or Create from Loaded Map Crop (Fog-Safe)</button>
+            </div>
           </form>
         </div>
       </div>
@@ -372,19 +383,35 @@ export class EncounterBuilderController {
       });
     });
 
+    // Create from Loaded Map Crop (Fog-Safe)
+    container.querySelector("#eb-btn-crop-create")?.addEventListener("click", () => {
+      const name = container.querySelector("#eb-new-name")?.value.trim() || "";
+      const includeParty = Boolean(container.querySelector("#eb-new-include-party")?.checked);
+      this._startMapCropFor("create", null, { name, includeParty });
+    });
+
     if (!curEnc) return;
 
-    // Rename / Background / Grid / Delete
+    // Rename / Background / Grid / Delete / Crop / Enlarge
     container.querySelector("#eb-btn-save-name")?.addEventListener("click", () => {
       const nm = container.querySelector("#eb-edit-name")?.value.trim();
       if (nm) this.ctx.sendAction("builder_update_encounter", { encounter_id: curEnc.id, name: nm });
     });
 
     container.querySelector("#eb-edit-bg")?.addEventListener("change", (e) => {
+      if (e.target.value === "map_crop") return;
       this.ctx.sendAction("builder_update_encounter", {
         encounter_id: curEnc.id,
         background_id: e.target.value,
       });
+    });
+
+    container.querySelector("#eb-btn-crop-edit")?.addEventListener("click", () => {
+      this._startMapCropFor("edit", curEnc.id);
+    });
+
+    container.querySelector("#eb-btn-enlarge-map")?.addEventListener("click", () => {
+      this._openEnlargedMapModal(curEnc);
     });
 
     container.querySelector("#eb-edit-grid")?.addEventListener("change", (e) => {
@@ -468,82 +495,227 @@ export class EncounterBuilderController {
 
     // Interactive Draft Canvas Drag-and-Drop (Mouse & Touch)
     const canvas = container.querySelector("#eb-draft-canvas");
-    if (canvas) {
-      const toWorld = (ev) => {
-        const rect = canvas.getBoundingClientRect();
-        const enc = this._getCurrentEncounter(this.ctx.getState());
-        if (!enc || rect.width < 1 || rect.height < 1) return { x: 0, y: 0 };
-        return {
-          x: ((ev.clientX - rect.left) / rect.width) * enc.width,
-          y: ((ev.clientY - rect.top) / rect.height) * enc.height,
-        };
-      };
+    if (canvas) this._bindInteractiveCanvas(canvas);
+  }
 
-      canvas.addEventListener("pointerdown", (ev) => {
-        const enc = this._getCurrentEncounter(this.ctx.getState());
-        if (!enc) return;
-        const w = toWorld(ev);
-        const tokens = enc.tokens || [];
-        let hit = null;
-        for (let i = tokens.length - 1; i >= 0; i--) {
-          const t = tokens[i];
-          const r = (enc.grid_size || 64) * (SIZE_SCALES[t.size] || 1.0) * 0.48;
-          if (Math.hypot(w.x - t.x, w.y - t.y) <= Math.max(30, r + 10)) {
-            hit = t;
-            break;
+  _startMapCropFor(mode, encounterId = null, opts = {}) {
+    if (!this.ctx.mapCtrl) return;
+    this.ctx.closePanel?.();
+    this.ctx.mapCtrl.startBuilderMapCrop(async ({ blob, width, height, mapName }) => {
+      const auth = this.ctx.getAuth?.() || {};
+      const headers = {};
+      if (auth.role === "dm" && auth.token) {
+        headers["X-DM-Token"] = auth.token;
+      } else if (auth.player_id && auth.token) {
+        headers["X-Player-Id"] = auth.player_id;
+        headers["X-Player-Token"] = auth.token;
+      }
+      const fd = new FormData();
+      fd.append("file", blob, "crop.png");
+      try {
+        const resp = await fetch("/api/builder/upload-crop", {
+          method: "POST",
+          headers,
+          body: fd,
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.image_url) {
+          throw new Error(data.detail || "Could not upload map crop.");
+        }
+        if (mode === "edit" && encounterId) {
+          const res = await this.ctx.sendAction("builder_update_encounter", {
+            encounter_id: encounterId,
+            background_id: "map_crop",
+            custom_image_url: data.image_url,
+            width: data.width || width,
+            height: data.height || height,
+          });
+          this.ctx.openPanel?.("encounter-builder");
+          if (res?.ok) {
+            this.ctx.showToast(`Applied fog-safe crop from '${mapName || "Map"}' as background!`, "success");
+          }
+        } else {
+          const res = await this.ctx.sendAction("builder_create_encounter", {
+            name: opts.name || `${mapName || "Map"} Crop`,
+            background_id: "map_crop",
+            custom_image_url: data.image_url,
+            width: data.width || width,
+            height: data.height || height,
+            include_party: opts.includeParty !== false,
+          });
+          if (res?.ok && res.encounter) {
+            this.selectedEncId = res.encounter.id;
+          }
+          this.ctx.openPanel?.("encounter-builder");
+          if (res?.ok) {
+            this.ctx.showToast(`Created encounter room from fog-safe crop of '${mapName || "Map"}'!`, "success");
           }
         }
-        if (hit) {
-          canvas.setPointerCapture?.(ev.pointerId);
-          this._dragging = {
-            encId: enc.id,
-            tokenId: hit.id,
-            offsetX: w.x - hit.x,
-            offsetY: w.y - hit.y,
-            curX: hit.x,
-            curY: hit.y,
-          };
-          this._drawDraftCanvas();
+      } catch (err) {
+        this.ctx.openPanel?.("encounter-builder");
+        this.ctx.showToast(err?.message || "Failed to apply map crop.", "error");
+      }
+    });
+  }
+
+  _openEnlargedMapModal(curEnc) {
+    const state = this.ctx.getState();
+    const myPid = state?.viewer?.player_id || null;
+    const players = state?.players || [];
+    const cw = 1280;
+    const ch = Math.max(480, Math.min(920, Math.round(cw * ((curEnc.height || 800) / Math.max(1, curEnc.width || 1280)))));
+    const quickMonsterBtns = QUICK_MONSTERS.map(
+      (m) => `<button type="button" class="btn btn-xs" data-ebl-qmon="${esc(m.name)}" data-ebl-qsize="${esc(m.size)}">+ ${esc(m.name)}</button>`
+    ).join("");
+    const playerChips = players
+      .map((p) => {
+        const cname = p.sheet?.character_name || p.name;
+        const isMe = p.id === myPid;
+        return `<button type="button" class="btn btn-xs ${isMe ? "eb-self-chip" : ""}" data-ebl-add-player="${esc(p.id)}">${renderShortName(cname, 10)}${isMe ? " (You)" : ""} +</button>`;
+      })
+      .join("");
+
+    this.ctx.openModal(
+      `${curEnc.name} — Enlarged Map`,
+      `<div class="form-stack" style="gap:10px;">
+        <div class="eb-canvas-wrap">
+          <canvas id="eb-large-canvas" class="eb-canvas eb-large-canvas" width="${cw}" height="${ch}"></canvas>
+        </div>
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+          <div style="font-size:11.5px; color:var(--text-secondary);">
+            Drag any token to position · <span style="color:#4ade80;">Green</span> = You · Red = Monster
+          </div>
+          <label class="switch" style="font-size:12px;">
+            <input id="ebl-grid-toggle" type="checkbox" ${curEnc.grid_enabled !== false ? "checked" : ""} />
+            <span>Grid</span>
+          </label>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:6px;">
+          <div class="eb-chip-row">${quickMonsterBtns}</div>
+          <div class="eb-chip-row">${playerChips}</div>
+        </div>
+        <div style="display:flex; justify-content:flex-end; gap:8px;">
+          <button type="button" class="btn btn-primary btn-sm" id="ebl-close-btn">Close</button>
+        </div>
+      </div>`,
+      (root) => {
+        const largeCanvas = root.querySelector("#eb-large-canvas");
+        if (largeCanvas) {
+          this._bindInteractiveCanvas(largeCanvas);
+          this._drawCanvasTo(largeCanvas, this._getCurrentEncounter(this.ctx.getState()), this.ctx.getState());
         }
-      });
-
-      canvas.addEventListener("pointermove", (ev) => {
-        if (!this._dragging) return;
-        const enc = this._getCurrentEncounter(this.ctx.getState());
-        if (!enc || enc.id !== this._dragging.encId) return;
-        const w = toWorld(ev);
-        this._dragging.curX = Math.max(20, Math.min(enc.width - 20, w.x - this._dragging.offsetX));
-        this._dragging.curY = Math.max(20, Math.min(enc.height - 20, w.y - this._dragging.offsetY));
-        this._drawDraftCanvas();
-      });
-
-      const commitDrag = async () => {
-        if (!this._dragging) return;
-        const d = this._dragging;
-        this._dragging = null;
-        await this.ctx.sendAction("builder_move_token", {
-          encounter_id: d.encId,
-          token_id: d.tokenId,
-          x: Math.round(d.curX),
-          y: Math.round(d.curY),
+        root.querySelector("#ebl-grid-toggle")?.addEventListener("change", (e) => {
+          this.ctx.sendAction("builder_update_encounter", {
+            encounter_id: curEnc.id,
+            grid_enabled: e.target.checked,
+          });
         });
-      };
+        root.querySelectorAll("[data-ebl-qmon]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            this.ctx.sendAction("builder_add_token", {
+              encounter_id: curEnc.id,
+              faction: "enemy",
+              name: btn.dataset.eblQmon,
+              size: btn.dataset.eblQsize || "medium",
+              count: 1,
+            });
+          });
+        });
+        root.querySelectorAll("[data-ebl-add-player]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            this.ctx.sendAction("builder_add_token", {
+              encounter_id: curEnc.id,
+              faction: "player",
+              owner_player_id: btn.dataset.eblAddPlayer,
+            });
+          });
+        });
+        root.querySelector("#ebl-close-btn")?.addEventListener("click", () => this.ctx.closeModal());
+      },
+      { wide: true }
+    );
+  }
 
-      canvas.addEventListener("pointerup", commitDrag);
-      canvas.addEventListener("pointercancel", () => {
-        this._dragging = null;
+  _bindInteractiveCanvas(canvas) {
+    const toWorld = (ev) => {
+      const rect = canvas.getBoundingClientRect();
+      const enc = this._getCurrentEncounter(this.ctx.getState());
+      if (!enc || rect.width < 1 || rect.height < 1) return { x: 0, y: 0 };
+      return {
+        x: ((ev.clientX - rect.left) / rect.width) * enc.width,
+        y: ((ev.clientY - rect.top) / rect.height) * enc.height,
+      };
+    };
+
+    canvas.addEventListener("pointerdown", (ev) => {
+      const enc = this._getCurrentEncounter(this.ctx.getState());
+      if (!enc) return;
+      const w = toWorld(ev);
+      const tokens = enc.tokens || [];
+      let hit = null;
+      for (let i = tokens.length - 1; i >= 0; i--) {
+        const t = tokens[i];
+        const r = (enc.grid_size || 64) * (SIZE_SCALES[t.size] || 1.0) * 0.48;
+        if (Math.hypot(w.x - t.x, w.y - t.y) <= Math.max(30, r + 10)) {
+          hit = t;
+          break;
+        }
+      }
+      if (hit) {
+        canvas.setPointerCapture?.(ev.pointerId);
+        this._dragging = {
+          encId: enc.id,
+          tokenId: hit.id,
+          offsetX: w.x - hit.x,
+          offsetY: w.y - hit.y,
+          curX: hit.x,
+          curY: hit.y,
+        };
         this._drawDraftCanvas();
+      }
+    });
+
+    canvas.addEventListener("pointermove", (ev) => {
+      if (!this._dragging) return;
+      const enc = this._getCurrentEncounter(this.ctx.getState());
+      if (!enc || enc.id !== this._dragging.encId) return;
+      const w = toWorld(ev);
+      this._dragging.curX = Math.max(20, Math.min(enc.width - 20, w.x - this._dragging.offsetX));
+      this._dragging.curY = Math.max(20, Math.min(enc.height - 20, w.y - this._dragging.offsetY));
+      this._drawDraftCanvas();
+    });
+
+    const commitDrag = async () => {
+      if (!this._dragging) return;
+      const d = this._dragging;
+      this._dragging = null;
+      await this.ctx.sendAction("builder_move_token", {
+        encounter_id: d.encId,
+        token_id: d.tokenId,
+        x: Math.round(d.curX),
+        y: Math.round(d.curY),
       });
-    }
+    };
+
+    canvas.addEventListener("pointerup", commitDrag);
+    canvas.addEventListener("pointercancel", () => {
+      this._dragging = null;
+      this._drawDraftCanvas();
+    });
   }
 
   _drawDraftCanvas() {
-    const canvas = document.getElementById("eb-draft-canvas");
-    if (!canvas) return;
     const state = this.ctx.getState();
     const enc = this._getCurrentEncounter(state);
     if (!enc) return;
+    const draft = document.getElementById("eb-draft-canvas");
+    if (draft) this._drawCanvasTo(draft, enc, state);
+    const large = document.getElementById("eb-large-canvas");
+    if (large) this._drawCanvasTo(large, enc, state);
+  }
 
+  _drawCanvasTo(canvas, enc, state) {
+    if (!canvas || !enc) return;
     const g = canvas.getContext("2d");
     const cw = canvas.width;
     const ch = canvas.height;
@@ -583,7 +755,7 @@ export class EncounterBuilderController {
       const px = wx * sx;
       const py = wy * sy;
       const baseR = (enc.grid_size || 64) * (SIZE_SCALES[t.size] || 1.0) * 0.44 * sx;
-      const r = Math.max(11, Math.min(44, baseR));
+      const r = Math.max(11, Math.min(48, baseR));
       const isEnemy = t.faction === "enemy";
       const isMe = !isEnemy && t.owner_player_id && t.owner_player_id === myPid;
 

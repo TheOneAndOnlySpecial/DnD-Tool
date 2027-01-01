@@ -130,6 +130,22 @@ export function initials(name) {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
+export function shortName(name, maxLen = 10) {
+  const str = String(name ?? "").trim();
+  if (str.length <= maxLen) return str;
+  return `${str.slice(0, maxLen).trimEnd()}…`;
+}
+
+export function renderShortName(name, maxLen = 10, extraClass = "") {
+  const full = String(name ?? "").trim();
+  const cls = String(extraClass || "").trim();
+  if (full.length > maxLen) {
+    const classAttr = cls ? `name-trunc ${esc(cls)}` : "name-trunc";
+    return `<span class="${classAttr}" data-full-name="${esc(full)}" tabindex="0">${esc(shortName(full, maxLen))}</span>`;
+  }
+  return cls ? `<span class="${esc(cls)}">${esc(full)}</span>` : esc(full);
+}
+
 export async function copyText(text) {
   if (!text) return false;
   if (navigator.clipboard?.writeText) {

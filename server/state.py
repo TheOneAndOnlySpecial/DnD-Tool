@@ -656,11 +656,17 @@ class CampaignManager:
             if d in self.connections:
                 self.connections.remove(d)
 
-    async def broadcast_player_pointer(self, pointer: dict[str, Any]) -> None:
+    async def broadcast_player_pointer(
+        self,
+        pointer: dict[str, Any],
+        exclude_conn: ClientConnection | None = None,
+    ) -> None:
         """Broadcast a lightweight live map pointer update to all connected clients (zero DB write)."""
         dead: list[ClientConnection] = []
         msg = {"type": "player_pointer", "pointer": pointer}
         for conn in list(self.connections):
+            if exclude_conn is not None and conn is exclude_conn:
+                continue
             ok = await self.send_to_conn(conn, msg)
             if not ok:
                 dead.append(conn)
@@ -1597,6 +1603,10 @@ class CampaignManager:
                     py = round(float(payload.get("y", 0)), 1)
                 except (TypeError, ValueError):
                     return {"ok": False, "error": "Invalid pointer coordinates."}
+                try:
+                    seq = max(0, int(payload.get("seq") or 0))
+                except (TypeError, ValueError):
+                    seq = 0
 
                 if is_dm and not conn.preview_as_player_id:
                     ptr_key = "dm"
@@ -1613,6 +1623,11 @@ class CampaignManager:
                     )
                     color = p["color"] if p else "#3b82f6"
 
+                if active and seq > 0:
+                    prev_ptr = self.active_pointers.get(ptr_key)
+                    if prev_ptr and int(prev_ptr.get("seq") or 0) > seq:
+                        return {"ok": True}
+
                 ptr_obj = {
                     "id": ptr_key,
                     "map_id": ptr_map_id,
@@ -1622,13 +1637,14 @@ class CampaignManager:
                     "color": str(color)[:24],
                     "active": active,
                     "pulse": pulse,
+                    "seq": seq,
                     "ts": now_ts(),
                 }
                 if active:
                     self.active_pointers[ptr_key] = ptr_obj
                 else:
                     self.active_pointers.pop(ptr_key, None)
-                await self.broadcast_player_pointer(ptr_obj)
+                await self.broadcast_player_pointer(ptr_obj, exclude_conn=conn)
                 return {"ok": True}
 
             # --- Master Control Lockout (locks all player controls while mirroring DM screen) ---
@@ -1638,12 +1654,13 @@ class CampaignManager:
                     "error": "DM Master Control is active — your screen is mirroring the DM and controls are locked.",
                 }
 
-            # --- Pointer Mode Lockout (players can ONLY see the map and point with their cursor; DM stays 100% unlocked!) ---
+            # --- Pointer Mode Lockout (players can ONLY see the map and point; Encounter Builders may break out for builder_* actions; DM stays 100% unlocked!) ---
             if not is_dm and self.state["settings"].get("pointer_mode_active", False):
-                return {
-                    "ok": False,
-                    "error": "Pointer Mode is active — only pointing on the map is enabled.",
-                }
+                if not (self.is_encounter_builder(player_id) and action.startswith("builder_")):
+                    return {
+                        "ok": False,
+                        "error": "Pointer Mode is active — only pointing on the map is enabled.",
+                    }
 
             # --- Map Ping ---
             if action == "map_ping":
@@ -5621,8 +5638,27 @@ class CampaignManager:
                 if not (is_dm or self.is_encounter_builder(player_id)):
                     return {"ok": False, "error": "Only the DM or an assigned Encounter Builder can create encounter rooms."}
                 bg_id = str(payload.get("background_id") or "cave").strip().lower()
-                bg = next((b for b in ENCOUNTER_BUILDER_BACKGROUNDS if b["id"] == bg_id), ENCOUNTER_BUILDER_BACKGROUNDS[0])
-                enc_name = str(payload.get("name") or "").strip()[:60] or f"{bg['name']} Encounter"
+                if bg_id == "map_crop":
+                    custom_url = _sanitize_local_image_url(payload.get("custom_image_url"), "")
+                    if not custom_url.startswith("/maps/ebcrop_"):
+                        return {"ok": False, "error": "Invalid map crop image URL."}
+                    bg_name = "Map Crop"
+                    enc_img_url = custom_url
+                    try:
+                        enc_w = max(400, min(2400, int(payload.get("width") or 1280)))
+                        enc_h = max(300, min(1800, int(payload.get("height") or 800)))
+                    except (TypeError, ValueError):
+                        enc_w, enc_h = 1280, 800
+                    enc_gs = max(24, min(160, int(payload.get("grid_size") or 64)))
+                else:
+                    bg = next((b for b in ENCOUNTER_BUILDER_BACKGROUNDS if b["id"] == bg_id), ENCOUNTER_BUILDER_BACKGROUNDS[0])
+                    bg_id = bg["id"]
+                    bg_name = bg["name"]
+                    enc_img_url = bg["image_url"]
+                    enc_w = int(bg.get("width", 1600))
+                    enc_h = int(bg.get("height", 1000))
+                    enc_gs = max(24, min(160, int(payload.get("grid_size", bg.get("grid_size", 64)))))
+                enc_name = str(payload.get("name") or "").strip()[:60] or f"{bg_name} Encounter"
                 owner_p = self.find_player(player_id) if player_id else None
                 owner_name = (
                     (owner_p["sheet"].get("character_name") or owner_p["name"])
@@ -5632,8 +5668,8 @@ class CampaignManager:
                 tokens: list[dict[str, Any]] = []
                 if payload.get("include_party", True):
                     for idx_p, pl in enumerate(self.state.get("players", [])):
-                        py = 220.0 + (idx_p % 6) * 105.0
-                        px = 240.0 + (idx_p // 6) * 100.0
+                        py = min(enc_h - 60.0, 220.0 + (idx_p % 6) * 90.0)
+                        px = min(enc_w - 60.0, 180.0 + (idx_p // 6) * 95.0)
                         tokens.append(
                             {
                                 "id": new_id("btok"),
@@ -5652,12 +5688,12 @@ class CampaignManager:
                     "owner_player_id": player_id if not is_dm else None,
                     "owner_name": owner_name,
                     "name": enc_name,
-                    "background_id": bg["id"],
-                    "image_url": bg["image_url"],
-                    "width": int(bg.get("width", 1600)),
-                    "height": int(bg.get("height", 1000)),
+                    "background_id": bg_id,
+                    "image_url": enc_img_url,
+                    "width": enc_w,
+                    "height": enc_h,
                     "grid_enabled": bool(payload.get("grid_enabled", True)),
-                    "grid_size": max(24, min(160, int(payload.get("grid_size", bg.get("grid_size", 64))))),
+                    "grid_size": enc_gs,
                     "tokens": tokens,
                     "created_at": ts,
                     "updated_at": ts,
@@ -5681,13 +5717,31 @@ class CampaignManager:
                         enc["name"] = nm
                 if "background_id" in payload:
                     bg_id = str(payload.get("background_id") or "").strip().lower()
-                    bg = next((b for b in ENCOUNTER_BUILDER_BACKGROUNDS if b["id"] == bg_id), None)
-                    if not bg:
-                        return {"ok": False, "error": "Invalid premade battle background."}
-                    enc["background_id"] = bg["id"]
-                    enc["image_url"] = bg["image_url"]
-                    enc["width"] = int(bg.get("width", 1600))
-                    enc["height"] = int(bg.get("height", 1000))
+                    if bg_id == "map_crop":
+                        custom_url = _sanitize_local_image_url(payload.get("custom_image_url"), "")
+                        if not custom_url.startswith("/maps/ebcrop_"):
+                            return {"ok": False, "error": "Invalid map crop image URL."}
+                        enc["background_id"] = "map_crop"
+                        enc["image_url"] = custom_url
+                        try:
+                            if payload.get("width"):
+                                enc["width"] = max(400, min(2400, int(payload["width"])))
+                            if payload.get("height"):
+                                enc["height"] = max(300, min(1800, int(payload["height"])))
+                        except (TypeError, ValueError):
+                            pass
+                        # Clamp existing tokens cleanly inside the cropped dimensions
+                        for t in enc.get("tokens") or []:
+                            t["x"] = round(max(24.0, min(float(enc["width"]) - 24.0, float(t.get("x", 100)))), 1)
+                            t["y"] = round(max(24.0, min(float(enc["height"]) - 24.0, float(t.get("y", 100)))), 1)
+                    else:
+                        bg = next((b for b in ENCOUNTER_BUILDER_BACKGROUNDS if b["id"] == bg_id), None)
+                        if not bg:
+                            return {"ok": False, "error": "Invalid premade battle background."}
+                        enc["background_id"] = bg["id"]
+                        enc["image_url"] = bg["image_url"]
+                        enc["width"] = int(bg.get("width", 1600))
+                        enc["height"] = int(bg.get("height", 1000))
                 if "grid_enabled" in payload:
                     enc["grid_enabled"] = bool(payload["grid_enabled"])
                 if "grid_size" in payload:
@@ -5871,8 +5925,11 @@ class CampaignManager:
                         return {"ok": False, "error": "Load request is already waiting for DM approval."}
                 me = self.find_player(player_id)
                 req_name = ((me.get("sheet") or {}).get("character_name") or me["name"]) if me else "Encounter Builder"
-                bg = next((b for b in ENCOUNTER_BUILDER_BACKGROUNDS if b["id"] == enc.get("background_id")), None)
-                bg_name = bg["name"] if bg else "Custom"
+                if enc.get("background_id") == "map_crop":
+                    bg_name = "Map Crop"
+                else:
+                    bg = next((b for b in ENCOUNTER_BUILDER_BACKGROUNDS if b["id"] == enc.get("background_id")), None)
+                    bg_name = bg["name"] if bg else "Custom"
                 enemy_cnt = sum(1 for t in enc.get("tokens", []) if t.get("faction") == "enemy")
                 player_cnt = sum(1 for t in enc.get("tokens", []) if t.get("faction") == "player")
                 req = {

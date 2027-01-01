@@ -6,7 +6,7 @@
  */
 
 import { DECORATION_CATALOG, STATUS_EFFECT_STYLES, drawDecoration, drawSculptedToken } from "./decorations.js";
-import { CONDITIONS, SIZE_SCALE_MAP, TOKEN_SIZES, esc, initials } from "./utils.js";
+import { CONDITIONS, SIZE_SCALE_MAP, TOKEN_SIZES, esc, initials, renderShortName } from "./utils.js";
 
 const CONTROLS_STORAGE_KEY = "dnd_tabletop_controls_v1";
 const POPOUT_MAX_WIDTH = 1920;
@@ -84,10 +84,15 @@ export class BattleMapController {
     this._frameCapTimer = null;
 
     // Live Pointer Mode state (ephemeral real-time cursor beacons)
-    this.remotePointers = new Map(); // id -> { id, map_id, x, y, drawX, drawY, label, color, updatedAt, active, pulses }
+    this.remotePointers = new Map(); // id -> { id, map_id, x, y, drawX, drawY, label, color, active, pulses, seq, isLocal }
     this._lastPointerSendTs = 0;
     this._lastPointerSent = null;
     this._pointerTouchActive = false;
+    this._pointerSeq = 0;
+    this._pointerTrailingTimer = null;
+    this._pendingPointerWorld = null;
+    this._lastPointerDrawTs = 0;
+    this._builderCropMode = null; // { onCapture, drag: { startX, startY, curX, curY } | null }
 
     // Interaction state
     this.selectedTokenId = null;
@@ -364,6 +369,10 @@ export class BattleMapController {
       if (this.isPointerModeForViewer()) {
         this._emitPointer(null, { active: false, pulse: false, force: true });
       }
+      if (this._hoveredTokenId) {
+        this._hoveredTokenId = null;
+        this.ctx.hideNameHoverBubble?.();
+      }
       if (this.hoverWorld) {
         this.hoverWorld = null;
         this.requestRender();
@@ -419,6 +428,7 @@ export class BattleMapController {
         if (this.rulerMode) this.toggleRulerMode(false);
         if (this.aoeTool !== "off") this.setAoeTool("off");
         if (this.gridAlignMode) this.setGridAlignMode(false);
+        if (this._builderCropMode) this.cancelBuilderMapCrop(true);
         if (this.selectBoxMode) this.toggleSelectBoxMode(false);
         if (this.fogPolyPoints.length) {
           this.fogPolyPoints = [];
@@ -985,6 +995,146 @@ export class BattleMapController {
     g.restore();
   }
 
+  startBuilderMapCrop(onCapture) {
+    const map = this.getActiveMap();
+    if (!map || this.ctx.getState()?.map_hidden) {
+      this.ctx.showToast("No visible battle map is currently loaded to crop from.", "warning");
+      return;
+    }
+    this.rulerMode = false;
+    this.aoeTool = "off";
+    this.gridAlignMode = false;
+    this.selectBoxMode = false;
+    this.fogTool = "off";
+    this.noGoTool = "off";
+    this.portalDrawMode = "off";
+    this.zoneDrawMode = false;
+    this.annotationTool = "off";
+    this._builderCropMode = { onCapture, drag: null };
+    this.ctx.onToolModeChanged?.();
+    this._updateCursor();
+    this.ctx.showToast(
+      "Drag a box over the loaded battle map to capture a fog-safe Encounter background (Esc to cancel).",
+      "info"
+    );
+    this.requestRender();
+  }
+
+  cancelBuilderMapCrop(notify = false) {
+    if (!this._builderCropMode) return;
+    const cb = this._builderCropMode.onCancel;
+    this._builderCropMode = null;
+    this._updateCursor();
+    this.requestRender();
+    if (notify) {
+      this.ctx.showToast("Map crop canceled.", "info");
+      cb?.();
+    }
+  }
+
+  async captureFoggedMapCrop(map, rx, ry, rw, rh) {
+    const state = this.ctx.getState();
+    if (!map || state?.map_hidden) return null;
+    const mw = Math.max(1, Number(map.width || 1344));
+    const mh = Math.max(1, Number(map.height || 756));
+    const x = Math.max(0, Math.min(mw - 40, Number(rx) || 0));
+    const y = Math.max(0, Math.min(mh - 40, Number(ry) || 0));
+    const w = Math.max(40, Math.min(mw - x, Number(rw) || 200));
+    const h = Math.max(40, Math.min(mh - y, Number(rh) || 200));
+
+    // Scale output cleanly to fit 960..1400 wide (max 1400x1050) preserving aspect ratio
+    const maxW = 1400;
+    const maxH = 1050;
+    const aspect = w / h;
+    let outW = Math.max(480, Math.min(maxW, Math.round(w)));
+    let outH = Math.round(outW / aspect);
+    if (outH > maxH) {
+      outH = maxH;
+      outW = Math.max(400, Math.round(outH * aspect));
+    } else if (outW < 960 && outH < 720) {
+      const boost = Math.min(maxW / outW, maxH / outH, 960 / outW);
+      outW = Math.round(outW * boost);
+      outH = Math.round(outH * boost);
+    }
+
+    const off = document.createElement("canvas");
+    off.width = outW;
+    off.height = outH;
+    const og = off.getContext("2d");
+    og.fillStyle = "#18191e";
+    og.fillRect(0, 0, outW, outH);
+
+    // 1. Base map image region
+    const img = map.image_url ? this._getMapImage(map.image_url) : null;
+    if (img && img.complete && img.naturalWidth > 0) {
+      const sx = (x / mw) * img.naturalWidth;
+      const sy = (y / mh) * img.naturalHeight;
+      const sw = (w / mw) * img.naturalWidth;
+      const sh = (h / mh) * img.naturalHeight;
+      og.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
+    }
+
+    // 2. Opaque Player Fog of War (ALWAYS isDM=false so concealed areas stay strictly hidden!)
+    if (map.fog_enabled) {
+      og.save();
+      og.scale(outW / w, outH / h);
+      og.translate(-x, -y);
+      this._renderFogLayer(og, map, false);
+      og.restore();
+    }
+
+    // 3. Opaque Unrevealed Exploration Zones (ALWAYS isDM=false)
+    if (map.exploration_mode && Array.isArray(map.zones) && map.zones.length > 0) {
+      og.save();
+      og.scale(outW / w, outH / h);
+      og.translate(-x, -y);
+      this._renderExplorationMask(og, map, map.zones, false);
+      og.restore();
+    }
+
+    return new Promise((resolve) => {
+      try {
+        off.toBlob(
+          (blob) => resolve(blob ? { blob, width: outW, height: outH, mapName: map.name } : null),
+          "image/png"
+        );
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  _drawBuilderCropPreview(g) {
+    if (!this._builderCropMode?.drag) return;
+    const d = this._builderCropMode.drag;
+    const x = Math.min(d.startX, d.curX);
+    const y = Math.min(d.startY, d.curY);
+    const w = Math.abs(d.curX - d.startX);
+    const h = Math.abs(d.curY - d.startY);
+    g.save();
+    g.fillStyle = "rgba(34, 197, 94, 0.16)";
+    g.fillRect(x, y, w, h);
+    g.strokeStyle = "#4ade80";
+    g.lineWidth = 2.6 / Math.max(0.4, this.zoom);
+    g.setLineDash([8 / Math.max(0.4, this.zoom), 5 / Math.max(0.4, this.zoom)]);
+    g.strokeRect(x, y, w, h);
+    g.setLineDash([]);
+    const fs = Math.max(11, Math.round(12 / Math.max(0.5, this.zoom)));
+    g.font = `500 ${fs}px "Google Sans", sans-serif`;
+    const txt = `Crop ${Math.round(w)} × ${Math.round(h)} px (Fog-Safe)`;
+    const tw = g.measureText(txt).width + 14;
+    const ly = Math.max(0, y - fs - 12);
+    g.fillStyle = "rgba(20, 83, 45, 0.94)";
+    g.beginPath();
+    g.roundRect(x, ly, tw, fs + 8, 6);
+    g.fill();
+    g.fillStyle = "#dcfce7";
+    g.textAlign = "left";
+    g.textBaseline = "middle";
+    g.fillText(txt, x + 7, ly + (fs + 8) / 2);
+    g.restore();
+  }
+
   _drawMarqueeBox(g) {
     if (!this._marqueeBox) return;
     const mb = this._marqueeBox;
@@ -1071,25 +1221,33 @@ export class BattleMapController {
     return Boolean(state && state.viewer?.role !== "dm" && state.settings?.master_control_active);
   }
 
+  _getLocalPointerId() {
+    const viewer = this.ctx.getState()?.viewer || {};
+    return viewer.player_id || (viewer.role === "dm" ? "dm" : "player");
+  }
+
   isPointerModeForViewer() {
     const state = this.ctx.getState();
     return Boolean(
       state &&
       state.viewer?.role !== "dm" &&
       state.settings?.pointer_mode_active &&
-      !this.isMasterControlLockedForViewer()
+      !this.isMasterControlLockedForViewer() &&
+      !this.ctx.isEbPointerBreakout?.()
     );
   }
 
-  updateRemotePointer(ptr) {
+  updateRemotePointer(ptr, { isLocal = false } = {}) {
     if (!ptr || !ptr.id) return;
+    // Never let a server echo overwrite our instant local pointer position!
+    if (!isLocal && ptr.id === this._getLocalPointerId()) return;
+
     const now = performance.now();
     if (ptr.active === false) {
       const existing = this.remotePointers.get(ptr.id);
       if (existing) {
         existing.active = false;
         existing.lastUpdateTs = now;
-        // Keep briefly only if a click pulse ring is still animating
         if (!existing.pulses || existing.pulses.length === 0) {
           this.remotePointers.delete(ptr.id);
         }
@@ -1098,12 +1256,16 @@ export class BattleMapController {
       return;
     }
 
+    const prev = this.remotePointers.get(ptr.id);
+    const incomingSeq = Number(ptr.seq || 0);
+    if (!isLocal && incomingSeq > 0 && prev?.seq > 0 && incomingSeq < prev.seq) {
+      return;
+    }
+
     const x = Number(ptr.x || 0);
     const y = Number(ptr.y || 0);
-    const prev = this.remotePointers.get(ptr.id);
     const pulses = prev?.pulses ? prev.pulses.filter((p) => now - p.startTs < 850) : [];
     if (ptr.pulse) {
-      // Avoid double-adding pulse when server echoes our own local click
       const lastPulse = pulses[pulses.length - 1];
       if (!lastPulse || now - lastPulse.startTs > 90) {
         pulses.push({ startTs: now });
@@ -1114,11 +1276,13 @@ export class BattleMapController {
       map_id: ptr.map_id,
       x,
       y,
-      drawX: prev ? prev.drawX : x,
-      drawY: prev ? prev.drawY : y,
+      drawX: isLocal ? x : (prev ? prev.drawX : x),
+      drawY: isLocal ? y : (prev ? prev.drawY : y),
       label: ptr.label || prev?.label || "Player",
       color: ptr.color || prev?.color || "#3b82f6",
       active: true,
+      isLocal: Boolean(isLocal),
+      seq: incomingSeq || prev?.seq || 0,
       lastUpdateTs: now,
       pulses,
     });
@@ -1126,9 +1290,28 @@ export class BattleMapController {
   }
 
   clearRemotePointers() {
+    if (this._pointerTrailingTimer) {
+      clearTimeout(this._pointerTrailingTimer);
+      this._pointerTrailingTimer = null;
+    }
+    this._pendingPointerWorld = null;
     if (this.remotePointers.size === 0) return;
     this.remotePointers.clear();
     this.requestRender();
+  }
+
+  _sendPointerPacket(mapId, x, y, active, pulse) {
+    this._lastPointerSendTs = performance.now();
+    this._lastPointerSent = { map_id: mapId, x, y, active };
+    this._pointerSeq = (this._pointerSeq || 0) + 1;
+    this.ctx.sendPointer?.({
+      map_id: mapId,
+      x,
+      y,
+      active,
+      pulse,
+      seq: this._pointerSeq,
+    });
   }
 
   _emitPointer(world, { active = true, pulse = false, force = false } = {}) {
@@ -1137,45 +1320,67 @@ export class BattleMapController {
     if (!state || !map) return;
 
     const now = performance.now();
-    const minInterval = this.lowDetail ? 85 : 45;
+    const minInterval = this.lowDetail ? 70 : 33;
     const x = Math.max(0, Math.min(map.width, Math.round(Number(world?.x || 0) * 10) / 10));
     const y = Math.max(0, Math.min(map.height, Math.round(Number(world?.y || 0) * 10) / 10));
 
-    if (!force && !pulse && active) {
-      if (now - this._lastPointerSendTs < minInterval) return;
-      const prev = this._lastPointerSent;
-      if (prev && prev.active && prev.map_id === map.id && Math.hypot(prev.x - x, prev.y - y) < 2.5) {
-        return;
-      }
-    }
-
-    this._lastPointerSendTs = now;
-    this._lastPointerSent = { map_id: map.id, x, y, active };
-
-    // Local 0ms echo for instant visual feedback on the pointing player's screen
+    // Always update local beacon at 0ms with zero smoothing lag
     const viewer = state.viewer || {};
     const myPlayer = (state.players || []).find((p) => p.id === viewer.player_id);
-    const localId = viewer.player_id || (viewer.role === "dm" ? "dm" : "player");
+    const localId = this._getLocalPointerId();
     const localLabel = myPlayer ? (myPlayer.sheet?.character_name || myPlayer.name) : (viewer.role === "dm" ? "DM" : "Player");
     const localColor = myPlayer?.color || (viewer.role === "dm" ? "#f59e0b" : "#3b82f6");
-    this.updateRemotePointer({
-      id: localId,
-      map_id: map.id,
-      x,
-      y,
-      label: localLabel,
-      color: localColor,
-      active,
-      pulse,
-    });
+    this.updateRemotePointer(
+      {
+        id: localId,
+        map_id: map.id,
+        x,
+        y,
+        label: localLabel,
+        color: localColor,
+        active,
+        pulse,
+      },
+      { isLocal: true }
+    );
 
-    this.ctx.sendPointer?.({
-      map_id: map.id,
-      x,
-      y,
-      active,
-      pulse,
-    });
+    if (!active || force || pulse) {
+      if (this._pointerTrailingTimer) {
+        clearTimeout(this._pointerTrailingTimer);
+        this._pointerTrailingTimer = null;
+      }
+      this._pendingPointerWorld = null;
+      this._sendPointerPacket(map.id, x, y, active, pulse);
+      return;
+    }
+
+    const prev = this._lastPointerSent;
+    if (prev && prev.active && prev.map_id === map.id && Math.hypot(prev.x - x, prev.y - y) < 1.5) {
+      return;
+    }
+
+    const elapsed = now - this._lastPointerSendTs;
+    if (elapsed >= minInterval) {
+      if (this._pointerTrailingTimer) {
+        clearTimeout(this._pointerTrailingTimer);
+        this._pointerTrailingTimer = null;
+      }
+      this._pendingPointerWorld = null;
+      this._sendPointerPacket(map.id, x, y, true, false);
+    } else {
+      // Queue trailing-edge flush so final resting pointer position is always sent
+      this._pendingPointerWorld = { mapId: map.id, x, y };
+      if (!this._pointerTrailingTimer) {
+        this._pointerTrailingTimer = setTimeout(() => {
+          this._pointerTrailingTimer = null;
+          const p = this._pendingPointerWorld;
+          this._pendingPointerWorld = null;
+          if (p && this.isPointerModeForViewer()) {
+            this._sendPointerPacket(p.mapId, p.x, p.y, true, false);
+          }
+        }, Math.max(8, minInterval - elapsed));
+      }
+    }
   }
 
   applyMirroredViewport(vp) {
@@ -1401,6 +1606,12 @@ export class BattleMapController {
     const map = this.getActiveMap();
     if (!state || !map || state.map_hidden) {
       this.canvas.style.cursor = "default";
+      return;
+    }
+
+    // 0. Encounter Builder Fog-Safe Map Cropper
+    if (this._builderCropMode) {
+      this.canvas.style.cursor = "crosshair";
       return;
     }
 
@@ -2369,6 +2580,15 @@ export class BattleMapController {
       }
     }
 
+    // v2.2.1 Encounter Builder Fog-Safe Map Cropper
+    if (this._builderCropMode) {
+      const cx = Math.max(0, Math.min(map.width, world.x));
+      const cy = Math.max(0, Math.min(map.height, world.y));
+      this._builderCropMode.drag = { startX: cx, startY: cy, curX: cx, curY: cy };
+      this.requestRender();
+      return;
+    }
+
     // v2.2 Pre-Drawn Grid Aligner (1-Square Sizer Tool)
     if (this.gridAlignMode && this.isDM()) {
       this._gridAlignDrag = { startX: world.x, startY: world.y, curX: world.x, curY: world.y };
@@ -2697,6 +2917,12 @@ export class BattleMapController {
     this.hoverWorld = world;
     this._lastPointerClient = { x: e.clientX, y: e.clientY };
 
+    if (this._builderCropMode?.drag && map) {
+      this._builderCropMode.drag.curX = Math.max(0, Math.min(map.width, world.x));
+      this._builderCropMode.drag.curY = Math.max(0, Math.min(map.height, world.y));
+      this.requestRender();
+      return;
+    }
     if (this._gridAlignDrag) {
       this._gridAlignDrag.curX = world.x;
       this._gridAlignDrag.curY = world.y;
@@ -2976,6 +3202,22 @@ export class BattleMapController {
       }
     }
 
+    // Canvas token hover full-name bubble for long (>10 char) token names
+    if (!this.draggingToken && !this.panning && !this.resizingToken && !this.isPopout && e.target === this.canvas) {
+      const hitTok = this.hitTestToken(world.x, world.y, map);
+      const tokName = String(hitTok?.name ?? "").trim();
+      if (hitTok && tokName.length > 10) {
+        this._hoveredTokenId = hitTok.id;
+        this.ctx.showNameHoverBubble?.(tokName, e.clientX, e.clientY - 14);
+      } else if (this._hoveredTokenId) {
+        this._hoveredTokenId = null;
+        this.ctx.hideNameHoverBubble?.();
+      }
+    } else if (this._hoveredTokenId) {
+      this._hoveredTokenId = null;
+      this.ctx.hideNameHoverBubble?.();
+    }
+
     this._updateCursor(e);
   }
 
@@ -3071,6 +3313,36 @@ export class BattleMapController {
         }
         this._lastTouchTap = { ts: now, clientX: e.clientX, clientY: e.clientY };
       }
+    }
+
+    if (this._builderCropMode?.drag && map) {
+      const mode = this._builderCropMode;
+      const d = mode.drag;
+      mode.drag = null;
+      const rx = Math.min(d.startX, d.curX);
+      const ry = Math.min(d.startY, d.curY);
+      const rw = Math.abs(d.curX - d.startX);
+      const rh = Math.abs(d.curY - d.startY);
+      if (rw >= 40 && rh >= 40) {
+        this._builderCropMode = null;
+        this._updateCursor();
+        this.requestRender();
+        let captured = null;
+        try {
+          captured = await this.captureFoggedMapCrop(map, rx, ry, rw, rh);
+        } catch (err) {
+          console.error("Map crop capture failed:", err);
+        }
+        if (captured && typeof mode.onCapture === "function") {
+          await mode.onCapture(captured);
+        } else {
+          this.ctx.showToast("Could not capture map crop. Ensure the map is visible and loaded.", "error");
+        }
+      } else {
+        this.requestRender();
+        this.ctx.showToast("Drag a larger box (at least 40×40 px) to crop.", "warning");
+      }
+      return;
     }
 
     if (this._gridAlignDrag && map) {
@@ -4404,7 +4676,7 @@ export class BattleMapController {
         hintPill?.classList.add("hidden");
         this.quickbar.innerHTML = `
           <span class="badge">CHEST</span>
-          <strong>${esc(ch.name)}</strong>
+          <strong>${renderShortName(ch.name, 10)}</strong>
           <button id="btn-ch-open" class="btn btn-primary btn-xs" type="button">Open</button>
           <button id="btn-ch-lock" class="btn btn-xs" type="button">${ch.locked ? "Unlock" : "Lock"}</button>
           <button id="btn-ch-hide" class="btn btn-xs btn-toggle ${ch.hidden ? "active" : ""}" type="button">${ch.hidden ? "Hidden" : "Visible"}</button>
@@ -4441,7 +4713,7 @@ export class BattleMapController {
         hintPill?.classList.add("hidden");
         this.quickbar.innerHTML = `
           <span class="badge">MARKER</span>
-          <strong>${esc(mk.label)}</strong>
+          <strong>${renderShortName(mk.label, 10)}</strong>
           ${mk.linked_room_id && mk.linked_room_type !== "none" ? `<button id="btn-mk-enter" class="btn btn-primary btn-xs" type="button">Enter Room</button>` : ""}
           <button id="btn-mk-edit" class="btn btn-xs" type="button">Edit</button>
           <button id="btn-mk-more" class="btn btn-xs btn-kebab" type="button" aria-label="More marker actions" title="More actions">⋮</button>
@@ -4483,7 +4755,7 @@ export class BattleMapController {
         hintPill?.classList.add("hidden");
         this.quickbar.innerHTML = `
           <span class="badge">PROP</span>
-          <strong>${esc(dec.label || meta?.name || dec.kind)}</strong>
+          <strong>${renderShortName(dec.label || meta?.name || dec.kind, 10)}</strong>
           <button id="btn-dec-rot" class="btn btn-xs" type="button">↻ 45°</button>
           <button id="btn-dec-sm" class="btn btn-xs" type="button">− Size</button>
           <button id="btn-dec-lg" class="btn btn-xs" type="button">+ Size</button>
@@ -4583,7 +4855,7 @@ export class BattleMapController {
       const canRemoveLiveEnemy = isEB && map?.map_kind === "builder_encounter" && tok.faction === "enemy";
       this.quickbar.innerHTML = `
         <span class="badge ${tok.faction === "enemy" ? "badge-enemy" : (isEB && isMine) ? "badge-eb" : "badge-ally"}">${esc((isEB && isMine) ? "YOU" : tok.faction.toUpperCase())}</span>
-        <strong>${esc(tok.name)}</strong>
+        <strong>${renderShortName(tok.name, 10)}</strong>
         <span class="badge">${esc(tok.size)}</span>
         ${hpText ? `<span class="mono" style="color:var(--text-secondary);">${esc(hpText)}</span>` : ""}
         ${showSheetBtn ? `<button id="btn-open-tok-sheet" class="btn btn-primary btn-xs" type="button">${isMine ? "Edit My Stats" : "View Sheet"}</button>` : ""}
@@ -4607,7 +4879,7 @@ export class BattleMapController {
     this.quickbar.innerHTML = `
       <div style="display:flex; align-items:center; gap:6px;">
         <span class="badge ${tok.faction === "enemy" ? "badge-enemy" : "badge-ally"}">${esc(tok.faction)}</span>
-        <strong style="max-width:125px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc(tok.name)}</strong>
+        <strong>${renderShortName(tok.name, 10)}</strong>
       </div>
       <div style="display:flex; align-items:center; gap:3px;">
         <button class="btn btn-xs btn-danger-ghost" data-hp-delta="-5" type="button">-5</button>
@@ -5092,7 +5364,18 @@ export class BattleMapController {
       }
     }
     if (!needActiveRaf && this.pings.length > 0) needActiveRaf = true;
-    if (!needActiveRaf && this.remotePointers.size > 0) needActiveRaf = true;
+    if (!needActiveRaf && this.remotePointers.size > 0) {
+      for (const ptr of this.remotePointers.values()) {
+        const age = now - ptr.lastUpdateTs;
+        const moving = !ptr.isLocal && Math.hypot(ptr.x - ptr.drawX, ptr.y - ptr.drawY) >= 0.4;
+        const pulsing = Boolean(ptr.pulses && ptr.pulses.length > 0);
+        const fading = !ptr.active || age > 2350;
+        if (moving || pulsing || fading) {
+          needActiveRaf = true;
+          break;
+        }
+      }
+    }
     if (!needActiveRaf && this._longPress && !this._longPress.fired) needActiveRaf = true;
     if (!needActiveRaf && this._brushHudMsg && now < this._brushHudMsg.untilTs) needActiveRaf = true;
     if (!needActiveRaf && now - this._noGoBumpFlashTs < 1220) needActiveRaf = true;
@@ -5566,6 +5849,8 @@ export class BattleMapController {
       g.restore();
     }
 
+    this._drawBuilderCropPreview(g);
+
     // Pings
     this.pings = this.pings.filter((p) => now - p.startTs < 2200);
     for (const p of this.pings) {
@@ -5657,6 +5942,9 @@ export class BattleMapController {
     const invZoom = 1 / Math.max(0.35, this.zoom);
     const staleStartMs = 2400;
     const staleEndMs = 2900;
+    const dt = Math.min(0.1, Math.max(0.001, (now - (this._lastPointerDrawTs || now)) / 1000));
+    this._lastPointerDrawTs = now;
+    const remoteAlpha = 1 - Math.exp(-dt * 20);
 
     for (const [id, ptr] of this.remotePointers.entries()) {
       const age = now - ptr.lastUpdateTs;
@@ -5672,12 +5960,15 @@ export class BattleMapController {
       }
       if (ptr.map_id !== map.id) continue;
 
-      // Smooth interpolation toward latest cursor coordinates
-      const lerp = this.lowDetail ? 1 : 0.36;
-      ptr.drawX += (ptr.x - ptr.drawX) * lerp;
-      ptr.drawY += (ptr.y - ptr.drawY) * lerp;
-      if (Math.abs(ptr.x - ptr.drawX) < 0.25) ptr.drawX = ptr.x;
-      if (Math.abs(ptr.y - ptr.drawY) < 0.25) ptr.drawY = ptr.y;
+      if (ptr.isLocal || this.lowDetail) {
+        ptr.drawX = ptr.x;
+        ptr.drawY = ptr.y;
+      } else {
+        ptr.drawX += (ptr.x - ptr.drawX) * remoteAlpha;
+        ptr.drawY += (ptr.y - ptr.drawY) * remoteAlpha;
+        if (Math.abs(ptr.x - ptr.drawX) < 0.25) ptr.drawX = ptr.x;
+        if (Math.abs(ptr.y - ptr.drawY) < 0.25) ptr.drawY = ptr.y;
+      }
 
       const fadeAlpha = !ptr.active
         ? 0

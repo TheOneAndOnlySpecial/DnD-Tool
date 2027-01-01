@@ -22,12 +22,14 @@ import { RollPromptsController } from "./roll_prompts.js";
 import { CharacterSheetController } from "./sheet.js";
 import { initDelayedHelpTooltips } from "./tooltips.js";
 import { UpgradesController } from "./upgrades.js";
-import { applyStickySelects, copyText, esc, initials } from "./utils.js";
+import { applyStickySelects, copyText, esc, initials, renderShortName, shortName } from "./utils.js";
 
 const SESSION_KEY = "dnd_tabletop_session_v1";
 const POPOUT_AUTH_KEY = "dnd_tabletop_popout_auth_v1";
 const THEME_KEY = "dnd_tabletop_theme_v1";
 const LOW_DETAIL_KEY = "dnd_tabletop_low_detail_v1";
+const PIN_STORAGE_PREFIX = "dnd_rail_pins_v1_";
+const MAX_RAIL_PINS = 4;
 
 const PANEL_TITLES = {
   sheet: "Character Sheet",
@@ -49,7 +51,7 @@ const PANEL_TITLES = {
   items: "Custom Item Library",
   dictionary: "DnD Dictionary",
   fog: "Fog of War & Overlays",
-  settings: "Campaign Settings",
+  settings: "Settings & Preferences",
 };
 
 class TabletopApp {
@@ -64,6 +66,9 @@ class TabletopApp {
     this.msgCounter = 1;
     this.lowDetail = false;
     this._wasPointerLocked = false;
+    this.ebPointerBreakout = false;
+    this._pinAnchors = new Map();
+    this._lastPinRole = null;
 
     // Pop-Out Second-Screen Map detection
     const urlParams = new URLSearchParams(window.location.search);
@@ -96,7 +101,14 @@ class TabletopApp {
       sendPointer: (payload) => this.sendPointer(payload),
       getLowDetail: () => this.lowDetail,
       setLowDetail: (enabled) => this.applyLowDetail(enabled, { persist: true }),
-      openModal: (title, html, onMount) => this.openModal(title, html, onMount),
+      getTheme: () => document.documentElement.dataset.theme || "dark",
+      toggleTheme: () => this.toggleTheme(),
+      leaveTable: () => this.leaveTable(),
+      isEbPointerBreakout: () => this.ebPointerBreakout,
+      getPinnedIds: () => this.getPinnedRailIds(),
+      togglePinRailId: (id) => this.togglePinRailId(id),
+      getPinnableRailItems: () => this.getPinnableRailItems(),
+      openModal: (title, html, onMount, opts) => this.openModal(title, html, onMount, opts),
       closeModal: () => this.closeModal(),
       showToast: (msg, level, actionBtn) => this.showToast(msg, level, actionBtn),
       openPanel: (panelName, opts) => this.openPanel(panelName, opts),
@@ -107,6 +119,8 @@ class TabletopApp {
         this.openPanel("notepad");
       },
       openShortcutsModal: () => this.openShortcutsModal(),
+      showNameHoverBubble: (fullName, clientX, clientY) => this.showNameHoverBubble(fullName, clientX, clientY),
+      hideNameHoverBubble: () => this.hideNameHoverBubble(),
       onToolModeChanged: () => this._syncMapToolButtons(),
       onLocalMapViewChanged: () => {
         if (this.activePanel === "map-builder" || this.activePanel === "fog") {
@@ -163,6 +177,7 @@ class TabletopApp {
         if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
         else document.exitFullscreen?.().catch(() => {});
       });
+      this._startPopoutKeepAwake();
     }
 
     if (this.popoutChannel) {
@@ -179,6 +194,180 @@ class TabletopApp {
         }
       };
     }
+  }
+
+  _startPopoutKeepAwake() {
+    if (this._keepAwakeStarted) return;
+    this._keepAwakeStarted = true;
+
+    const badge = document.getElementById("popout-awake-badge");
+    const video = document.getElementById("popout-keepawake-video");
+    let wakeSentinel = null;
+    let frameTimer = null;
+    let stream = null;
+    let videoPlaying = false;
+    let gestureAttached = false;
+
+    const updateBadge = (state) => {
+      if (!badge) return;
+      badge.dataset.awakeState = state;
+      if (state === "active") {
+        badge.textContent = "Awake (Video)";
+        badge.classList.add("is-awake");
+        badge.classList.remove("needs-gesture");
+      } else if (state === "wakelock") {
+        badge.textContent = "Awake (Lock)";
+        badge.classList.add("is-awake");
+        badge.classList.remove("needs-gesture");
+      } else if (state === "needs-gesture") {
+        badge.textContent = "Tap to Keep Awake";
+        badge.classList.remove("is-awake");
+        badge.classList.add("needs-gesture");
+      } else {
+        badge.textContent = "Screen Awake";
+        badge.classList.remove("is-awake", "needs-gesture");
+      }
+    };
+
+    const requestScreenWakeLock = async () => {
+      if (!("wakeLock" in navigator) || typeof navigator.wakeLock.request !== "function") return false;
+      try {
+        if (wakeSentinel && !wakeSentinel.released) return true;
+        wakeSentinel = await navigator.wakeLock.request("screen");
+        wakeSentinel.addEventListener?.("release", () => {
+          wakeSentinel = null;
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const ensureStreamAttached = () => {
+      if (!video) return false;
+      if (!stream) {
+        const cvs = document.createElement("canvas");
+        cvs.width = 16;
+        cvs.height = 16;
+        const g = cvs.getContext("2d");
+        let tick = 0;
+        const paintFrame = () => {
+          if (!g) return;
+          tick = (tick + 1) & 1;
+          g.fillStyle = tick ? "#0f1014" : "#101116";
+          g.fillRect(0, 0, 16, 16);
+          g.fillStyle = tick ? "#14161c" : "#121319";
+          g.fillRect(0, 0, 2, 2);
+        };
+        paintFrame();
+        frameTimer = setInterval(paintFrame, 1000);
+        if (typeof cvs.captureStream === "function") {
+          stream = cvs.captureStream(1);
+        }
+      }
+      if (!stream) return false;
+      video.muted = true;
+      video.playsInline = true;
+      video.loop = true;
+      video.setAttribute("muted", "");
+      video.setAttribute("playsinline", "");
+      video.classList.remove("hidden");
+      if (video.srcObject !== stream) {
+        video.srcObject = stream;
+      }
+      return true;
+    };
+
+    const activateKeepAwake = async () => {
+      const hasVideoStream = ensureStreamAttached();
+      let lockOk = await requestScreenWakeLock();
+      if (hasVideoStream && video) {
+        try {
+          await video.play();
+          videoPlaying = true;
+          updateBadge("active");
+          return true;
+        } catch {
+          videoPlaying = false;
+        }
+      }
+      if (lockOk) {
+        updateBadge("wakelock");
+        return true;
+      }
+      updateBadge("needs-gesture");
+      attachGestureFallback();
+      return false;
+    };
+
+    const onGesture = async () => {
+      const ok = await activateKeepAwake();
+      if (ok && videoPlaying && gestureAttached) {
+        gestureAttached = false;
+        window.removeEventListener("pointerdown", onGesture, true);
+        window.removeEventListener("keydown", onGesture, true);
+      }
+    };
+
+    const attachGestureFallback = () => {
+      if (gestureAttached) return;
+      gestureAttached = true;
+      window.addEventListener("pointerdown", onGesture, true);
+      window.addEventListener("keydown", onGesture, true);
+    };
+
+    badge?.addEventListener("click", () => {
+      activateKeepAwake();
+    });
+    badge?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        activateKeepAwake();
+      }
+    });
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        activateKeepAwake();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    const cleanup = () => {
+      if (frameTimer) {
+        clearInterval(frameTimer);
+        frameTimer = null;
+      }
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pointerdown", onGesture, true);
+      window.removeEventListener("keydown", onGesture, true);
+      if (stream) {
+        stream.getTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {
+            // ignore
+          }
+        });
+        stream = null;
+      }
+      if (video) {
+        try {
+          video.pause();
+          video.srcObject = null;
+        } catch {
+          // ignore
+        }
+      }
+      if (wakeSentinel && !wakeSentinel.released) {
+        wakeSentinel.release?.().catch(() => {});
+        wakeSentinel = null;
+      }
+    };
+    window.addEventListener("beforeunload", cleanup, { once: true });
+
+    this._popoutKeepAwake = { activate: activateKeepAwake, cleanup, getStatus: () => ({ videoPlaying, hasWakeLock: Boolean(wakeSentinel && !wakeSentinel.released) }) };
+    activateKeepAwake();
   }
 
   _syncPopoutHudButtons() {
@@ -307,6 +496,7 @@ class TabletopApp {
       railLbl.textContent = next === "dark" ? "Light Mode" : "Dark Mode";
     }
     this.mapCtrl?.requestRender?.();
+    if (this.activePanel === "settings") this.renderSidePanel(true);
   }
 
   toggleTheme() {
@@ -356,6 +546,7 @@ class TabletopApp {
       lbl.textContent = next ? "Low Detail: ON" : "Low Detail";
     }
     this.mapCtrl?.setLowDetail?.(next);
+    if (this.activePanel === "settings") this.renderSidePanel(true);
   }
 
   toggleLowDetail() {
@@ -610,24 +801,28 @@ class TabletopApp {
     document.getElementById("btn-exit-preview")?.addEventListener("click", () => this.sendAction("set_preview_mode", { player_id: null }));
     document.getElementById("preview-player-select")?.addEventListener("change", (e) => this.sendAction("set_preview_mode", { player_id: e.target.value }));
 
-    // Leave
-    document.getElementById("btn-leave-seat")?.addEventListener("click", () => {
-      sessionStorage.removeItem(SESSION_KEY);
-      localStorage.removeItem(POPOUT_AUTH_KEY);
-      window.__dndTabletopAuth = null;
-      this.auth = null;
-      this.state = null;
-      this.mapCtrl.selectedTokenId = null;
-      this.mapCtrl.renderQuickbar();
-      this.closePanel(true);
-      if (this.ws) {
-        this.ws.onclose = null;
-        this.ws.close();
-        this.ws = null;
+    // Encounter Builder Pointer Mode Breakout Toggle
+    document.getElementById("btn-eb-pointer-breakout")?.addEventListener("click", () => {
+      const next = !this.ebPointerBreakout;
+      this.ebPointerBreakout = next;
+      if (next) {
+        this.mapCtrl._emitPointer(null, { active: false, pulse: false, force: true });
+        this.mapCtrl.clearRemotePointers();
+        this.renderAll();
+        this.openPanel("encounter-builder");
+        this.showToast("Encounter Builder unlocked — Pointer Mode paused for you.", "info");
+      } else {
+        this.mapCtrl.cancelBuilderMapCrop?.(false);
+        this.closePanel(true);
+        this.renderAll();
+        this.showToast("Returned to Pointer Mode.", "info");
       }
-      this.showLobbyView();
-      this.refreshLobby();
     });
+
+    this._initRailPinning();
+    this._initRailHoverTooltip();
+    this._initNameHoverBubble();
+    this._initHudAutoFadeTouch();
 
     // v2.2 Topbar Undo / Redo / Command Palette
     document.getElementById("btn-top-undo")?.addEventListener("click", () => this.sendAction("undo_action"));
@@ -772,6 +967,263 @@ class TabletopApp {
 
     this._initModalDialog();
     this._initTouchUI();
+  }
+
+  leaveTable() {
+    sessionStorage.removeItem(SESSION_KEY);
+    localStorage.removeItem(POPOUT_AUTH_KEY);
+    window.__dndTabletopAuth = null;
+    this.auth = null;
+    this.state = null;
+    this.ebPointerBreakout = false;
+    this._lastPinRole = null;
+    this.mapCtrl.selectedTokenId = null;
+    this.mapCtrl.cancelBuilderMapCrop?.(false);
+    this.mapCtrl.renderQuickbar();
+    this.closePanel(true);
+    if (this.ws) {
+      this.ws.onclose = null;
+      this.ws.close();
+      this.ws = null;
+    }
+    this.showLobbyView();
+    this.refreshLobby();
+  }
+
+  _initRailPinning() {
+    document.querySelectorAll(".rail-btn[data-pin-id]").forEach((btn) => {
+      const pinId = btn.dataset.pinId;
+      if (!pinId || this._pinAnchors.has(pinId)) return;
+      const anchor = document.createComment(`pin-anchor:${pinId}`);
+      btn.parentNode.insertBefore(anchor, btn);
+      this._pinAnchors.set(pinId, { btn, anchor });
+      btn.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        this.togglePinRailId(pinId);
+      });
+    });
+  }
+
+  _pinRoleKey() {
+    return this.state?.viewer?.role === "dm" ? "dm" : "player";
+  }
+
+  getPinnedRailIds() {
+    const role = this._pinRoleKey();
+    const key = PIN_STORAGE_PREFIX + role;
+    const fallback = role === "dm" ? ["fog"] : [];
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return [...fallback];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [...fallback];
+      return parsed.filter((id) => typeof id === "string" && this._pinAnchors.has(id)).slice(0, MAX_RAIL_PINS);
+    } catch {
+      return [...fallback];
+    }
+  }
+
+  savePinnedRailIds(ids) {
+    const key = PIN_STORAGE_PREFIX + this._pinRoleKey();
+    const clean = Array.from(new Set(ids)).filter((id) => this._pinAnchors.has(id)).slice(0, MAX_RAIL_PINS);
+    try {
+      localStorage.setItem(key, JSON.stringify(clean));
+    } catch {
+      // ignore storage quota errors
+    }
+    return clean;
+  }
+
+  togglePinRailId(pinId) {
+    if (!this._pinAnchors.has(pinId)) return;
+    const cur = this.getPinnedRailIds();
+    const idx = cur.indexOf(pinId);
+    const label = this._pinAnchors.get(pinId)?.btn?.dataset?.pinLabel || pinId;
+    if (idx >= 0) {
+      cur.splice(idx, 1);
+      this.savePinnedRailIds(cur);
+      this.syncPinnedToolbar();
+      this.showToast(`Unpinned "${label}" from bottom toolbar.`, "info");
+    } else {
+      if (cur.length >= MAX_RAIL_PINS) {
+        this.showToast(`You can pin up to ${MAX_RAIL_PINS} shortcuts (${MAX_RAIL_PINS + 1} total with Settings). Unpin one first.`, "warning");
+        return;
+      }
+      cur.push(pinId);
+      this.savePinnedRailIds(cur);
+      this.syncPinnedToolbar();
+      this.showToast(`Pinned "${label}" to bottom toolbar.`, "success");
+    }
+    if (this.activePanel === "settings") this.renderSidePanel(true);
+  }
+
+  getPinnableRailItems() {
+    const isDM = this.state?.viewer?.role === "dm";
+    const isEB = !isDM && Boolean(this.state?.viewer?.permissions?.is_encounter_builder);
+    const dmOnlyPins = new Set([
+      "roll-calls", "upgrades", "enemies", "map-builder", "room-builder",
+      "items", "dictionary", "players", "fog", "init", "master-control",
+      "pointer-mode", "popout-map", "preview-player",
+    ]);
+    const items = [];
+    for (const [id, entry] of this._pinAnchors.entries()) {
+      if (!isDM && dmOnlyPins.has(id)) continue;
+      if (id === "encounter-builder" && !isEB) continue;
+      items.push({ id, label: entry.btn.dataset.pinLabel || id });
+    }
+    return items;
+  }
+
+  syncPinnedToolbar() {
+    const slot = document.getElementById("toolbar-pinned-slot");
+    if (!slot || this._pinAnchors.size === 0) return;
+    const isDM = this.state?.viewer?.role === "dm";
+    const isEB = !isDM && Boolean(this.state?.viewer?.permissions?.is_encounter_builder);
+    const dmOnlyPins = new Set([
+      "roll-calls", "upgrades", "enemies", "map-builder", "room-builder",
+      "items", "dictionary", "players", "fog", "init", "master-control",
+      "pointer-mode", "popout-map", "preview-player",
+    ]);
+    const pinned = this.getPinnedRailIds();
+    const pinnedSet = new Set(pinned);
+
+    // Restore unpinned or role-invalid buttons cleanly to their original nav anchor
+    for (const [id, entry] of this._pinAnchors.entries()) {
+      const allowed = (isDM || !dmOnlyPins.has(id)) && (id !== "encounter-builder" || isEB);
+      if (!pinnedSet.has(id) || !allowed) {
+        entry.btn.classList.remove("is-pinned");
+        if (entry.btn.parentNode !== entry.anchor.parentNode) {
+          entry.anchor.parentNode.insertBefore(entry.btn, entry.anchor.nextSibling);
+        }
+      }
+    }
+
+    // Append allowed pinned buttons into bottom slot in saved order
+    for (const id of pinned) {
+      const entry = this._pinAnchors.get(id);
+      if (!entry) continue;
+      const allowed = (isDM || !dmOnlyPins.has(id)) && (id !== "encounter-builder" || isEB);
+      if (!allowed) continue;
+      entry.btn.classList.add("is-pinned");
+      slot.appendChild(entry.btn);
+    }
+  }
+
+  _initRailHoverTooltip() {
+    const tip = document.getElementById("rail-hover-tip");
+    const appView = document.getElementById("app-view");
+    const rail = document.getElementById("side-toolbar");
+    const nav = rail?.querySelector(".toolbar-nav");
+    if (!tip || !appView || !rail) return;
+
+    const hideTip = () => tip.classList.add("hidden");
+    const showTip = (btn) => {
+      if (appView.classList.contains("rail-expanded") || window.innerWidth <= 768) {
+        hideTip();
+        return;
+      }
+      const text = btn.getAttribute("data-tooltip");
+      if (!text) return;
+      const isPin = btn.hasAttribute("data-pin-id");
+      tip.textContent = isPin
+        ? `${text} · Right-click to ${btn.classList.contains("is-pinned") ? "unpin" : "pin"}`
+        : text;
+      const rect = btn.getBoundingClientRect();
+      tip.style.left = `${Math.round(rect.right + 10)}px`;
+      tip.style.top = `${Math.round(rect.top + rect.height / 2)}px`;
+      tip.classList.remove("hidden");
+    };
+
+    rail.querySelectorAll(".rail-btn").forEach((btn) => {
+      btn.addEventListener("pointerenter", () => showTip(btn));
+      btn.addEventListener("pointerleave", hideTip);
+      btn.addEventListener("focus", () => showTip(btn));
+      btn.addEventListener("blur", hideTip);
+      btn.addEventListener("click", hideTip);
+    });
+    nav?.addEventListener("scroll", hideTip, { passive: true });
+    window.addEventListener("resize", hideTip, { passive: true });
+  }
+
+  _initNameHoverBubble() {
+    const getBubble = () => document.getElementById("name-hover-bubble");
+    const hide = () => this.hideNameHoverBubble();
+
+    document.addEventListener("pointerover", (e) => {
+      const target = e.target?.closest?.("[data-full-name]");
+      if (!target) return;
+      const full = target.getAttribute("data-full-name");
+      if (!full) return;
+      const r = target.getBoundingClientRect();
+      this.showNameHoverBubble(full, r.left + r.width / 2, r.top - 8, r.bottom + 8);
+    });
+    document.addEventListener("pointerout", (e) => {
+      const target = e.target?.closest?.("[data-full-name]");
+      if (!target) return;
+      const rel = e.relatedTarget?.closest?.("[data-full-name]");
+      if (rel === target) return;
+      hide();
+    });
+    document.addEventListener("focusin", (e) => {
+      const target = e.target?.closest?.("[data-full-name]");
+      if (!target) return;
+      const full = target.getAttribute("data-full-name");
+      if (!full) return;
+      const r = target.getBoundingClientRect();
+      this.showNameHoverBubble(full, r.left + r.width / 2, r.top - 8, r.bottom + 8);
+    });
+    document.addEventListener("focusout", (e) => {
+      if (e.target?.closest?.("[data-full-name]")) hide();
+    });
+    document.addEventListener("scroll", () => {
+      if (!getBubble()?.classList.contains("hidden")) hide();
+    }, true);
+    document.addEventListener("pointerdown", () => {
+      if (!getBubble()?.classList.contains("hidden")) hide();
+    }, { passive: true });
+  }
+
+  showNameHoverBubble(fullName, anchorX, anchorTopY, fallbackBottomY = null) {
+    const bubble = document.getElementById("name-hover-bubble");
+    const text = String(fullName ?? "").trim();
+    if (!bubble || !text) return;
+    bubble.textContent = text;
+    bubble.classList.remove("hidden");
+    bubble.setAttribute("aria-hidden", "false");
+
+    const bw = bubble.offsetWidth || 120;
+    const bh = bubble.offsetHeight || 28;
+    const margin = 12;
+    const clampedX = Math.max(margin + bw / 2, Math.min(window.innerWidth - margin - bw / 2, anchorX));
+    let y = anchorTopY;
+    let flipBelow = false;
+    if (y - bh < margin) {
+      y = fallbackBottomY !== null ? fallbackBottomY : Math.min(window.innerHeight - margin - bh, Math.max(margin, anchorTopY + 26));
+      flipBelow = true;
+    }
+    bubble.style.left = `${Math.round(clampedX)}px`;
+    bubble.style.top = `${Math.round(y)}px`;
+    bubble.style.transform = flipBelow ? "translate(-50%, 0)" : "translate(-50%, -100%)";
+  }
+
+  hideNameHoverBubble() {
+    const bubble = document.getElementById("name-hover-bubble");
+    if (!bubble) return;
+    bubble.classList.add("hidden");
+    bubble.setAttribute("aria-hidden", "true");
+  }
+
+  _initHudAutoFadeTouch() {
+    const hudSelectors = ".floating-nav-breadcrumb, .floating-fog-bar, .floating-zoom-bar, .aoe-subbar";
+    document.querySelectorAll(hudSelectors).forEach((el) => {
+      let timer = null;
+      const wake = () => {
+        el.classList.add("hud-active");
+        clearTimeout(timer);
+        timer = setTimeout(() => el.classList.remove("hud-active"), 3200);
+      };
+      el.addEventListener("pointerdown", wake, { passive: true });
+    });
   }
 
   _syncMapToolButtons() {
@@ -966,10 +1418,14 @@ class TabletopApp {
   openPanel(panelName, opts = {}) {
     if (this.isPopout) return;
     const isDM = this.state?.viewer?.role === "dm";
-    if (!isDM && this.state?.settings?.pointer_mode_active) return;
-    const dmOnly = new Set(["roll-calls", "upgrades", "players", "map-builder", "room-builder", "enemies", "items", "settings"]);
+    const isEB = !isDM && Boolean(this.state?.viewer?.permissions?.is_encounter_builder);
+    const ebBreakout = isEB && Boolean(this.state?.settings?.pointer_mode_active) && this.ebPointerBreakout;
+    if (!isDM && this.state?.settings?.pointer_mode_active) {
+      if (!(ebBreakout && (panelName === "encounter-builder" || panelName === "settings"))) return;
+    }
+    const dmOnly = new Set(["roll-calls", "upgrades", "players", "map-builder", "room-builder", "enemies", "items"]);
     if (dmOnly.has(panelName) && !isDM) return;
-    if (panelName === "encounter-builder" && !isDM && !this.state?.viewer?.permissions?.is_encounter_builder) return;
+    if (panelName === "encounter-builder" && !isDM && !isEB) return;
 
     if (panelName === "sheet") {
       if (opts.playerId) this.sheetCtrl.setTargetPlayer(opts.playerId);
@@ -1057,10 +1513,10 @@ class TabletopApp {
           <button type="button" class="seat-btn" data-rejoin-pid="${esc(p.id)}">
             <div class="seat-avatar" style="background:${esc(p.color)};">${esc(initials(p.character_name))}</div>
             <div style="min-width:0; flex:1;">
-              <div style="font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(p.character_name)}</div>
+              <div style="font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${renderShortName(p.character_name, 10)}</div>
               <div style="font-size:11.5px; color:var(--text-muted); display:flex; align-items:center; gap:5px;">
                 <span class="dot ${p.connected ? "dot-online" : "dot-offline"}"></span>
-                <span>${esc(p.name)} · Lvl ${p.level}</span>
+                <span>${renderShortName(p.name, 10)} · Lvl ${p.level}</span>
               </div>
             </div>
           </button>`
@@ -1241,7 +1697,13 @@ class TabletopApp {
     const me = (this.state.players || []).find((p) => p.id === viewer.player_id);
     const idLabel = document.getElementById("rail-identity-label");
     if (idLabel) {
-      idLabel.textContent = isDM ? "DM Toolbar" : me ? me.sheet?.character_name || me.name : "Player";
+      const rawId = isDM ? "DM Toolbar" : me ? me.sheet?.character_name || me.name : "Player";
+      idLabel.textContent = isDM ? rawId : shortName(rawId, 10);
+      if (!isDM && String(rawId).trim().length > 10) {
+        idLabel.setAttribute("data-full-name", rawId);
+      } else {
+        idLabel.removeAttribute("data-full-name");
+      }
     }
 
     const roleBadge = document.getElementById("top-role-badge");
@@ -1249,9 +1711,11 @@ class TabletopApp {
       if (isDM) {
         roleBadge.className = "badge badge-accent";
         roleBadge.textContent = "DM";
+        roleBadge.removeAttribute("data-full-name");
       } else {
+        const rawRole = me ? me.sheet?.character_name || me.name : "Player";
         roleBadge.className = "badge badge-ally";
-        roleBadge.textContent = me ? me.sheet?.character_name || me.name : "Player";
+        roleBadge.innerHTML = renderShortName(rawRole, 10);
       }
     }
 
@@ -1272,7 +1736,7 @@ class TabletopApp {
     document.getElementById("rail-dm-divider")?.classList.toggle("hidden", !isDM);
     document.getElementById("rail-dm-toggles")?.classList.toggle("hidden", !isDM);
     document.getElementById("rail-dm-toggles-divider")?.classList.toggle("hidden", !isDM);
-    document.getElementById("rail-btn-settings")?.classList.toggle("hidden", !isDM);
+    document.getElementById("rail-btn-settings")?.classList.remove("hidden");
     document.getElementById("btn-preview-player")?.classList.toggle("hidden", !isDM);
     document.getElementById("btn-popout-map")?.classList.toggle("hidden", !isDM);
     document.getElementById("top-popout-group")?.classList.toggle("hidden", !isDM);
@@ -1335,12 +1799,31 @@ class TabletopApp {
     if (railPointerBadge) {
       railPointerBadge.classList.toggle("hidden", !isDM || !pointerOn);
     }
+    const isEncounterBuilder = !isDM && Boolean(viewer.permissions?.is_encounter_builder);
+    if (!pointerOn || !isEncounterBuilder) {
+      this.ebPointerBreakout = false;
+    }
+    const ebBreakoutActive = !isDM && pointerOn && isEncounterBuilder && this.ebPointerBreakout;
+
     const pointerBanner = document.getElementById("pointer-mode-banner");
+    const pointerBannerText = document.getElementById("pointer-mode-banner-text");
+    const ebBreakoutBtn = document.getElementById("btn-eb-pointer-breakout");
     if (pointerBanner) {
       pointerBanner.classList.toggle("hidden", isDM || !pointerOn || masterOn || this.isPopout);
     }
-    const pointerLockedPlayer = !isDM && pointerOn;
+    if (pointerBannerText) {
+      pointerBannerText.textContent = ebBreakoutActive
+        ? "Encounter Builder Mode — Pointer Mode paused while you build or crop encounters."
+        : "Pointer Mode Active — Move or tap the map to point with your cursor (all other player controls locked by DM)";
+    }
+    if (ebBreakoutBtn) {
+      ebBreakoutBtn.classList.toggle("hidden", !isEncounterBuilder || !pointerOn || masterOn || this.isPopout);
+      ebBreakoutBtn.textContent = ebBreakoutActive ? "Return to Pointer Mode" : "Build Encounter";
+    }
+
+    const pointerLockedPlayer = !isDM && pointerOn && !ebBreakoutActive;
     document.body.classList.toggle("pointer-mode-player", pointerLockedPlayer);
+    document.body.classList.toggle("eb-pointer-breakout", ebBreakoutActive);
     if (pointerLockedPlayer) {
       if (this.activePanel) this.closePanel();
       this.closeModal();
@@ -1372,7 +1855,6 @@ class TabletopApp {
     }
 
     // Encounter Builder rail button & DM Close Combat topbar button
-    const isEncounterBuilder = !isDM && Boolean(viewer.permissions?.is_encounter_builder);
     document.getElementById("rail-btn-encounter-builder")?.classList.toggle("hidden", !isEncounterBuilder);
     const activeCombat = this.state.active_builder_combat || null;
     document.getElementById("btn-top-close-combat")?.classList.toggle("hidden", !isDM || !activeCombat);
@@ -1380,8 +1862,11 @@ class TabletopApp {
       this.closePanel(true);
     }
 
+    // Sync pinned bottom toolbar shortcuts (per role)
+    this.syncPinnedToolbar();
+
     // Close DM-only panel if entering player preview
-    const dmOnly = new Set(["roll-calls", "upgrades", "players", "map-builder", "room-builder", "enemies", "items", "dictionary", "fog", "settings"]);
+    const dmOnly = new Set(["roll-calls", "upgrades", "players", "map-builder", "room-builder", "enemies", "items", "dictionary", "fog"]);
     if (!isDM && dmOnly.has(this.activePanel)) this.closePanel(true);
 
     // Preview banner (never shown in Pop-Out Map mode)
@@ -1397,7 +1882,7 @@ class TabletopApp {
       }
       const curP = players.find((p) => p.id === viewer.player_id);
       const pNameEl = document.getElementById("preview-player-name");
-      if (pNameEl) pNameEl.textContent = curP ? curP.sheet?.character_name || curP.name : "Player";
+      if (pNameEl) pNameEl.innerHTML = renderShortName(curP ? curP.sheet?.character_name || curP.name : "Player", 10);
     }
 
     // Approvals badges
@@ -1487,7 +1972,13 @@ class TabletopApp {
           rl: (s.maps || []).filter((m) => m.map_kind === "room").map((m) => [m.id, m.name, m.player_unlocked]),
         });
       case "settings":
-        return base + JSON.stringify({ st: s.settings, bk: s.backups || [] });
+        return base + JSON.stringify({
+          st: s.settings,
+          bk: s.backups || [],
+          th: document.documentElement.dataset.theme || "dark",
+          ld: this.lowDetail,
+          pins: this.getPinnedRailIds(),
+        });
       case "map-builder": {
         const vm = this.mapCtrl.getActiveMap();
         return base + JSON.stringify({
@@ -1607,7 +2098,7 @@ class TabletopApp {
       this.invCtrl.render(body);
     } else if (this.activePanel === "messages") {
       const prevInput = body.querySelector("#dm-msg-input");
-      const draftVal = prevInput ? prevInput.value : "";
+      const draftVal = prevInput && prevInput.value.trim() ? prevInput.value : "";
       const hadFocus = prevInput && document.activeElement === prevInput;
       this.messagesCtrl.renderInto(body);
       if (draftVal || hadFocus) {
@@ -1840,7 +2331,7 @@ class TabletopApp {
             return `
               <div class="init-chip faction-${esc(e.faction || "player")} ${isActive ? "active-turn" : ""}" title="${esc(e.note || "")}">
                 <span class="init-val">${e.value}</span>
-                <span>${esc(e.name)}</span>
+                <span>${renderShortName(e.name, 10)}</span>
                 ${isActive ? `<span style="font-size:10px; opacity:0.85;">${!isDM && e.player_id === myPid ? "YOUR TURN" : "TURN"}</span>` : ""}
                 ${isDM ? `<button type="button" class="btn btn-ghost btn-xs" style="padding:0 3px; color:inherit;" data-init-rm="${esc(e.id)}">✕</button>` : ""}
               </div>`;
@@ -1930,7 +2421,7 @@ class TabletopApp {
       `<form id="dm-add-player-form" class="form-stack">
         <div class="form-row">
           <div><label class="field-label">Player Name</label><input id="ap-name" class="input" style="width:100%" placeholder="e.g. Jordan" required autofocus /></div>
-          <div><label class="field-label">Character Name</label><input id="ap-char" class="input" style="width:100%" placeholder="e.g. Rudeus" /></div>
+          <div><label class="field-label">Character Name</label><input id="ap-char" class="input" style="width:100%" placeholder="e.g. Lyra" /></div>
         </div>
         <div><label class="field-label">Load Saved / PDF Character (Optional)</label><select id="ap-saved" class="select" style="width:100%">${savedOpts}</select></div>
         <div style="display:flex; justify-content:flex-end; gap:8px;">
@@ -2057,6 +2548,7 @@ class TabletopApp {
     // Defer DOM cleanup until exit transition completes so closing fade never flashes empty
     root.addEventListener("close", () => {
       delete root.dataset.closing;
+      root.classList.remove("modal-wide");
       root.returnValue = "";
       clearTimeout(this._modalCloseFallbackTimer);
       clearTimeout(this._modalCleanupTimer);
@@ -2066,12 +2558,13 @@ class TabletopApp {
     });
   }
 
-  openModal(title, bodyHtml, onMount) {
+  openModal(title, bodyHtml, onMount, opts = {}) {
     const root = document.getElementById("modal-root");
     if (!root) return;
     clearTimeout(this._modalCleanupTimer);
     clearTimeout(this._modalCloseFallbackTimer);
     delete root.dataset.closing;
+    root.classList.toggle("modal-wide", Boolean(opts?.wide));
 
     root.innerHTML = `
       <div class="modal-header">

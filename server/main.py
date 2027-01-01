@@ -250,6 +250,7 @@ async def add_security_headers(request: Request, call_next):
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com data:; "
         "img-src 'self' data: blob:; "
+        "media-src 'self' blob: data:; "
         "connect-src 'self' ws: wss:; "
         "object-src 'none'; "
         "base-uri 'self'; "
@@ -559,6 +560,38 @@ def _resolve_local_map_image_path(image_url: str) -> Path | None:
         except ValueError:
             return None
     return None
+
+
+@app.post("/api/builder/upload-crop")
+async def upload_builder_crop(
+    file: UploadFile = File(...),
+    x_dm_token: str | None = Header(default=None),
+    x_player_id: str | None = Header(default=None),
+    x_player_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Upload a fog-of-war-safe map crop PNG from an Encounter Builder or DM for use as an encounter background."""
+    is_dm = _is_valid_dm_token(x_dm_token)
+    if not is_dm:
+        player = manager.find_player(x_player_id)
+        expected_tok = str(player.get("session_token") or "") if player else ""
+        if not player or not x_player_token or not expected_tok or not secrets.compare_digest(x_player_token, expected_tok):
+            raise HTTPException(status_code=403, detail="DM or Encounter Builder authentication required.")
+        if not manager.is_encounter_builder(x_player_id):
+            raise HTTPException(status_code=403, detail="Encounter Builder role required to upload a map crop.")
+        settings = manager.state.get("settings") or {}
+        if settings.get("master_control_active", False):
+            raise HTTPException(status_code=403, detail="DM Master Control is currently active.")
+        if not settings.get("map_visible_to_players", True):
+            raise HTTPException(status_code=403, detail="Map is currently hidden from players.")
+
+    content = await _read_upload_bounded(file, 6 * 1024 * 1024, label="Map crop image")
+    dest_name, width, height = _validate_and_save_raster_image(content, prefix="ebcrop")
+    return {
+        "ok": True,
+        "image_url": f"/maps/{dest_name}",
+        "width": int(width),
+        "height": int(height),
+    }
 
 
 @app.post("/api/maps/crop-room")
@@ -1069,7 +1102,7 @@ async def websocket_endpoint(
     is_dm_conn = role == "dm"
     ws_limiter = SlidingWindowLimiter(max_hits=90 if is_dm_conn else 45, window_sec=5.0)
     heavy_ws_limiter = SlidingWindowLimiter(max_hits=60 if is_dm_conn else 15, window_sec=5.0)
-    pointer_limiter = SlidingWindowLimiter(max_hits=120, window_sec=5.0)
+    pointer_limiter = SlidingWindowLimiter(max_hits=200, window_sec=5.0)
 
     try:
         while True:

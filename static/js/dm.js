@@ -1,6 +1,6 @@
 /** DM Player Management & Campaign Settings Side-Panel Controller */
 
-import { copyText, esc, initials } from "./utils.js";
+import { copyText, esc, initials, renderShortName } from "./utils.js";
 
 export class DMControlsController {
   constructor(ctx) {
@@ -52,8 +52,8 @@ export class DMControlsController {
                     <span class="dot ${p.connected ? "dot-online" : "dot-offline"}"></span>
                     <div class="seat-avatar" style="width:26px; height:26px; font-size:10.5px; background:${esc(p.color)};">${esc(initials(s.character_name || p.name))}</div>
                     <div>
-                      <strong>${esc(s.character_name || p.name)}</strong>${perms.is_encounter_builder ? ` <span class="badge badge-eb" style="margin-left:4px;">Encounter Builder</span>` : ""}
-                      <div style="font-size:11px; color:var(--text-muted);">${esc(p.name)} · Lvl ${s.level ?? 1} ${esc(s.class_name || "")} · ${s.hp ?? 0}/${s.max_hp ?? 1} HP</div>
+                      <strong>${renderShortName(s.character_name || p.name, 10)}</strong>${perms.is_encounter_builder ? ` <span class="badge badge-eb" style="margin-left:4px;">Encounter Builder</span>` : ""}
+                      <div style="font-size:11px; color:var(--text-muted);">${renderShortName(p.name, 10)} · Lvl ${s.level ?? 1} ${esc(s.class_name || "")} · ${s.hp ?? 0}/${s.max_hp ?? 1} HP</div>
                     </div>
                   </div>
                   <div class="item-actions">
@@ -224,16 +224,66 @@ export class DMControlsController {
     });
   }
 
-  // --- SETTINGS TAB ---
+  // --- SETTINGS TAB (Preferences, Controls, Pinning, Theme, Leave Table for everyone; Campaign Settings for DM) ---
   renderSettingsPanel(container) {
     const state = this.ctx.getState();
-    if (!state || state.viewer?.role !== "dm" || !container) return;
+    if (!state || !container) return;
 
+    const isDM = state.viewer?.role === "dm";
     const settings = state.settings || {};
     const lobby = this.ctx.getLobbyInfo() || {};
     const joinUrl = lobby.join_url || window.location.origin;
+    const theme = this.ctx.getTheme?.() || document.documentElement.dataset.theme || "dark";
+    const lowDetail = Boolean(this.ctx.getLowDetail?.());
+    const pinnedIds = this.ctx.getPinnedIds?.() || [];
+    const pinnableItems = this.ctx.getPinnableRailItems?.() || [];
 
-    container.innerHTML = `
+    const pinChipsHtml = pinnableItems.length
+      ? pinnableItems
+          .map((item) => {
+            const isPinned = pinnedIds.includes(item.id);
+            return `<button type="button" class="btn btn-xs pin-chip ${isPinned ? "btn-primary" : ""}" data-pin-toggle="${esc(item.id)}" aria-pressed="${isPinned}">${isPinned ? "📌 " : ""}${esc(item.label)}</button>`;
+          })
+          .join("")
+      : `<div style="font-size:11.5px; color:var(--text-muted);">No pinnable items available.</div>`;
+
+    const prefsHtml = `
+      <div class="panel-card">
+        <div class="panel-card-header"><h3>Controls, Appearance &amp; Session</h3></div>
+
+        <div class="setting-row">
+          <div><strong>Mouse &amp; Map Controls</strong><div class="setting-desc">Drag/pan mode, scroll zoom, zoom sensitivity, and fog brush scroll.</div></div>
+          <button id="btn-controls-prefs" class="btn btn-xs" type="button">Configure</button>
+        </div>
+
+        <div class="setting-row">
+          <div><strong>Appearance Theme</strong><div class="setting-desc">Switch between Dark Mode and Light Mode (saved locally).</div></div>
+          <button id="btn-theme-toggle" class="btn btn-xs" type="button" aria-pressed="${theme === "light"}">${theme === "dark" ? "Light Mode" : "Dark Mode"}</button>
+        </div>
+
+        <div class="setting-row">
+          <div><strong>Low Detail Mode</strong><div class="setting-desc">Disable blur, shadows, fog noise &amp; Retina scaling to save CPU/battery.</div></div>
+          <button id="btn-low-detail-toggle" class="btn btn-xs btn-toggle ${lowDetail ? "active" : ""}" type="button" aria-pressed="${lowDetail}">${lowDetail ? "Low Detail: ON" : "Low Detail: Off"}</button>
+        </div>
+
+        <div style="padding:10px 0 8px; border-top:1px solid var(--border); margin-top:4px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;">
+            <strong style="font-size:12.5px;">Pinned Bottom Toolbar</strong>
+            <span class="mono" style="font-size:11px; color:var(--text-muted);">${pinnedIds.length} / 4 pinned (+ Settings)</span>
+          </div>
+          <div class="setting-desc" style="margin-bottom:7px;">Pin up to 4 shortcuts to the bottom of the left toolbar (right-click any sidebar icon too).</div>
+          <div class="pin-chips-grid">${pinChipsHtml}</div>
+        </div>
+
+        <div class="setting-row" style="border-top:1px solid var(--border); padding-top:10px; margin-top:4px;">
+          <div><strong>Leave Table</strong><div class="setting-desc">Return to the Lobby to switch characters or sign in as DM (data stays saved).</div></div>
+          <button id="btn-leave-seat" class="btn btn-xs btn-danger-ghost" type="button">Leave Table</button>
+        </div>
+      </div>
+    `;
+
+    const dmHtml = isDM
+      ? `
       <div class="panel-card">
         <div class="panel-card-header"><h3>Visibility &amp; Table Rules</h3></div>
 
@@ -372,7 +422,30 @@ export class DMControlsController {
           </label>
         </div>
       </div>
-    `;
+    `
+      : "";
+
+    container.innerHTML = prefsHtml + dmHtml;
+
+    // Shared Controls, Theme, Low Detail, Pinning & Leave Table (DM + Players)
+    container.querySelector("#btn-controls-prefs")?.addEventListener("click", () => this.ctx.mapCtrl?.openControlsModal());
+    container.querySelector("#btn-theme-toggle")?.addEventListener("click", () => this.ctx.toggleTheme?.());
+    container.querySelector("#btn-low-detail-toggle")?.addEventListener("click", () => {
+      const next = !Boolean(this.ctx.getLowDetail?.());
+      this.ctx.setLowDetail?.(next);
+      this.ctx.showToast(
+        next
+          ? "Low Detail Mode ON — blur, shadows, fog texture & Retina DPR disabled to save CPU/battery."
+          : "Low Detail Mode OFF — full visual detail restored.",
+        "info"
+      );
+    });
+    container.querySelectorAll("[data-pin-toggle]").forEach((btn) => {
+      btn.addEventListener("click", () => this.ctx.togglePinRailId?.(btn.dataset.pinToggle));
+    });
+    container.querySelector("#btn-leave-seat")?.addEventListener("click", () => this.ctx.leaveTable?.());
+
+    if (!isDM) return;
 
     container.querySelectorAll("[data-setting-bool]").forEach((el) => {
       el.addEventListener("change", () => this.ctx.sendAction("update_settings", { [el.dataset.settingBool]: el.checked }));

@@ -407,11 +407,14 @@ label.field-label {
    LOBBY / JOIN SCREEN
    ===================================================== */
 #lobby-view {
-  min-height: 100vh;
+  min-height: 100dvh;
+  max-height: 100dvh;
+  overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: safe center;
   padding: 28px 18px;
   position: relative;
   background-color: var(--bg-canvas);
@@ -551,6 +554,7 @@ label.field-label {
   padding: 6px;
   gap: 4px;
   z-index: 35;
+  overflow: hidden;
   transition: width 0.22s var(--ease-spring);
   position: relative;
 }
@@ -563,13 +567,19 @@ label.field-label {
   flex-shrink: 0;
   padding-bottom: 4px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  background: var(--rail-bg);
+  position: relative;
+  z-index: 2;
 }
 
 .toolbar-nav {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  overflow-x: visible;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -586,8 +596,17 @@ label.field-label {
 
 .toolbar-footer {
   flex-shrink: 0;
+  position: relative;
+  z-index: 2;
+  background: var(--rail-bg);
   padding-top: 6px;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.toolbar-pinned-slot {
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -631,6 +650,19 @@ label.field-label {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
 
+.rail-btn.is-pinned::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 12px;
+  border-radius: 3px;
+  background: var(--accent, #60a5fa);
+  opacity: 0.8;
+}
+
 .rail-label {
   opacity: 0;
   width: 0;
@@ -641,29 +673,31 @@ label.field-label {
 }
 #app-view.rail-expanded .rail-label { opacity: 1; width: auto; }
 
-/* Hover tooltip when toolbar is collapsed */
-#app-view:not(.rail-expanded) .rail-btn::after {
-  content: attr(data-tooltip);
+/* JS-positioned hover tooltip (never clips or overlaps when scrolling left toolbar) */
+.rail-hover-tip {
   position: fixed;
-  left: 62px;
+  z-index: 80;
   padding: 5px 10px;
-  border-radius: 7px;
+  border-radius: 8px;
+  corner-shape: squircle;
   background: linear-gradient(135deg, #24262e 0%, #15161b 100%);
   border: 1px solid rgba(255, 255, 255, 0.14);
   color: #f4f5f7;
   font-size: 12px;
   box-shadow: var(--shadow-md);
   white-space: nowrap;
-  opacity: 0;
   pointer-events: none;
-  transform: translateX(-4px);
-  transition: opacity 0.14s ease, transform 0.16s var(--ease-spring);
-  z-index: 60;
+  transform: translateY(-50%);
 }
 
-#app-view:not(.rail-expanded) .rail-btn:hover::after {
-  opacity: 1;
-  transform: translateX(0);
+.pin-chips-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.pin-chip {
+  font-size: 11.5px;
 }
 
 .rail-badge {
@@ -710,6 +744,9 @@ label.field-label {
   justify-content: space-between;
   gap: 8px;
   padding: 0 12px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
   background: var(--bg-panel-glass);
   border-bottom: 1px solid var(--border-strong);
   box-shadow: var(--specular);
@@ -726,6 +763,7 @@ body.role-player #dm-status-bar {
   align-items: center;
   gap: 8px;
   min-width: 0;
+  flex-shrink: 0;
 }
 
 .brand-title {
@@ -745,17 +783,41 @@ body.role-player #dm-status-bar {
   text-overflow: ellipsis;
 }
 
+/* Non-Squishing Floating Banners Overlay (sits ON TOP of the map stage without resizing #map-canvas) */
+.stage-banners-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  max-height: 30vh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  z-index: 31;
+  display: flex;
+  flex-direction: column;
+  pointer-events: none;
+  transition: right 0.24s var(--ease-spring);
+}
+.stage-banners-overlay > * {
+  pointer-events: auto;
+}
+.workspace-stage.panel-open .stage-banners-overlay { right: 472px; }
+.workspace-stage.panel-open.panel-wide .stage-banners-overlay { right: 760px; }
+
 /* Preview & Approval Banners */
 .preview-banner {
-  background: var(--bg-elevated);
+  background: var(--bg-panel-glass);
   border-bottom: 1px solid var(--border-strong);
   padding: 5px 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   font-size: 12px;
   flex-shrink: 0;
+  backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-sm);
   z-index: 28;
 }
 
@@ -766,8 +828,11 @@ body.role-player #dm-status-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   flex-shrink: 0;
+  backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-sm);
   z-index: 28;
   animation: fadeSlideUp 0.2s var(--ease-spring);
 }
@@ -892,17 +957,31 @@ body.role-player #dm-status-bar {
   margin: 0 auto;
   background: var(--bg-panel-glass);
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-pill);
-  padding: 5px 12px;
+  border-radius: 13px;
+  corner-shape: squircle;
+  padding: 5px 10px;
   box-shadow: var(--specular), var(--shadow-md);
   backdrop-filter: blur(16px);
   display: flex;
   align-items: center;
   gap: 7px;
   flex-wrap: wrap;
+  max-height: 34vh;
+  overflow-y: auto;
+  overflow-x: hidden;
   z-index: 21;
   font-size: 12px;
-  transition: right 0.24s var(--ease-spring);
+  opacity: 0.42;
+  transition: opacity 0.22s ease, right 0.24s var(--ease-spring);
+}
+.floating-fog-bar:hover,
+.floating-fog-bar:focus-within,
+.floating-fog-bar.hud-active {
+  opacity: 1;
+}
+.floating-fog-bar .btn {
+  border-radius: 8px;
+  corner-shape: squircle;
 }
 
 .workspace-stage.panel-open .floating-fog-bar { right: 482px; }
@@ -914,14 +993,30 @@ body.role-player #dm-status-bar {
   left: 8px;
   background: var(--bg-panel-glass);
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-pill);
-  padding: 3px;
+  border-radius: 13px;
+  corner-shape: squircle;
+  padding: 3px 4px;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  max-width: calc(100% - 16px);
+  max-height: 28vh;
+  overflow-y: auto;
   gap: 2px;
   box-shadow: var(--specular), var(--shadow-sm);
   backdrop-filter: blur(14px);
   z-index: 19;
+  opacity: 0.42;
+  transition: opacity 0.22s ease;
+}
+.floating-zoom-bar:hover,
+.floating-zoom-bar:focus-within,
+.floating-zoom-bar.hud-active {
+  opacity: 1;
+}
+.floating-zoom-bar .btn {
+  border-radius: 8px;
+  corner-shape: squircle;
 }
 
 .map-hint-pill {
@@ -937,12 +1032,14 @@ body.role-player #dm-status-bar {
   border: 1px solid var(--border);
   color: var(--text-secondary);
   padding: 4px 10px;
-  border-radius: var(--radius-pill);
+  border-radius: 10px;
+  corner-shape: squircle;
   font-size: 11px;
   pointer-events: none;
   z-index: 12;
   backdrop-filter: blur(10px);
-  transition: right 0.24s var(--ease-spring);
+  opacity: 0.34;
+  transition: opacity 0.22s ease, right 0.24s var(--ease-spring);
 }
 
 .workspace-stage.panel-open .map-hint-pill { right: 482px; max-width: calc(100% - 900px); }
@@ -955,6 +1052,9 @@ body.role-player #dm-status-bar {
   right: 8px;
   width: fit-content;
   max-width: calc(100% - 16px);
+  max-height: 30vh;
+  overflow-y: auto;
+  overflow-x: hidden;
   margin: 0 auto;
   background: var(--bg-panel-glass);
   border: 1px solid var(--border-strong);
@@ -1701,6 +1801,7 @@ dialog.modal-dialog[open]:not([data-closing])::backdrop {
 body.popout-mode #side-toolbar,
 body.popout-mode #dm-status-bar,
 body.popout-mode #side-panel,
+body.popout-mode #stage-banners-overlay,
 body.popout-mode #preview-banner,
 body.popout-mode #pointer-mode-banner,
 body.popout-mode #master-control-banner,
@@ -1716,6 +1817,16 @@ body.popout-mode .workspace-stage {
   width: 100vw;
   height: 100vh;
 }
+.popout-keepawake-video {
+  position: fixed;
+  width: 2px;
+  height: 2px;
+  bottom: 0;
+  right: 0;
+  opacity: 0.004;
+  pointer-events: none;
+  z-index: -1;
+}
 .popout-hud {
   position: absolute;
   bottom: 10px;
@@ -1724,6 +1835,10 @@ body.popout-mode .workspace-stage {
   display: flex;
   align-items: center;
   gap: 5px;
+  max-width: calc(100vw - 20px);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
   padding: 5px 9px;
   border-radius: var(--radius-pill);
   background: var(--bg-panel);
@@ -1732,7 +1847,23 @@ body.popout-mode .workspace-stage {
   opacity: 0.48;
   transition: opacity 0.18s ease;
 }
-.popout-hud:hover { opacity: 1; }
+.popout-hud:hover,
+.popout-hud:focus-within { opacity: 1; }
+.popout-awake-badge {
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.popout-awake-badge.is-awake {
+  background: var(--success-soft, rgba(34, 197, 94, 0.18));
+  color: var(--success-text, #86efac);
+  border-color: rgba(74, 222, 128, 0.4);
+}
+.popout-awake-badge.needs-gesture {
+  background: var(--warning-soft);
+  color: var(--warning-text, #fde68a);
+  border-color: rgba(245, 158, 11, 0.5);
+}
 
 /* Map Studio Breadcrumb HUD & Panel Components (v1.6) */
 body.popout-mode #map-nav-breadcrumb { display: none !important; }
@@ -1747,15 +1878,29 @@ body.popout-mode #map-nav-breadcrumb { display: none !important; }
   gap: 6px;
   flex-wrap: wrap;
   max-width: calc(100% - 24px);
+  max-height: 28vh;
+  overflow-y: auto;
+  overflow-x: hidden;
   padding: 4px 10px;
-  border-radius: var(--radius-pill);
+  border-radius: 13px;
+  corner-shape: squircle;
   background: var(--bg-panel-glass);
   border: 1px solid var(--border-strong);
   box-shadow: var(--specular), var(--shadow-sm);
   backdrop-filter: blur(16px);
   font-size: 12px;
   color: var(--text-primary);
-  transition: top 0.18s ease, max-width 0.24s var(--ease-spring);
+  opacity: 0.42;
+  transition: opacity 0.22s ease, top 0.18s ease, max-width 0.24s var(--ease-spring);
+}
+.floating-nav-breadcrumb:hover,
+.floating-nav-breadcrumb:focus-within,
+.floating-nav-breadcrumb.hud-active {
+  opacity: 1;
+}
+.floating-nav-breadcrumb .btn {
+  border-radius: 8px;
+  corner-shape: squircle;
 }
 
 .workspace-stage.panel-open .floating-nav-breadcrumb { max-width: calc(100% - 492px); }
@@ -1843,11 +1988,14 @@ body.popout-mode #map-nav-breadcrumb { display: none !important; }
   display: flex;
   align-items: center;
   justify-content: center;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 6px 14px;
   font-size: 12px;
-  background: linear-gradient(90deg, rgba(180, 83, 9, 0.28), rgba(217, 119, 6, 0.22), rgba(180, 83, 9, 0.28));
+  background: linear-gradient(90deg, rgba(180, 83, 9, 0.36), rgba(217, 119, 6, 0.3), rgba(180, 83, 9, 0.36)), var(--bg-panel-glass);
   border-bottom: 1px solid rgba(245, 158, 11, 0.45);
+  backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-sm);
   color: var(--text-primary);
   text-align: center;
   z-index: 26;
@@ -2206,7 +2354,8 @@ button, .btn, .rail-btn, .size-btn, .subtab, .ctx-item, .slot-pip, .seat-btn, .d
 
   .toolbar-nav,
   .toolbar-group,
-  .toolbar-footer {
+  .toolbar-footer,
+  .toolbar-pinned-slot {
     flex-direction: row;
     align-items: center;
     flex: 0 0 auto;
@@ -2267,8 +2416,10 @@ button, .btn, .rail-btn, .size-btn, .subtab, .ctx-item, .slot-pip, .seat-btn, .d
   .workspace-stage.panel-open .floating-init-bar,
   .workspace-stage.panel-open.panel-wide .floating-init-bar,
   .workspace-stage.panel-open .floating-fog-bar,
-  .workspace-stage.panel-open.panel-wide .floating-fog-bar {
-    right: 8px;
+  .workspace-stage.panel-open.panel-wide .floating-fog-bar,
+  .workspace-stage.panel-open .stage-banners-overlay,
+  .workspace-stage.panel-open.panel-wide .stage-banners-overlay {
+    right: 0;
   }
 
   .floating-fog-bar {
@@ -2308,6 +2459,8 @@ button, .btn, .rail-btn, .size-btn, .subtab, .ctx-item, .slot-pip, .seat-btn, .d
   dialog.modal-dialog {
     width: min(540px, calc(100vw - 20px));
     max-height: calc(100dvh - 32px);
+    overflow-y: auto;
+    overflow-x: hidden;
     padding: 16px;
   }
 
@@ -2325,14 +2478,44 @@ button, .btn, .rail-btn, .size-btn, .subtab, .ctx-item, .slot-pip, .seat-btn, .d
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 10px;
   padding: 6px 14px;
   font-size: 12px;
-  background: linear-gradient(90deg, rgba(37, 99, 235, 0.28), rgba(59, 130, 246, 0.22), rgba(37, 99, 235, 0.28));
+  background: linear-gradient(90deg, rgba(37, 99, 235, 0.34), rgba(59, 130, 246, 0.28), rgba(37, 99, 235, 0.34)), var(--bg-panel-glass);
   border-bottom: 1px solid rgba(96, 165, 250, 0.45);
+  backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-sm);
   color: var(--text-primary);
   text-align: center;
   z-index: 26;
+}
+
+/* 10-Char Name Truncation & Floating Full-Name Hover Bubble */
+.name-trunc {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: bottom;
+  cursor: help;
+}
+
+.name-hover-bubble {
+  position: fixed;
+  z-index: 9998;
+  max-width: min(320px, calc(100vw - 24px));
+  padding: 5px 10px;
+  border-radius: 9px;
+  corner-shape: squircle;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--specular), var(--shadow-md);
+  font-size: 12px;
+  line-height: 1.3;
+  white-space: normal;
+  word-break: break-word;
+  pointer-events: none;
+  transform: translate(-50%, -100%);
 }
 
 .btn.pointer-active-btn {
@@ -2356,6 +2539,12 @@ body.pointer-mode-player #map-canvas {
   cursor: crosshair !important;
 }
 
+/* Encounter Builder broken out of Pointer Mode: keep Battle Map, Encounter Builder, and Settings only */
+body.eb-pointer-breakout #side-toolbar .rail-divider,
+body.eb-pointer-breakout #side-toolbar .rail-btn:not([data-panel="none"]):not([data-panel="encounter-builder"]):not([data-panel="settings"]) {
+  display: none !important;
+}
+
 /* Low Detail Mode: strip expensive GPU blurs, shadows, and animations for low-power devices */
 :root[data-low-detail="true"] *,
 :root[data-low-detail="true"] *::before,
@@ -2373,6 +2562,10 @@ body.pointer-mode-player #map-canvas {
 :root[data-low-detail="true"] .floating-fog-bar,
 :root[data-low-detail="true"] .floating-zoom-bar,
 :root[data-low-detail="true"] .token-quickbar,
+:root[data-low-detail="true"] .preview-banner,
+:root[data-low-detail="true"] .approval-bar,
+:root[data-low-detail="true"] .master-control-banner,
+:root[data-low-detail="true"] .pointer-mode-banner,
 :root[data-low-detail="true"] .ctx-menu,
 :root[data-low-detail="true"] .toast,
 :root[data-low-detail="true"] .spotlight-card,
@@ -2591,12 +2784,35 @@ body.pointer-mode-player #map-canvas {
   flex-wrap: wrap;
   gap: 6px;
   padding: 6px 10px;
-  border-radius: 999px;
+  border-radius: 13px;
+  corner-shape: squircle;
   background: var(--bg-panel-glass);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-md, 0 8px 24px rgba(0, 0, 0, 0.35));
+  opacity: 0.42;
+  transition: opacity 0.22s ease;
+}
+.aoe-subbar:hover,
+.aoe-subbar:focus-within,
+.aoe-subbar.hud-active {
+  opacity: 1;
+}
+.aoe-subbar .btn {
+  border-radius: 8px;
+  corner-shape: squircle;
+}
+
+dialog.modal-dialog.modal-wide {
+  width: min(94vw, 1180px);
+  max-width: 1180px;
+}
+
+.eb-large-canvas {
+  width: 100%;
+  max-height: 70vh;
+  object-fit: contain;
 }
 
 .aoe-color-picker {
@@ -2618,6 +2834,7 @@ body.pointer-mode-player #map-canvas {
   max-width: 300px;
   padding: 10px 12px;
   border-radius: 12px;
+  corner-shape: squircle;
   background: var(--bg-panel-glass);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
@@ -2656,7 +2873,8 @@ body.pointer-mode-player #map-canvas {
   transform: translateX(-50%);
   z-index: 30;
   padding: 7px 18px;
-  border-radius: 999px;
+  border-radius: 13px;
+  corner-shape: squircle;
   font-size: 13px;
   font-weight: 400;
   letter-spacing: 0.01em;

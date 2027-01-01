@@ -1,6 +1,6 @@
 /** Feature 1: Group Roll Prompts, Secret Blind Rolls, Live Pass/Fail Resolver & DM Passive Stats Bar */
 
-import { CONDITIONS, SKILL_DEFS, abilityMod, esc, fmtMod, initials } from "./utils.js";
+import { CONDITIONS, SKILL_DEFS, abilityMod, esc, fmtMod, initials, renderShortName } from "./utils.js";
 
 const ABILITIES = [
   ["str", "Strength (STR)"],
@@ -98,7 +98,7 @@ export class RollPromptsController {
           return `
             <button type="button" class="passive-chip" data-open-sheet-pid="${esc(p.id)}" data-help="Click to open ${esc(cname)}'s character sheet. AC ${ps.ac} · Passive Perception ${ps.perception} · Passive Investigation ${ps.investigation} · Passive Insight ${ps.insight} · Spell DC ${ps.spell_dc}.">
               <span class="passive-dot" style="background:${esc(p.color)};">${esc(initials(cname))}</span>
-              <span class="passive-name">${esc(cname)}</span>
+              <span class="passive-name">${renderShortName(cname, 10)}</span>
               <span class="passive-stat mono">AC <b>${ps.ac}</b></span>
               <span class="passive-stat mono">PP <b>${ps.perception}</b></span>
               <span class="passive-stat mono">Inv <b>${ps.investigation}</b></span>

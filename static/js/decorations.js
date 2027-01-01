@@ -5,7 +5,7 @@
  *    enemy cardinal notches, subtle creature-type emblems, condition pips, and rounded HP bars.
  */
 
-import { initials } from "./utils.js";
+import { initials, shortName } from "./utils.js";
 
 export const DECORATION_CATALOG = [
   // Furniture
@@ -987,7 +987,8 @@ export function drawSculptedToken(g, tok, tx, ty, r, opts) {
   // Name pill
   const fontSize = Math.max(10.5, Math.round(12 / Math.max(0.7, zoom)));
   g.font = `400 ${fontSize}px "Google Sans", "Plus Jakarta Sans", sans-serif`;
-  const labelText = isMine ? `${tok.name} (You)` : tok.hidden ? `${tok.name} (Hidden)` : tok.name;
+  const dispName = shortName(tok.name, 10);
+  const labelText = isMine ? `${dispName} (You)` : tok.hidden ? `${dispName} (Hidden)` : dispName;
   const tw = g.measureText(labelText).width;
   const pillW = tw + 12;
   const pillH = fontSize + 6;

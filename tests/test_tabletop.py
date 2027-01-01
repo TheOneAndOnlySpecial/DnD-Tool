@@ -60,6 +60,47 @@ def ws_call(ws: websocket.WebSocket, msg_id: str, action: str, payload: dict) ->
     raise AssertionError(f"Did not receive ack for {msg_id}")
 
 
+def _build_sample_character_pdf() -> bytes:
+    """Build a minimal valid AcroForm PDF fixture in memory (zero external files or PII)."""
+    fields = [
+        ("CharacterName", "Valen"),
+        ("CLASS  LEVEL", "Paladin 4"),
+        ("MaxHP", "36"),
+        ("CurrentHP", "36"),
+        ("AC", "21"),
+        ("STR", "18"),
+        ("CHA", "19"),
+        ("spellHeader0", "=== 1st LEVEL ==="),
+        ("spellSlotHeader0", "3 Slots OOO"),
+        ("Eq Name0", "Longsword"),
+        ("Eq Qty0", "1"),
+        ("Eq Name1", "Shield"),
+        ("Eq Qty1", "1"),
+        ("Eq Name2", "Chain Mail"),
+        ("Eq Qty2", "1"),
+        ("Eq Name3", "Explorer's Pack"),
+        ("Eq Qty3", "1"),
+        ("Eq Name4", "Healing Potion"),
+        ("Eq Qty4", "2"),
+        ("Eq Name5", "Javelin"),
+        ("Eq Qty5", "5"),
+    ]
+    def _pdf_esc(s: str) -> str:
+        return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    parts = [b"%PDF-1.4\n"]
+    obj_num = 1
+    parts.append(f"{obj_num} 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".encode("latin1"))
+    obj_num = 2
+    parts.append(f"{obj_num} 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n".encode("latin1"))
+    for k, v in fields:
+        obj_num += 1
+        entry = f"{obj_num} 0 obj\n<< /FT /Tx /T ({_pdf_esc(k)}) /V ({_pdf_esc(v)}) >>\nendobj\n"
+        parts.append(entry.encode("latin1"))
+    parts.append(b"%%EOF\n")
+    return b"".join(parts)
+
+
 class TabletopEndToEndTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -242,30 +283,28 @@ class TabletopEndToEndTest(unittest.TestCase):
             ws_p1.close()
 
     def test_pdf_import_rooms_zones_chests_and_libraries(self) -> None:
-        # 1. Test real PDF character sheet import using attached Rudeus Lvl 4.pdf
-        pdf_path = Path("/home/antigravity/upload/Rudeus Lvl 4.pdf")
-        if pdf_path.exists():
-            boundary = "----TabletopTestBoundary"
-            pdf_bytes = pdf_path.read_bytes()
-            body = (
-                f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="file"; filename="Rudeus Lvl 4.pdf"\r\n'
-                f"Content-Type: application/pdf\r\n\r\n"
-            ).encode("utf-8") + pdf_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
-            req = urllib.request.Request(BASE_URL + "/api/characters/import-pdf", data=body, method="POST")
-            req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                self.assertEqual(resp.status, 200)
-                parsed = json.loads(resp.read().decode("utf-8"))
-                sheet = parsed["saved"]["sheet"]
-                self.assertEqual(sheet["character_name"], "Rudeus")
-                self.assertEqual(sheet["level"], 4)
-                self.assertEqual(sheet["max_hp"], 36)
-                self.assertEqual(sheet["ac"], 21)
-                self.assertEqual(sheet["abilities"]["str"]["score"], 18)
-                self.assertEqual(sheet["abilities"]["cha"]["score"], 19)
-                self.assertEqual(sheet["spellcasting"]["slots"]["1"]["max"], 3)
-                self.assertEqual(len(sheet["inventory"]), 18)
+        # 1. Test PDF character sheet import using synthetic in-memory AcroForm PDF fixture
+        boundary = "----TabletopTestBoundary"
+        pdf_bytes = _build_sample_character_pdf()
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="Valen_Lvl4.pdf"\r\n'
+            f"Content-Type: application/pdf\r\n\r\n"
+        ).encode("utf-8") + pdf_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        req = urllib.request.Request(BASE_URL + "/api/characters/import-pdf", data=body, method="POST")
+        req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            self.assertEqual(resp.status, 200)
+            parsed = json.loads(resp.read().decode("utf-8"))
+            sheet = parsed["saved"]["sheet"]
+            self.assertEqual(sheet["character_name"], "Valen")
+            self.assertEqual(sheet["level"], 4)
+            self.assertEqual(sheet["max_hp"], 36)
+            self.assertEqual(sheet["ac"], 21)
+            self.assertEqual(sheet["abilities"]["str"]["score"], 18)
+            self.assertEqual(sheet["abilities"]["cha"]["score"], 19)
+            self.assertEqual(sheet["spellcasting"]["slots"]["1"]["max"], 3)
+            self.assertEqual(len(sheet["inventory"]), 6)
 
         # 2. Authenticate DM and test Room Exploration Zones, Room Builder, Chests, Enemies & Items
         status, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
@@ -489,6 +528,48 @@ class TabletopEndToEndTest(unittest.TestCase):
             ws_p1.close()
             ws_p2.close()
             ws_dm.close()
+
+    def test_rn_v222_overlay_banners_truncation_popout_awake_privacy(self) -> None:
+        # 1. HTML structure: overlay banners inside <main class="workspace-stage">, hover bubble, and pop-out keep-awake video/badge
+        html = (PROJECT_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        stage_idx = html.index('<main class="workspace-stage">')
+        overlay_idx = html.index('id="stage-banners-overlay"')
+        stage_close_idx = html.index("</main>", stage_idx)
+        self.assertLess(stage_idx, overlay_idx)
+        self.assertLess(overlay_idx, stage_close_idx)
+        overlay_section = html[overlay_idx:html.index("</div>", html.index('id="dm-approval-bar"'))]
+        for bid in ("master-control-banner", "pointer-mode-banner", "preview-banner", "dm-approval-bar"):
+            self.assertIn(f'id="{bid}"', overlay_section)
+        self.assertIn('id="name-hover-bubble"', html)
+        self.assertIn('id="popout-keepawake-video"', html)
+        self.assertIn('id="popout-awake-badge"', html)
+
+        # 2. JS helpers & wiring: shortName/renderShortName (10-char), decorations truncation, pop-out captureStream + wakeLock
+        utils_js = (PROJECT_DIR / "static" / "js" / "utils.js").read_text(encoding="utf-8")
+        self.assertIn("export function shortName(name, maxLen = 10)", utils_js)
+        self.assertIn("export function renderShortName(name, maxLen = 10", utils_js)
+        dec_js = (PROJECT_DIR / "static" / "js" / "decorations.js").read_text(encoding="utf-8")
+        self.assertIn("shortName(tok.name, 10)", dec_js)
+        app_js = (PROJECT_DIR / "static" / "js" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("_startPopoutKeepAwake()", app_js)
+        self.assertIn("captureStream", app_js)
+        self.assertIn("wakeLock", app_js)
+
+        # 3. CSP media-src header permits MediaStream/blob playback for keep-awake video
+        with urllib.request.urlopen(BASE_URL + "/", timeout=5) as resp:
+            csp = resp.headers.get("Content-Security-Policy", "")
+            self.assertIn("media-src 'self' blob: data:", csp)
+
+        # 4. Public-repo hygiene: zero tracked .db/.pdf/.env files and zero hardcoded sandbox paths in tracked files
+        forbidden_prefix = "/home/" + "antigravity"
+        tracked = subprocess.check_output(["git", "ls-files"], cwd=str(PROJECT_DIR), text=True).splitlines()
+        bad_exts = (".db", ".sqlite", ".sqlite3", ".pdf", ".env", ".pem", ".key")
+        for rel in tracked:
+            self.assertFalse(rel.lower().endswith(bad_exts), f"Unexpected tracked file: {rel}")
+            p = PROJECT_DIR / rel
+            if p.suffix.lower() in (".py", ".js", ".html", ".css", ".md", ".sh", ".ps1", ".bat", ".command", ".txt"):
+                txt = p.read_text(encoding="utf-8", errors="ignore")
+                self.assertNotIn(forbidden_prefix, txt, f"Hardcoded sandbox path in {rel}")
 
     def test_security_hardening_srd_enemy_stats_and_path_fog(self):
         """Test security headers, upload validation, SRD compendium, full enemy stat blocks, path fog strokes, and PIN rate limit."""
@@ -728,48 +809,46 @@ class TabletopEndToEndTest(unittest.TestCase):
             self.assertIsNone(bt["hp_ratio"])
 
             # 3. DM Load PDF -> Presaved Upgrade -> Push to all players without overwriting existing inventory
-            pdf_path = Path("/home/antigravity/upload/Rudeus Lvl 4.pdf")
-            if pdf_path.exists():
-                boundary = "----UpgradePdfBoundary"
-                pdf_bytes = pdf_path.read_bytes()
-                body = (
-                    f"--{boundary}\r\n"
-                    f'Content-Disposition: form-data; name="auto_save"\r\n\r\ntrue\r\n'
-                    f"--{boundary}\r\n"
-                    f'Content-Disposition: form-data; name="file"; filename="Rudeus Lvl 4.pdf"\r\n'
-                    f"Content-Type: application/pdf\r\n\r\n"
-                ).encode("utf-8") + pdf_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
-                # Unauthenticated rejected
-                req_no = urllib.request.Request(BASE_URL + "/api/upgrades/parse-pdf", data=body, method="POST")
-                req_no.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
-                with self.assertRaises(urllib.error.HTTPError) as ctx_err:
-                    urllib.request.urlopen(req_no, timeout=8)
-                self.assertEqual(ctx_err.exception.code, 403)
+            boundary = "----UpgradePdfBoundary"
+            pdf_bytes = _build_sample_character_pdf()
+            body = (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="auto_save"\r\n\r\ntrue\r\n'
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="file"; filename="Valen_Lvl4.pdf"\r\n'
+                f"Content-Type: application/pdf\r\n\r\n"
+            ).encode("utf-8") + pdf_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            # Unauthenticated rejected
+            req_no = urllib.request.Request(BASE_URL + "/api/upgrades/parse-pdf", data=body, method="POST")
+            req_no.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+            with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                urllib.request.urlopen(req_no, timeout=8)
+            self.assertEqual(ctx_err.exception.code, 403)
 
-                # DM authenticated succeeds and auto-saves presaved upgrade
-                req_ok = urllib.request.Request(BASE_URL + "/api/upgrades/parse-pdf", data=body, method="POST")
-                req_ok.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
-                req_ok.add_header("X-DM-Token", dm_tok)
-                with urllib.request.urlopen(req_ok, timeout=8) as resp:
-                    self.assertEqual(resp.status, 200)
-                    parsed = json.loads(resp.read().decode("utf-8"))
-                    upg = parsed["upgrade"]
-                    self.assertIn("Rudeus", upg["title"])
-                    self.assertEqual(upg["stat_overrides"]["level"], 4)
-                    self.assertEqual(upg["stat_overrides"]["max_hp"], 36)
-                    self.assertEqual(upg["stat_overrides"]["spell_slots_max"]["1"], 3)
-                    self.assertEqual(len(upg["add_items"]), 18)
+            # DM authenticated succeeds and auto-saves presaved upgrade
+            req_ok = urllib.request.Request(BASE_URL + "/api/upgrades/parse-pdf", data=body, method="POST")
+            req_ok.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+            req_ok.add_header("X-DM-Token", dm_tok)
+            with urllib.request.urlopen(req_ok, timeout=8) as resp:
+                self.assertEqual(resp.status, 200)
+                parsed = json.loads(resp.read().decode("utf-8"))
+                upg = parsed["upgrade"]
+                self.assertIn("Valen", upg["title"])
+                self.assertEqual(upg["stat_overrides"]["level"], 4)
+                self.assertEqual(upg["stat_overrides"]["max_hp"], 36)
+                self.assertEqual(upg["stat_overrides"]["spell_slots_max"]["1"], 3)
+                self.assertEqual(len(upg["add_items"]), 6)
 
-                # Push PDF upgrade to Player 1 -> stats update, original inventory preserved!
-                orig_names = [it["name"] for it in dm_st["players"][0]["sheet"]["inventory"]]
-                ack_p, st_p = ws_call(ws_dm, "u_pdf", "push_presaved_update", {"update_id": upg["id"], "player_ids": [p1_id]})
-                self.assertTrue(ack_p["ok"])
-                p1_after = next(p for p in st_p["players"] if p["id"] == p1_id)
-                self.assertEqual(p1_after["sheet"]["max_hp"], 36)
-                self.assertEqual(p1_after["sheet"]["ac"], 21)
-                after_names = [it["name"] for it in p1_after["sheet"]["inventory"]]
-                for nm in orig_names:
-                    self.assertIn(nm, after_names)
+            # Push PDF upgrade to Player 1 -> stats update, original inventory preserved!
+            orig_names = [it["name"] for it in dm_st["players"][0]["sheet"]["inventory"]]
+            ack_p, st_p = ws_call(ws_dm, "u_pdf", "push_presaved_update", {"update_id": upg["id"], "player_ids": [p1_id]})
+            self.assertTrue(ack_p["ok"])
+            p1_after = next(p for p in st_p["players"] if p["id"] == p1_id)
+            self.assertEqual(p1_after["sheet"]["max_hp"], 36)
+            self.assertEqual(p1_after["sheet"]["ac"], 21)
+            after_names = [it["name"] for it in p1_after["sheet"]["inventory"]]
+            for nm in orig_names:
+                self.assertIn(nm, after_names)
         finally:
             ws_p1.close()
             ws_dm.close()
@@ -1808,7 +1887,12 @@ class TabletopEndToEndTest(unittest.TestCase):
         # 2. Low Detail Mode, On-Demand Render Loop & Pointer Mode Frontend Contract
         with urllib.request.urlopen(f"{BASE_URL}/", timeout=5) as resp:
             html = resp.read().decode("utf-8")
-        self.assertIn('id="btn-low-detail-toggle"', html)
+        with urllib.request.urlopen(f"{BASE_URL}/static/js/dm.js", timeout=5) as resp:
+            dm_js = resp.read().decode("utf-8")
+        self.assertIn('id="btn-low-detail-toggle"', dm_js)
+        self.assertIn('id="btn-controls-prefs"', dm_js)
+        self.assertIn('id="btn-theme-toggle"', dm_js)
+        self.assertIn('id="btn-leave-seat"', dm_js)
         self.assertIn('id="btn-top-pointer-mode"', html)
         self.assertIn('id="btn-rail-pointer-mode"', html)
         self.assertIn('id="pointer-mode-banner"', html)
@@ -2627,6 +2711,162 @@ class TabletopEndToEndTest(unittest.TestCase):
         finally:
             if ws_spam:
                 ws_spam.close()
+            if ws_p1:
+                ws_p1.close()
+            if ws_p2:
+                ws_p2.close()
+            ws_dm.close()
+
+    def test_rm_v221_fixes_pointer_eb_crop_toolbar_hud(self):
+        """Verify v2.2.1 fixes: msg clear, pointer no-self-echo/seq, EB pointer breakout, /api/builder/upload-crop auth/security, pinning & squircle HUD."""
+        # 1. Frontend contract assertions
+        with urllib.request.urlopen(f"{BASE_URL}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+        for needle in (
+            'id="toolbar-pinned-slot"',
+            'id="btn-eb-pointer-breakout"',
+            'id="rail-hover-tip"',
+        ):
+            self.assertIn(needle, html)
+
+        with urllib.request.urlopen(f"{BASE_URL}/static/css/styles.css", timeout=5) as resp:
+            css = resp.read().decode("utf-8")
+        self.assertIn("corner-shape: squircle", css)
+        self.assertIn("opacity: 0.42", css)
+
+        with urllib.request.urlopen(f"{BASE_URL}/static/js/messages.js", timeout=5) as resp:
+            msg_js = resp.read().decode("utf-8")
+        clr_idx = msg_js.find('msgInput.value = "";')
+        send_idx = msg_js.find('sendAction("send_dm_message"')
+        self.assertGreater(clr_idx, -1)
+        self.assertGreater(send_idx, clr_idx, "messages.js must clear #dm-msg-input before awaiting send_dm_message")
+
+        # Prepare minimal valid 64x64 PNG bytes
+        import io as _io
+        from PIL import Image as _Image
+
+        png_buf = _io.BytesIO()
+        _Image.new("RGBA", (64, 64), (40, 80, 60, 255)).save(png_buf, format="PNG")
+        png_bytes = png_buf.getvalue()
+
+        def upload_crop(headers):
+            boundary = "----v221CropBoundary"
+            body = (
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; name="file"; filename="crop.png"\r\n'
+                "Content-Type: image/png\r\n\r\n"
+            ).encode("utf-8") + png_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            req = urllib.request.Request(f"{BASE_URL}/api/builder/upload-crop", data=body, method="POST")
+            req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+            for k, v in headers.items():
+                req.add_header(k, v)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read().decode("utf-8") or "{}")
+
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        dm_token = dm_auth["token"]
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_token}", timeout=5)
+        ws_p1 = None
+        ws_p2 = None
+        try:
+            ws_recv_until(ws_dm, "state")
+            ws_call(ws_dm, "v221_reset", "reset_campaign", {})
+
+            _, p1_auth = http_json("POST", "/api/auth/player", {"name": "Alice", "character_name": "Aria"})
+            _, p2_auth = http_json("POST", "/api/auth/player", {"name": "Bob", "character_name": "Bram"})
+            p1_id, p1_tok = p1_auth["player_id"], p1_auth["token"]
+            p2_id, p2_tok = p2_auth["player_id"], p2_auth["token"]
+            ws_p1 = websocket.create_connection(f"{WS_URL}?role=player&player_id={p1_id}&token={p1_tok}", timeout=5)
+            ws_p2 = websocket.create_connection(f"{WS_URL}?role=player&player_id={p2_id}&token={p2_tok}", timeout=5)
+            st_p1 = ws_recv_until(ws_p1, "state")["data"]
+            ws_recv_until(ws_p2, "state")
+            active_map_id = st_p1["active_map_id"]
+
+            # 2. Pointer Mode: no self-echo + seq ordering drops stale frames
+            ack_on, _ = ws_call(ws_dm, "v221_ptr_on", "update_settings", {"pointer_mode_active": True})
+            self.assertTrue(ack_on["ok"])
+            ws_recv_until(ws_p1, "state")
+            ws_recv_until(ws_p2, "state")
+
+            ws_p1.send(json.dumps({"action": "player_pointer", "payload": {"map_id": active_map_id, "x": 300, "y": 200, "active": True, "seq": 5}}))
+            dm_ptr = ws_recv_until(ws_dm, "player_pointer")["pointer"]
+            p2_ptr = ws_recv_until(ws_p2, "player_pointer")["pointer"]
+            self.assertEqual((dm_ptr["x"], dm_ptr["y"], dm_ptr["seq"]), (300.0, 200.0, 5))
+            self.assertEqual((p2_ptr["x"], p2_ptr["y"], p2_ptr["seq"]), (300.0, 200.0, 5))
+
+            # Sender must NOT receive self-echo
+            ws_p1.settimeout(0.35)
+            got_self_echo = False
+            try:
+                while True:
+                    m = json.loads(ws_p1.recv())
+                    if m.get("type") == "player_pointer":
+                        got_self_echo = True
+                        break
+            except Exception:
+                pass
+            ws_p1.settimeout(5.0)
+            self.assertFalse(got_self_echo, "Sender must not receive own player_pointer self-echo")
+
+            # Stale out-of-order seq=3 must be dropped; seq=6 must come through
+            ws_p1.send(json.dumps({"action": "player_pointer", "payload": {"map_id": active_map_id, "x": 100, "y": 100, "active": True, "seq": 3}}))
+            ws_p1.send(json.dumps({"action": "player_pointer", "payload": {"map_id": active_map_id, "x": 360, "y": 240, "active": True, "seq": 6}}))
+            dm_next_ptr = ws_recv_until(ws_dm, "player_pointer")["pointer"]
+            self.assertEqual((dm_next_ptr["x"], dm_next_ptr["y"], dm_next_ptr["seq"]), (360.0, 240.0, 6))
+
+            # 3. Assign Player 1 as Encounter Builder -> builder_* allowed during Pointer Mode, roll_dice & P2 blocked
+            ack_role, _ = ws_call(ws_dm, "v221_eb_role", "update_player_permissions", {"player_id": p1_id, "permissions": {"is_encounter_builder": True}})
+            self.assertTrue(ack_role["ok"])
+            ws_recv_until(ws_p1, "state")
+
+            ack_cr, _ = ws_call(ws_p1, "v221_eb_cr", "builder_create_encounter", {"name": "Breakout Room", "background_id": "cave", "include_party": True})
+            self.assertTrue(ack_cr["ok"])
+            enc_id = ack_cr["encounter"]["id"]
+            ack_am, _ = ws_call(ws_p1, "v221_eb_am", "builder_add_token", {"encounter_id": enc_id, "faction": "enemy", "name": "Wolf", "size": "medium", "count": 1})
+            self.assertTrue(ack_am["ok"])
+            wolf_id = ack_am["tokens"][0]["id"]
+            self.assertTrue(ws_call(ws_p1, "v221_eb_mv", "builder_move_token", {"encounter_id": enc_id, "token_id": wolf_id, "x": 500, "y": 400})[0]["ok"])
+            self.assertTrue(ws_call(ws_p1, "v221_eb_req", "builder_request_load_encounter", {"encounter_id": enc_id})[0]["ok"])
+            # Non-builder action still blocked for EB during Pointer Mode
+            self.assertFalse(ws_call(ws_p1, "v221_eb_roll", "roll_dice", {"source": "digital", "expression": "1d20"})[0]["ok"])
+            # Normal player P2 still blocked from builder_*
+            self.assertFalse(ws_call(ws_p2, "v221_p2_eb", "builder_create_encounter", {"name": "Nope"})[0]["ok"])
+
+            # 4. Fog-safe Map Crop upload auth & strict /maps/ebcrop_ validation
+            st_p2_crop, _ = upload_crop({"X-Player-Id": p2_id, "X-Player-Token": p2_tok})
+            self.assertEqual(st_p2_crop, 403)
+
+            st_p1_crop, body_p1_crop = upload_crop({"X-Player-Id": p1_id, "X-Player-Token": p1_tok})
+            self.assertEqual(st_p1_crop, 200)
+            crop_url = body_p1_crop["image_url"]
+            self.assertTrue(crop_url.startswith("/maps/ebcrop_"), f"Unexpected crop URL: {crop_url}")
+
+            ack_mc, _ = ws_call(
+                ws_p1,
+                "v221_mc",
+                "builder_create_encounter",
+                {"name": "Cropped Arena", "background_id": "map_crop", "custom_image_url": crop_url, "width": 960, "height": 640},
+            )
+            self.assertTrue(ack_mc["ok"])
+            self.assertEqual(ack_mc["encounter"]["image_url"], crop_url)
+
+            # Reject spoofed non-ebcrop_ map URL
+            ack_spoof, _ = ws_call(
+                ws_p1,
+                "v221_spoof",
+                "builder_update_encounter",
+                {"encounter_id": enc_id, "background_id": "map_crop", "custom_image_url": "/maps/map_secret.png"},
+            )
+            self.assertFalse(ack_spoof["ok"])
+
+            # Block non-DM crop upload when map is hidden from players
+            ws_call(ws_dm, "v221_hide_map", "update_settings", {"map_visible_to_players": False})
+            st_hidden, _ = upload_crop({"X-Player-Id": p1_id, "X-Player-Token": p1_tok})
+            self.assertEqual(st_hidden, 403)
+        finally:
             if ws_p1:
                 ws_p1.close()
             if ws_p2:

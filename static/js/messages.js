@@ -5,7 +5,7 @@
  *    close/reopen threads, and delete threads
  */
 
-import { esc } from "./utils.js";
+import { esc, renderShortName } from "./utils.js";
 
 function fmtTime(ts) {
   if (!ts) return "";
@@ -259,7 +259,7 @@ export class MessagesController {
                   (thr.reply_mode === "selected" && replyAllowed.includes(pid)));
               return `
                 <span class="badge" style="gap:4px;">
-                  ${esc(playerNameById(pid))}
+                  ${renderShortName(playerNameById(pid), 10)}
                   ${isDM ? `<span style="color:var(--text-muted); font-size:10px;">${canRep ? "· reply" : "· read"}</span>` : ""}
                   ${
                     isDM
@@ -491,21 +491,29 @@ export class MessagesController {
         if (e.isComposing || e.keyCode === 229) return;
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
+          e.stopPropagation();
           sendForm.requestSubmit();
         }
       });
       sendForm.addEventListener("submit", async (e) => {
         e.preventDefault();
         const text = msgInput.value.trim();
-        if (!text) return;
+        if (!text) {
+          msgInput.value = "";
+          return;
+        }
+        msgInput.value = "";
         const res = await this.ctx.sendAction("send_dm_message", {
           thread_id: activeThread.id,
           text,
         });
-        if (res.ok) {
-          msgInput.value = "";
+        const cur = container.querySelector("#dm-msg-input");
+        if (res?.ok) {
+          if (cur && (cur.value.trim() === "" || cur.value.trim() === text)) cur.value = "";
+          cur?.focus();
         } else {
-          this.ctx.showToast(res.error || "Could not send message.", "error");
+          if (cur && !cur.value.trim()) cur.value = text;
+          this.ctx.showToast(res?.error || "Could not send message.", "error");
         }
       });
     }
