@@ -368,7 +368,7 @@ export class DMControlsController {
             <div>
               <label class="field-label">DM PIN</label>
               <div style="display:flex; gap:5px;">
-                <input id="dm-pin-edit" class="input input-sm mono" style="width:100%;" value="${esc(settings.dm_pin || "1234")}" />
+                <input id="dm-pin-edit" class="input input-sm mono" maxlength="6" inputmode="numeric" pattern="[0-9]{1,6}" placeholder="1-6 digits" style="width:100%;" value="${esc(settings.dm_pin || "1234")}" />
                 <button id="btn-dm-save-pin" class="btn btn-xs" type="button">Set</button>
               </div>
             </div>
@@ -553,7 +553,15 @@ export class DMControlsController {
       this.ctx.showToast(ok ? "Wi-Fi URL copied!" : "Copy failed — select and copy the URL manually.", ok ? "success" : "error");
     });
     container.querySelector("#btn-dm-save-name")?.addEventListener("click", () => { this.ctx.sendAction("update_settings", { campaign_name: container.querySelector("#dm-camp-name").value.trim() || "Tabletop Campaign" }); this.ctx.showToast("Saved title.", "success"); });
-    container.querySelector("#btn-dm-save-pin")?.addEventListener("click", () => { this.ctx.sendAction("update_settings", { dm_pin: container.querySelector("#dm-pin-edit").value.trim() || "1234" }); this.ctx.showToast("DM PIN updated.", "success"); });
+    container.querySelector("#btn-dm-save-pin")?.addEventListener("click", async () => {
+      const val = container.querySelector("#dm-pin-edit").value.trim();
+      if (!/^[0-9]{1,6}$/.test(val)) {
+        this.ctx.showToast("DM PIN must be 1 to 6 digits (numbers only).", "warning");
+        return;
+      }
+      const res = await this.ctx.sendAction("update_settings", { dm_pin: val });
+      if (res?.ok) this.ctx.showToast("DM PIN updated.", "success");
+    });
     container.querySelector("#btn-dm-save-maxp")?.addEventListener("click", () => {
       const val = Math.max(1, Math.min(20, Number(container.querySelector("#dm-max-players").value) || 10));
       this.ctx.sendAction("update_settings", { max_players: val });

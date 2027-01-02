@@ -100,7 +100,7 @@
         <form id="dm-login-form" class="form-stack">
           <div>
             <label class="field-label" for="dm-pin-input">DM Passcode (PIN)</label>
-            <input id="dm-pin-input" class="input mono" type="password" style="width:100%; font-size:17px; letter-spacing:0.15em;" placeholder="1234" required />
+            <input id="dm-pin-input" class="input mono" type="password" maxlength="6" inputmode="numeric" pattern="[0-9]{1,6}" style="width:100%; font-size:17px; letter-spacing:0.15em;" placeholder="1234" required />
           </div>
           <button id="btn-join-dm" class="btn btn-primary" type="submit" style="width:100%; padding:10px;">
             Enter DM View

@@ -1091,6 +1091,39 @@ class TabletopEndToEndTest(unittest.TestCase):
         self.assertNotIn("Update Now", dm_js)
         self.assertIn('id="btn-dm-check-update"', dm_js)
 
+        # 6. Numeric-only (1-6 digits) DM PIN validation, setup CLI & live terminal 'pin' command
+        from server import pin_cli
+        for good_pin in ("1", "1234", "009999", " 4242 "):
+            self.assertEqual(pin_cli.validate_dm_pin(good_pin), good_pin.strip())
+        for bad_pin in ("", "1234567", "12ab", "12-34", "abcd", "12 34"):
+            with self.assertRaises(ValueError, msg=f"Should reject DM PIN: {bad_pin!r}"):
+                pin_cli.validate_dm_pin(bad_pin)
+
+        with tempfile.TemporaryDirectory() as pin_td:
+            saved_pin = pin_cli.set_dm_pin_in_db(Path(pin_td), "094512")
+            self.assertEqual(saved_pin, "094512")
+            self.assertEqual(pin_cli._get_current_pin(Path(pin_td) / "data" / "campaign.db"), "094512")
+
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_auth['token']}", timeout=5)
+        try:
+            ws_recv_until(ws_dm, "state")
+            self.assertFalse(ws_call(ws_dm, "pin_bad1", "update_settings", {"dm_pin": "abc"})[0]["ok"])
+            self.assertFalse(ws_call(ws_dm, "pin_bad2", "update_settings", {"dm_pin": "1234567"})[0]["ok"])
+            self.assertTrue(ws_call(ws_dm, "pin_ok1", "update_settings", {"dm_pin": "4242"})[0]["ok"])
+        finally:
+            ws_dm.close()
+
+        self.assertIn("validate_dm_pin", app_py)
+        self.assertIn('cmd == "pin" or cmd.startswith("pin ")', app_py)
+        setup_bat = (PROJECT_DIR / "Setup_Windows.bat").read_text(encoding="utf-8")
+        self.assertIn("server.pin_cli --interactive", setup_bat)
+        setup_sh = (PROJECT_DIR / "setup.sh").read_text(encoding="utf-8")
+        self.assertIn("server.pin_cli --interactive", setup_sh)
+        self.assertIn('maxlength="6"', dm_js)
+        self.assertIn("^[0-9]{1,6}$", dm_js)
+        index_html = (PROJECT_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="dm-pin-input" class="input mono" type="password" maxlength="6"', index_html)
+
     def test_security_hardening_srd_enemy_stats_and_path_fog(self):
         """Test security headers, upload validation, SRD compendium, full enemy stat blocks, path fog strokes, and PIN rate limit."""
         # 1. Security headers present on root page

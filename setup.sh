@@ -27,5 +27,10 @@ echo "[3/3] Verifying installed libraries..."
 .venv/bin/python -c "import fastapi, uvicorn, multipart, wsproto, PIL; print('All dependencies verified!')"
 touch .venv/.deps_installed
 
+if [ -t 0 ]; then
+  echo ""
+  .venv/bin/python -m server.pin_cli --interactive
+fi
+
 echo ""
 echo "Setup complete! Run './start.sh' (or double-click Start_DnD_Tabletop.command on macOS) to launch."

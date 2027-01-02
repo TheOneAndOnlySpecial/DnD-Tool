@@ -16,6 +16,7 @@ from typing import Any
 from fastapi import WebSocket
 
 from .db import CampaignDB
+from .pin_cli import validate_dm_pin
 from .version import APP_VERSION
 from .models import (
     ENCOUNTER_BUILDER_BACKGROUNDS,
@@ -1829,6 +1830,12 @@ class CampaignManager:
             if action == "update_settings":
                 if not is_dm:
                     return {"ok": False, "error": "Only the DM can change campaign settings."}
+                if "dm_pin" in payload:
+                    try:
+                        payload = dict(payload)
+                        payload["dm_pin"] = validate_dm_pin(payload["dm_pin"])
+                    except ValueError as exc:
+                        return {"ok": False, "error": str(exc)}
                 prev_ptr_mode = bool(self.state["settings"].get("pointer_mode_active", False))
                 for key, val in payload.items():
                     if key in self.state["settings"]:

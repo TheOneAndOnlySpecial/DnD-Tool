@@ -13,6 +13,7 @@ import webbrowser
 
 import uvicorn
 
+from server.pin_cli import validate_dm_pin
 from server.updater import get_cached_update_status, stage_release_update
 from server.version import APP_VERSION, UPDATE_EXIT_CODE
 
@@ -43,8 +44,9 @@ def _host_terminal_loop(
     server: uvicorn.Server,
     base_dir: Path,
     state_box: dict[str, int],
+    manager=None,
 ) -> None:
-    """Listen ONLY on local host stdin so no network request can ever trigger updates."""
+    """Listen ONLY on local host stdin so no network request can ever trigger updates or PIN resets."""
     while not server.should_exit:
         try:
             raw = sys.stdin.readline()
@@ -53,17 +55,50 @@ def _host_terminal_loop(
         if raw == "":
             # EOF (non-interactive or closed stdin)
             break
-        cmd = raw.strip().lower()
+        cmd_raw = raw.strip()
+        cmd = cmd_raw.lower()
         if not cmd:
             continue
         if cmd == "help":
             print(
                 "\nHost terminal commands:\n"
+                "  pin [digits]   Set a new DM PIN (numbers only, max 6 digits)\n"
                 "  check          Check GitHub Releases for a newer version\n"
                 "  update         Download, verify SHA-256, backup DB, stage & restart\n"
                 "  update --force Re-verify & reinstall latest release even if same version\n"
                 "  quit           Stop the server cleanly\n"
             )
+            sys.stdout.flush()
+            continue
+        if cmd == "pin" or cmd.startswith("pin "):
+            if manager is None:
+                print("[ERROR] Campaign manager not available yet.")
+                sys.stdout.flush()
+                continue
+            if cmd.startswith("pin "):
+                pin_raw = cmd_raw[4:].strip()
+            else:
+                print("Enter new DM PIN (numbers only, max 6 digits, blank to cancel): ", end="", flush=True)
+                try:
+                    pin_raw = sys.stdin.readline()
+                except Exception:
+                    break
+                if pin_raw == "":
+                    break
+                pin_raw = pin_raw.strip()
+                if not pin_raw:
+                    print("[HOST] Cancelled.")
+                    sys.stdout.flush()
+                    continue
+            try:
+                new_pin = validate_dm_pin(pin_raw)
+            except ValueError as exc:
+                print(f"[ERROR] {exc}")
+                sys.stdout.flush()
+                continue
+            manager.state.setdefault("settings", {})["dm_pin"] = new_pin
+            manager.save()
+            print(f"[OK] DM PIN updated to {new_pin}. (Takes effect immediately for new DM logins.)")
             sys.stdout.flush()
             continue
         if cmd == "check":
@@ -101,7 +136,7 @@ def _host_terminal_loop(
                 print(f"[UPDATER] Update aborted: {res.get('error')}. Server stays running.\n")
             sys.stdout.flush()
             continue
-        print(f'[HOST] Unknown command {cmd!r}. Type "update", "check", "help", or "quit".')
+        print(f'[HOST] Unknown command {cmd!r}. Type "pin", "update", "check", "help", or "quit".')
         sys.stdout.flush()
 
 
@@ -114,7 +149,7 @@ def main() -> None:
     parser.add_argument(
         "--pin",
         default=os.environ.get("DND_DM_PIN", "1234"),
-        help="DM passcode for entering DM Mode (default: 1234)",
+        help="DM passcode for entering DM Mode (1-6 digits, numbers only; default: 1234)",
     )
     parser.add_argument(
         "--open",
@@ -128,7 +163,13 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    os.environ["DND_DM_PIN"] = str(args.pin)
+    try:
+        validated_pin = validate_dm_pin(args.pin)
+    except ValueError as exc:
+        print(f"[ERROR] Invalid --pin: {exc}")
+        sys.exit(2)
+
+    os.environ["DND_DM_PIN"] = validated_pin
     os.environ["DND_PORT"] = str(args.port)
 
     # Import after env vars are set
@@ -137,7 +178,7 @@ def main() -> None:
     all_ips = get_all_lan_ips()
     lan_ip = all_ips[0]
     alt_ips = [ip for ip in all_ips[1:] if ip != lan_ip]
-    active_pin = manager.state["settings"].get("dm_pin", args.pin)
+    active_pin = manager.state["settings"].get("dm_pin", validated_pin)
     base_dir = Path(__file__).resolve().parent
 
     print("\n" + "=" * 62)
@@ -151,6 +192,7 @@ def main() -> None:
     print(f"  DM Passcode (PIN):          {active_pin}")
     print("-" * 62)
     print("  Host Terminal Commands (local keyboard ONLY):")
+    print('    pin      Set a new DM PIN (numbers only, max 6 digits)')
     print('    update   Verify SHA-256 hash & install latest GitHub release')
     print('    check    Check GitHub Releases for a newer version')
     print('    quit     Stop server cleanly')
@@ -183,7 +225,7 @@ def main() -> None:
     if sys.stdin is not None and sys.stdin.isatty():
         threading.Thread(
             target=_host_terminal_loop,
-            args=(server, base_dir, state_box),
+            args=(server, base_dir, state_box, manager),
             daemon=True,
         ).start()
 

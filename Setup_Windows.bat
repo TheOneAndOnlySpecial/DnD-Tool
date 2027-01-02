@@ -23,6 +23,7 @@ echo   1. Install Python 3.12 if it is not installed on this PC
 echo   2. Create a local .venv folder inside this project
 echo   3. Install all required Python libraries from requirements.txt
 echo   4. Verify everything is ready to host over local Wi-Fi
+echo   5. Optionally set your numeric DM PIN (max 6 digits)
 echo.
 
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0setup_windows.ps1" %*
@@ -30,6 +31,9 @@ set "EXIT_CODE=%ERRORLEVEL%"
 
 if not "%EXIT_CODE%"=="0" goto :failed
 if /I "%~1"=="--no-launch" exit /b 0
+
+echo.
+"%~dp0.venv\Scripts\python.exe" -m server.pin_cli --interactive
 
 echo.
 set "RUN_NOW="
