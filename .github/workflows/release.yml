@@ -28,9 +28,16 @@ jobs:
           fi
 
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ steps.meta.outputs.tag }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          rm -rf src
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+            clone --depth 1 --branch "$TAG" "https://github.com/${REPO}.git" src
 
       - name: Package clean release ZIP & SHA256SUMS.txt
         env:
@@ -54,7 +61,7 @@ jobs:
             --exclude='*.pyc' \
             --exclude='tests' \
             --exclude='dist' \
-            ./ "$STAGE_DIR/"
+            src/ "$STAGE_DIR/"
 
           mkdir -p "$STAGE_DIR/data/maps"
           : > "$STAGE_DIR/data/maps/.gitkeep"
@@ -67,14 +74,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           ZIP_PATH="dist/DnD-Tool-${TAG}.zip"
           SUMS_PATH="dist/SHA256SUMS.txt"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ZIP_PATH" "$SUMS_PATH" --clobber
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP_PATH" "$SUMS_PATH" -R "$REPO" --clobber
           else
             gh release create "$TAG" "$ZIP_PATH" "$SUMS_PATH" \
+              -R "$REPO" \
               --title "$TAG" \
               --generate-notes
           fi
