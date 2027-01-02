@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" width="1600" height="1000">
+  <defs>
+    <radialGradient id="caveFloor" cx="50%" cy="50%" r="62%">
+      <stop offset="0%" stop-color="#47444c"/>
+      <stop offset="55%" stop-color="#2f2c33"/>
+      <stop offset="100%" stop-color="#17151a"/>
+    </radialGradient>
+    <radialGradient id="poolGrad" cx="45%" cy="45%" r="55%">
+      <stop offset="0%" stop-color="#2b6e80"/>
+      <stop offset="65%" stop-color="#163e4d"/>
+      <stop offset="100%" stop-color="#0d232c"/>
+    </radialGradient>
+    <radialGradient id="crystalGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#67e8f9" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#67e8f9" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="softShadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#000" flood-opacity="0.65"/>
+    </filter>
+  </defs>
+  <!-- Solid cave outer rock -->
+  <rect width="1600" height="1000" fill="#110f14"/>
+  <!-- Outer rocky strata texture -->
+  <g fill="#19161d" opacity="0.8">
+    <ellipse cx="180" cy="140" rx="220" ry="130"/>
+    <ellipse cx="1440" cy="180" rx="240" ry="160"/>
+    <ellipse cx="160" cy="860" rx="250" ry="140"/>
+    <ellipse cx="1480" cy="880" rx="260" ry="150"/>
+  </g>
+  <!-- Main cavern floor -->
+  <path d="M120,260 C160,120 340,70 520,100 C690,60 940,55 1120,105 C1320,85 1470,170 1500,320 C1535,480 1515,690 1420,820 C1300,930 1070,940 860,910 C670,945 430,930 270,860 C120,790 65,610 95,430 Z" fill="url(#caveFloor)" stroke="#09080b" stroke-width="18"/>
+  <!-- Secondary rock ledge -->
+  <path d="M210,300 C250,180 410,145 560,170 C740,120 960,125 1110,175 C1270,160 1390,235 1415,365 C1440,505 1420,665 1345,765 C1240,850 1030,855 860,835 C680,860 470,845 335,790 C205,725 160,565 185,420 Z" fill="#3a363f" opacity="0.45"/>
+  <!-- Underground cavern pool -->
+  <path d="M1010,270 C1090,235 1230,260 1280,340 C1325,415 1310,515 1230,555 C1140,595 1020,565 985,485 C955,415 955,300 1010,270 Z" fill="url(#poolGrad)" stroke="#232028" stroke-width="10"/>
+  <path d="M1045,335 C1105,310 1190,325 1225,375" fill="none" stroke="#67e8f9" stroke-opacity="0.24" stroke-width="3" stroke-linecap="round"/>
+  <path d="M1030,440 C1090,465 1175,470 1235,435" fill="none" stroke="#67e8f9" stroke-opacity="0.18" stroke-width="2.5" stroke-linecap="round"/>
+  <!-- Scattered cracks and pebbles -->
+  <g stroke="#201d24" stroke-width="2.5" fill="none" opacity="0.7">
+    <path d="M360,310 L420,345 L465,330 M420,345 L410,395"/>
+    <path d="M680,540 L735,515 L790,555 M735,515 L725,465"/>
+    <path d="M490,710 L560,680 L615,720"/>
+    <path d="M840,240 L905,275 L895,330"/>
+  </g>
+  <!-- Stalagmite / boulder cover -->
+  <g filter="url(#softShadow)">
+    <polygon points="390,430 435,385 485,410 475,468 415,482" fill="#29262e" stroke="#18161b" stroke-width="4"/>
+    <polygon points="415,405 445,392 465,420 432,445" fill="#4f4b57" opacity="0.75"/>
+    <polygon points="695,310 745,270 795,305 775,360 715,355" fill="#27242b" stroke="#17151a" stroke-width="4"/>
+    <polygon points="718,295 752,282 770,318 730,330" fill="#524d5a" opacity="0.7"/>
+    <polygon points="780,685 845,650 895,690 870,750 795,745" fill="#29262e" stroke="#18161b" stroke-width="4"/>
+    <polygon points="810,672 850,664 868,702 820,716" fill="#504c59" opacity="0.7"/>
+    <polygon points="290,645 340,615 375,655 350,695 295,685" fill="#252229" stroke="#161419" stroke-width="4"/>
+    <polygon points="1180,695 1230,665 1275,705 1245,755 1190,745" fill="#252229" stroke="#161419" stroke-width="4"/>
+  </g>
+  <!-- Subtle glowing cave crystals -->
+  <circle cx="1145" cy="240" r="85" fill="url(#crystalGlow)"/>
+  <circle cx="290" cy="270" r="70" fill="url(#crystalGlow)"/>
+  <g stroke="#cffafe" stroke-width="1.5">
+    <polygon points="1135,245 1148,208 1162,248 1146,258" fill="#22d3ee" opacity="0.9"/>
+    <polygon points="1158,250 1176,225 1178,256" fill="#06b6d4" opacity="0.85"/>
+    <polygon points="282,272 292,240 306,274 294,284" fill="#22d3ee" opacity="0.88"/>
+    <polygon points="266,278 278,256 286,282" fill="#0891b2" opacity="0.82"/>
+  </g>
+  <!-- Subtle entrance tunnels -->
+  <path d="M0,445 L110,435 L105,575 L0,585 Z" fill="#2a272f"/>
+  <path d="M1480,455 L1600,445 L1600,595 L1475,585 Z" fill="#2a272f"/>
+  <g fill="#5b5663" opacity="0.45">
+    <circle cx="540" cy="495" r="7"/><circle cx="562" cy="512" r="5"/><circle cx="620" cy="230" r="6"/>
+    <circle cx="910" cy="560" r="8"/><circle cx="655" cy="770" r="6"/><circle cx="1310" cy="610" r="7"/>
+  </g>
+</svg>

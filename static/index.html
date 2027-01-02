@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#0b0c0f" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="description" content="Locally hosted LAN D&D tabletop with map builder, room builder, PDF character import, Bag of Holding drag-and-drop, touch controls, and frosted-glass dark/light themes." />
+  <title>Tabletop LAN — Local D&amp;D Map &amp; Campaign Studio</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpolygon points='32,4 58,19 58,45 32,60 6,45 6,19' fill='%2318191d' stroke='%23f4f5f7' stroke-width='4'/%3E%3Ctext x='32' y='40' text-anchor='middle' fill='%23f4f5f7' font-family='sans-serif' font-size='22'%3E20%3C/text%3E%3C/svg%3E" />
+  <script src="/static/js/theme-init.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400&family=Plus+Jakarta+Sans:wght@400&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/styles.css" />
+</head>
+<body>
+
+  <!-- =========================================================
+       LOBBY / JOIN SCREEN
+       ========================================================= -->
+  <section id="lobby-view">
+    <div class="lobby-theme-corner">
+      <button id="btn-lobby-theme" class="btn btn-sm btn-pill" type="button">Light Mode</button>
+    </div>
+
+    <div class="lobby-header">
+      <h1 id="lobby-campaign-title">Tabletop Campaign</h1>
+      <p>Locally hosted on the DM's laptop over Wi-Fi. No installs, no downloads — open and play.</p>
+      <div class="lobby-lan-bar">
+        <span>Wi-Fi URL:</span>
+        <strong id="lobby-join-url" class="mono">http://localhost:8000</strong>
+        <button id="btn-copy-lobby-url" class="btn btn-xs btn-pill" type="button">Copy</button>
+        <button id="btn-wifi-help" class="btn btn-ghost btn-xs btn-pill" type="button">Can't Connect?</button>
+        <span id="lobby-seats-count" class="badge">0 / 10 Players</span>
+      </div>
+    </div>
+
+    <!-- 1-Click Test / Demo Data & Quick PDF Import Strip -->
+    <div class="lobby-demo-banner">
+      <div>
+        <strong>Quick Start &amp; Character PDF Import</strong>
+        <div style="font-size:12.5px; color:var(--text-secondary);">
+          Load 4 demo heroes, enemies, chests &amp; Bag of Holding — or import a D&amp;D 5e PDF character sheet directly.
+        </div>
+      </div>
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <label class="btn btn-sm" style="cursor:pointer;">
+          Import Character PDF
+          <input id="lobby-import-pdf-input" type="file" accept=".pdf" class="hidden" />
+        </label>
+        <button id="btn-lobby-fill-demo" class="btn btn-primary btn-sm" type="button">Fill with Default Test Data</button>
+      </div>
+    </div>
+
+    <div class="lobby-grid">
+      <!-- Player Join Card -->
+      <div class="lobby-card">
+        <h2>Join as a Player</h2>
+        <p class="card-sub">Pick an existing seat or create a new character (up to 10 players).</p>
+
+        <div id="lobby-seat-section" class="hidden">
+          <label class="field-label">Existing Party Seats</label>
+          <div id="lobby-seat-list" class="seat-list"></div>
+          <div class="lobby-divider">or create a new player seat</div>
+        </div>
+
+        <form id="player-join-form" class="form-stack">
+          <div class="form-row">
+            <div>
+              <label class="field-label" for="join-player-name">Your Name</label>
+              <input id="join-player-name" class="input" style="width:100%" placeholder="e.g. Alex" required />
+            </div>
+            <div>
+              <label class="field-label" for="join-char-name">Character Name</label>
+              <input id="join-char-name" class="input" style="width:100%" placeholder="e.g. Lyra" />
+            </div>
+          </div>
+
+          <div>
+            <label class="field-label" for="join-saved-char">Load Saved / PDF-Imported Character</label>
+            <select id="join-saved-char" class="select" style="width:100%">
+              <option value="">Start with a fresh character sheet</option>
+            </select>
+          </div>
+
+          <button id="btn-join-player" class="btn btn-primary" type="submit" style="width:100%; padding:10px;">
+            Join Table as Player
+          </button>
+        </form>
+      </div>
+
+      <!-- DM Host Card -->
+      <div class="lobby-card">
+        <h2>Dungeon Master</h2>
+        <p class="card-sub">Enter the DM PIN shown in your terminal to manage maps, rooms, enemies, loot, and player permissions.</p>
+
+        <form id="dm-login-form" class="form-stack">
+          <div>
+            <label class="field-label" for="dm-pin-input">DM Passcode (PIN)</label>
+            <input id="dm-pin-input" class="input mono" type="password" maxlength="6" inputmode="numeric" pattern="[0-9]{1,6}" style="width:100%; font-size:17px; letter-spacing:0.15em;" placeholder="1234" required />
+          </div>
+          <button id="btn-join-dm" class="btn btn-primary" type="submit" style="width:100%; padding:10px;">
+            Enter DM View
+          </button>
+        </form>
+
+        <div style="margin-top:16px; padding-top:12px; border-top:1px solid var(--border); color:var(--text-secondary); font-size:12px;">
+          <strong style="color:var(--text-primary);">Mouse, Touch &amp; Drag-and-Drop:</strong>
+          <ul style="margin:6px 0 0 16px; padding:0; display:flex; flex-direction:column; gap:3px;">
+            <li><strong>Left-Click / Tap</strong>: Move tokens, tap your hero to edit stats, double-click / double-tap to ping or enter rooms.</li>
+            <li><strong>Right-Click / Hold</strong>: Quick context menu on tokens, chests, room zones, or map.</li>
+            <li><strong>Touch / Tablet</strong>: Pinch with 2 fingers to zoom &amp; pan, swipe right to close side panels.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- =========================================================
+       MAIN EDGE-TO-EDGE WORKSPACE SHELL
+       ========================================================= -->
+  <div id="app-view" class="hidden">
+    <!-- Docked Edge-to-Edge Side Toolbar (Primary Utility Bar) -->
+    <aside id="side-toolbar" class="side-toolbar" aria-label="Workspace toolbar">
+      <!-- Top Brand / Expand Toggle -->
+      <div class="toolbar-top">
+        <button id="btn-toggle-rail" class="rail-btn" data-tooltip="Expand Toolbar" data-help="Expand or collapse the Side Toolbar to show or hide button labels." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
+          <span class="rail-label" id="rail-identity-label">Toolbar</span>
+        </button>
+      </div>
+
+      <!-- Primary Scrollable Toolbar Items -->
+      <nav class="toolbar-nav">
+        <button class="rail-btn active" data-panel="none" data-tooltip="Battle Map" data-help="Close the side inspector panel and view the full-screen battle map." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>
+          <span class="rail-label">Battle Map</span>
+        </button>
+
+        <div class="rail-divider"></div>
+
+        <button class="rail-btn" data-panel="sheet" data-pin-id="sheet" data-pin-label="Character" data-tooltip="Character Sheet" data-help="Open your editable D&D 5e character sheet: HP, Bonus HP, AC, abilities, skills, attacks, conditions, and saved characters." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+          <span class="rail-label">Character</span>
+        </button>
+        <button class="rail-btn" data-panel="spells" data-pin-id="spells" data-pin-label="Spells" data-tooltip="Spells &amp; Slots" data-help="Track Spell Slots (Levels 1–9), manage known spells, and autofill spells from the built-in 5e SRD spellbook." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M12 2l2.4 7.4L22 12l-7.6 2.6L12 22l-2.4-7.4L2 12l7.6-2.6z"/></svg>
+          <span class="rail-label">Spells</span>
+        </button>
+        <button class="rail-btn" data-panel="inventory" data-pin-id="inventory" data-pin-label="Bag of Holding" data-tooltip="Bag of Holding" data-help="Open the shared party Bag of Holding with weight tracking. Drag and drop items between Personal Inventory and the Bag." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
+          <span class="rail-label">Bag of Holding</span>
+        </button>
+        <button class="rail-btn" data-panel="personal-inv" data-pin-id="personal-inv" data-pin-label="Personal Inv" data-tooltip="Personal Inventory" data-help="View and organize your personal backpack items and drag items into the Bag of Holding." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M8 7V5a4 4 0 0 1 8 0v2"/></svg>
+          <span class="rail-label">Personal Inv</span>
+        </button>
+        <button class="rail-btn" data-panel="messages" data-pin-id="messages" data-pin-label="Messages" data-tooltip="DM Secret Messages" data-help="Private 1-on-1 whispers and secret group channels initiated by the Dungeon Master." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span class="rail-label">Messages</span>
+          <span id="rail-msg-badge" class="rail-badge rail-badge-grad hidden">0</span>
+        </button>
+        <button class="rail-btn" data-panel="dice" data-pin-id="dice" data-pin-label="Dice & Rolls" data-tooltip="Dice &amp; Physical Rolls" data-help="Roll digital dice (d4–d100, Advantage/Disadvantage) or enter manual physical dice totals to share with the table." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/><line x1="12" y1="22" x2="12" y2="12"/><line x1="22" y1="8.5" x2="12" y2="12"/><line x1="2" y1="8.5" x2="12" y2="12"/></svg>
+          <span class="rail-label">Dice &amp; Rolls</span>
+        </button>
+        <button class="rail-btn" data-panel="journal" data-pin-id="journal" data-pin-label="Codex & Lore" data-tooltip="Handouts &amp; Party Codex" data-help="View revealed handouts, NPCs, quests, clues, and shared party notes (DM can push full-screen Scene Spotlights to players &amp; Pop-Out TV)." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="14" y2="17"/></svg>
+          <span class="rail-label">Codex &amp; Lore</span>
+        </button>
+        <button class="rail-btn" data-panel="merchant" data-pin-id="merchant" data-pin-label="Merchant" data-tooltip="Merchant / Shop" data-help="Browse open town shops to buy or sell gear (DM can manage multiple shops, create typed custom items, and split party gold)." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M3 9l1-5h16l1 5"/><path d="M3 9a3 3 0 0 0 6 0 3 3 0 0 0 6 0 3 3 0 0 0 6 0"/><path d="M5 12v8a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-8"/></svg>
+          <span class="rail-label">Merchant</span>
+          <span id="rail-shop-badge" class="rail-badge rail-badge-grad hidden">OPEN</span>
+        </button>
+        <button id="rail-btn-encounter-builder" class="rail-btn hidden" data-panel="encounter-builder" data-pin-id="encounter-builder" data-pin-label="Encounter Builder" data-tooltip="Encounter Builder" data-help="Build location-only encounter rooms with premade battle backgrounds, place monsters &amp; party tokens (your hero is Green), and request the DM to load them." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+          <span class="rail-label">Encounter Builder</span>
+        </button>
+        <button id="rail-btn-notepad" class="rail-btn" data-panel="notepad" data-pin-id="notepad" data-pin-label="Notes" data-tooltip="Notes &amp; Scratchpad" data-help="Open the Shared Party Notepad (editable by everyone at the table) and, for the DM, a private Scratchpad." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+          <span class="rail-label">Notes</span>
+        </button>
+
+        <!-- DM-Only Creation & Control Suite -->
+        <div class="rail-divider" id="rail-dm-divider"></div>
+
+        <div id="rail-dm-section" class="toolbar-group">
+          <button class="rail-btn" data-panel="roll-calls" data-pin-id="roll-calls" data-pin-label="Roll Calls" data-tooltip="Group Roll Calls &amp; Blind Rolls" data-help="Prompt all or selected players for saving throws, skill checks, or secret blind rolls with live Pass/Fail tracking and 1-click damage/condition apply." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+            <span class="rail-label">Roll Calls</span>
+            <span id="rail-rollcall-badge" class="rail-badge rail-badge-grad hidden">0</span>
+          </button>
+          <button class="rail-btn" data-panel="upgrades" data-pin-id="upgrades" data-pin-label="Upgrades" data-tooltip="Presaved Upgrades &amp; Push" data-help="Presave player stat upgrades and reward drops, then push them to players (overwrites chosen stats while safely adding items)." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M12 19V5"/><polyline points="5 12 12 5 19 12"/><line x1="5" y1="21" x2="19" y2="21"/></svg>
+            <span class="rail-label">Upgrades</span>
+          </button>
+          <button class="rail-btn" data-panel="enemies" data-pin-id="enemies" data-pin-label="Enemy Tracker" data-tooltip="Enemy Tracker &amp; Bestiary" data-help="Track live enemy HP, AC, stats, conditions &amp; attacks on the map, or autofill monsters from the built-in 5e SRD Bestiary." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M12 2c-4 0-7 3-7 7 0 2.8 1.5 5 3.5 6.2V19a1 1 0 0 0 1 1h5a1 1 0 0 0 1-1v-3.8C17.5 14 19 11.8 19 9c0-4-3-7-7-7z"/><circle cx="9.5" cy="9.5" r="1"/><circle cx="14.5" cy="9.5" r="1"/></svg>
+            <span class="rail-label">Enemy Tracker</span>
+          </button>
+          <button class="rail-btn" data-panel="map-builder" data-pin-id="map-builder" data-pin-label="Map Studio" data-tooltip="Map Studio" data-help="Complete Map Studio: Load Map, Make Big Map, Resize Map, Make/Crop Rooms from Big Map, Link Interaction Boxes, Doors &amp; Hidden Doors, and place Room Decorations." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+            <span class="rail-label">Map Studio</span>
+          </button>
+          <button class="rail-btn" data-panel="room-builder" data-pin-id="room-builder" data-pin-label="Saved Presets" data-tooltip="Saved Room Presets" data-help="Save &amp; reload reusable encounter room snapshots with pre-placed monsters and loot chests." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+            <span class="rail-label">Saved Presets</span>
+          </button>
+          <button class="rail-btn" data-panel="items" data-pin-id="items" data-pin-label="Items" data-tooltip="Item Maker &amp; Library" data-help="Create reusable custom magic items, potions, and loot, and send them to the Bag of Holding or any player." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+            <span class="rail-label">Items</span>
+          </button>
+          <button class="rail-btn" data-panel="dictionary" data-pin-id="dictionary" data-pin-label="DnD Dictionary" data-tooltip="DnD Dictionary" data-help="Open the offline 5e SRD Dictionary: full enemy stat cards (HP, AC, attacks), spells, conditions, combat rules, equipment, magic items, and classes." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="9" y1="7" x2="16" y2="7"/><line x1="9" y1="11" x2="15" y2="11"/></svg>
+            <span class="rail-label">DnD Dictionary</span>
+          </button>
+          <button class="rail-btn" data-panel="players" data-pin-id="players" data-pin-label="Players" data-tooltip="Player Management" data-help="Approve player exception requests, lock sheets, delegate extra tokens, and manage seated players." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            <span class="rail-label">Players</span>
+            <span id="rail-approval-badge" class="rail-badge hidden">0</span>
+          </button>
+        </div>
+
+        <!-- DM Live Table Tools & Pop-Out -->
+        <div class="rail-divider" id="rail-dm-toggles-divider"></div>
+
+        <div id="rail-dm-toggles" class="toolbar-group">
+          <button id="btn-top-fog" class="rail-btn hidden" data-panel="fog" data-pin-id="fog" data-pin-label="Fog of War" data-tooltip="Fog of War &amp; Overlays" data-help="Open the Fog of War Studio to toggle Fog on/off, use Brush, Box, Polygon &amp; Circle tools, adjust noise texture, and manage Room Markers &amp; Annotations." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M3 15h18M5 11h14M7 19h10M4 7h12"/></svg>
+            <span class="rail-label">Fog of War</span>
+            <span id="rail-fog-status-badge" class="rail-badge hidden">ON</span>
+          </button>
+          <button id="btn-top-init" class="rail-btn btn-toggle hidden" data-pin-id="init" data-pin-label="Initiative" data-tooltip="Toggle Initiative Tracker" data-help="Show or hide the Initiative Turn Tracker bar at the top of the map for everyone." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><polyline points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            <span class="rail-label">Initiative</span>
+          </button>
+          <button id="btn-rail-master-control" class="rail-btn btn-toggle hidden" data-pin-id="master-control" data-pin-label="Master Control" data-tooltip="Master Control (Mirror DM Screen)" data-help="Lock everyone out of their controls and make all player screens mirror your exact view (with Player Fog of War)." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+            <span class="rail-label">Master Control</span>
+            <span id="rail-master-badge" class="rail-badge hidden">ON</span>
+          </button>
+          <button id="btn-rail-pointer-mode" class="rail-btn btn-toggle hidden" data-pin-id="pointer-mode" data-pin-label="Pointer Mode" data-tooltip="Pointer Mode (Players Point Only)" data-help="Lock down player interfaces to map-only view where players can only point with their live cursor on the map, while keeping all DM panels fully unlocked." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M4 4l7 17 2.5-6.5L20 12 4 4z"/></svg>
+            <span class="rail-label">Pointer Mode</span>
+            <span id="rail-pointer-badge" class="rail-badge hidden">ON</span>
+          </button>
+          <button id="btn-popout-map" class="rail-btn hidden" data-pin-id="popout-map" data-pin-label="Pop Out Map" data-tooltip="Pop Out Map (2nd Screen)" data-help="Open a clean movable popup battle map window to drag onto a second monitor or table TV, with a Player View / DM View toggle." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+            <span class="rail-label">Pop Out Map</span>
+          </button>
+          <button id="btn-preview-player" class="rail-btn hidden" data-pin-id="preview-player" data-pin-label="Player Preview" data-tooltip="Preview Player View" data-help="Temporarily view the table exactly as a player sees it (hidden enemies, unopened rooms, and locks active)." type="button">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            <span class="rail-label">Player Preview</span>
+          </button>
+        </div>
+      </nav>
+
+      <!-- Pinned Toolbar Utility Footer (up to 4 pinned items + Settings = 5 max) -->
+      <div class="toolbar-footer">
+        <div id="toolbar-pinned-slot" class="toolbar-pinned-slot" aria-label="Pinned toolbar shortcuts"></div>
+        <button id="rail-btn-settings" class="rail-btn" data-panel="settings" data-tooltip="Settings &amp; Controls" data-help="Open Controls, Dark/Light Mode, Low Detail Mode, Pinned Toolbar Shortcuts, Leave Table, and (for DM) Campaign Settings &amp; Backups." type="button">
+          <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span class="rail-label">Settings</span>
+        </button>
+      </div>
+    </aside>
+    <div id="rail-hover-tip" class="rail-hover-tip hidden" role="tooltip"></div>
+    <div id="name-hover-bubble" class="name-hover-bubble hidden" role="tooltip" aria-hidden="true"></div>
+
+    <!-- Full-Bleed Main Area (Zero outer padding/borders) -->
+    <div class="workspace-main">
+      <!-- Slim Status Strip (DM only; hidden in Player view for 100% edge-to-edge full-screen space) -->
+      <header id="dm-status-bar" class="topbar">
+        <div class="topbar-left">
+          <span class="brand-title" id="top-campaign-name">Tabletop Campaign</span>
+          <span id="top-role-badge" class="badge badge-accent">DM</span>
+          <span id="top-map-name" class="topbar-meta"></span>
+        </div>
+        <div class="topbar-right">
+          <button id="btn-top-undo" class="btn btn-xs" type="button" disabled title="Undo (Ctrl+Z)" data-help="Undo the last DM map or token edit (Ctrl+Z).">↩ Undo</button>
+          <button id="btn-top-redo" class="btn btn-xs" type="button" disabled title="Redo (Ctrl+Y)" data-help="Redo the last undone DM edit (Ctrl+Y).">↪ Redo</button>
+          <button id="btn-top-cmd-palette" class="btn btn-xs" type="button" title="Quick Search (Ctrl+K)" data-help="Open the Quick Search / Command Palette (Ctrl+K) to jump to rooms, spawn monsters, or run actions.">⌕ Ctrl+K</button>
+          <button id="btn-top-close-combat" class="btn btn-xs btn-danger-ghost hidden" type="button" data-help="Close the active Encounter Builder combat room, remove temporary monsters, and return everyone to the previous campaign map.">
+            Close Combat
+          </button>
+          <button id="btn-top-pointer-mode" class="btn btn-xs btn-toggle" type="button" data-help="Lock player interfaces to map-only view so players can only point with their live cursor on the map (DM panels stay 100% unlocked).">
+            Pointer Mode: Off
+          </button>
+          <button id="btn-top-master-control" class="btn btn-xs btn-toggle" type="button" data-help="Lock everyone out of their controls and make all players mirror your exact DM screen view (still with Player Fog of War).">
+            Master Control: Off
+          </button>
+          <div id="top-popout-group" style="display:flex; align-items:center; gap:4px;">
+            <select id="top-popout-view-mode" class="select select-sm" style="padding:2px 6px; font-size:11.5px;" data-help="Choose whether the Pop-Out Battle Map window shows the Player View (opaque fog, hidden enemies stripped) or DM View.">
+              <option value="player">Pop-Out: Player View</option>
+              <option value="dm">Pop-Out: DM View</option>
+            </select>
+            <button id="btn-top-popout" class="btn btn-xs" type="button" data-help="Launch the Battle Map in a movable popup window you can drag onto a second monitor or table TV.">Pop Out Map</button>
+          </div>
+          <span id="top-online-count" class="topbar-meta"></span>
+          <button id="btn-top-approvals" class="btn btn-xs hidden" type="button" data-help="Open Player Management to approve or deny pending player exception requests.">
+            Approvals <span id="top-approval-count" class="badge badge-warning">0</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Always-On DM Passive Stats Cheat-Sheet Bar -->
+      <div id="dm-passive-bar" class="dm-passive-bar hidden"></div>
+
+      <!-- Full-Bleed Map Workspace Stage -->
+      <main class="workspace-stage">
+        <div id="map-viewport" class="map-viewport">
+          <canvas id="map-canvas"></canvas>
+
+          <div id="map-hidden-overlay" class="map-hidden-overlay hidden">
+            <div class="map-hidden-card">
+              <h2 style="margin-bottom:8px;">Scene Hidden by Dungeon Master</h2>
+              <p style="color:var(--text-secondary); margin:0;">
+                You can still open your Character Sheet, Spells, Inventory, Messages, or Dice from the toolbar while the DM prepares the next room.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Non-Squishing Floating Stage Banners Overlay (DM Master Control, Pointer Mode, Preview, Approvals) -->
+        <div id="stage-banners-overlay" class="stage-banners-overlay">
+          <!-- DM Master Control Lockout Banner (shown to Players when DM mirrors screen) -->
+          <div id="master-control-banner" class="master-control-banner hidden">
+            <span>DM Master Control Active — Your screen is mirroring the Dungeon Master's view (controls locked)</span>
+          </div>
+
+          <!-- DM Pointer Mode Banner (shown to Players when locked to Map-Only Pointer Mode) -->
+          <div id="pointer-mode-banner" class="pointer-mode-banner hidden">
+            <span id="pointer-mode-banner-text">Pointer Mode Active — Move or tap the map to point with your cursor (all other player controls locked by DM)</span>
+            <button id="btn-eb-pointer-breakout" class="btn btn-xs btn-primary hidden" type="button">Build Encounter</button>
+          </div>
+
+          <!-- DM Preview Banner -->
+          <div id="preview-banner" class="preview-banner hidden">
+            <div>
+              Player Preview — Viewing as <span id="preview-player-name">Player</span> (unopened rooms, secret threads, and locks active).
+            </div>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <select id="preview-player-select" class="select select-sm"></select>
+              <button id="btn-exit-preview" class="btn btn-primary btn-xs" data-help="Return immediately to your full Dungeon Master view." type="button">Exit Preview</button>
+            </div>
+          </div>
+
+          <!-- DM Live Approval Request Bar -->
+          <div id="dm-approval-bar" class="approval-bar hidden"></div>
+
+          <!-- DM Read-Only Update Notice Banner (host must type 'update' in terminal) -->
+          <div id="dm-update-banner" class="dm-update-banner hidden" role="status" aria-live="polite"></div>
+        </div>
+
+        <!-- Player Floating Group Roll Call Banner -->
+        <div id="player-roll-prompt-banner" class="player-roll-banner hidden"></div>
+
+        <!-- Scene & Handout Spotlight Overlay (Players & Pop-Out TV) -->
+        <div id="spotlight-overlay" class="spotlight-overlay hidden" role="region" aria-label="Scene spotlight"></div>
+
+        <!-- Turn Alert / On Deck Banner -->
+        <div id="turn-alert-banner" class="turn-alert-banner hidden" role="status" aria-live="polite"></div>
+
+        <!-- Edge-Docked Initiative Bar -->
+        <div id="initiative-bar" class="floating-init-bar hidden"></div>
+
+        <!-- Pop-Out Keep-Awake Silent Video (activated only in pop-out window to assert OS video-playing wake lock) -->
+        <video id="popout-keepawake-video" class="popout-keepawake-video hidden" muted playsinline loop aria-hidden="true" tabindex="-1"></video>
+
+        <!-- Pop-Out Second-Screen Minimal HUD (Only visible inside Pop-Out Map window) -->
+        <div id="popout-hud" class="popout-hud hidden">
+          <span class="badge" id="popout-mode-badge">Player View</span>
+          <span class="badge" id="popout-perf-badge" title="Pop-Out Display capped at 1080p &amp; 30 FPS for maximum efficiency">1080p · 30fps</span>
+          <span class="badge popout-awake-badge" id="popout-awake-badge" role="button" tabindex="0" title="Keeps this display awake like an active video player so the screen does not dim or sleep.">Screen Awake</span>
+          <button id="popout-view-player" class="btn btn-xs btn-pill btn-toggle active" type="button" data-help="Reflect the Player View (opaque textured fog, hidden enemies &amp; notes concealed).">Player View</button>
+          <button id="popout-view-dm" class="btn btn-xs btn-pill btn-toggle" type="button" data-help="Reflect the DM View (semi-transparent fog, hidden enemies &amp; room outlines visible).">DM View</button>
+          <button id="popout-btn-fit" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Fit the map neatly to this screen.">Fit</button>
+          <button id="popout-btn-fullscreen" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Toggle fullscreen on this monitor or table TV.">Fullscreen</button>
+        </div>
+
+        <!-- Floating Big Map / Room Breadcrumb & Zoom-Out HUD -->
+        <div id="map-nav-breadcrumb" class="floating-nav-breadcrumb hidden"></div>
+
+        <!-- Floating Fog / Zone Draw / Portal Draw Bar -->
+        <div id="fog-subbar" class="floating-fog-bar hidden"></div>
+
+        <!-- Floating AoE Template Subbar -->
+        <div id="aoe-subbar" class="aoe-subbar hidden" role="toolbar" aria-label="Spell AoE template tools">
+          <button type="button" class="btn btn-xs btn-toggle" data-aoe-shape="circle">Circle</button>
+          <button type="button" class="btn btn-xs btn-toggle" data-aoe-shape="cone">Cone</button>
+          <button type="button" class="btn btn-xs btn-toggle" data-aoe-shape="cube">Cube</button>
+          <button type="button" class="btn btn-xs btn-toggle" data-aoe-shape="line">Line</button>
+          <select id="aoe-preset-ft" class="select select-sm" data-no-sticky="1" aria-label="AoE size in feet" style="padding:2px 6px; font-size:11.5px;">
+            <option value="0">Drag size</option>
+            <option value="10">10 ft</option>
+            <option value="15">15 ft</option>
+            <option value="20" selected>20 ft</option>
+            <option value="30">30 ft</option>
+            <option value="40">40 ft</option>
+            <option value="60">60 ft</option>
+          </select>
+          <input id="aoe-color-input" type="color" value="#f59e0b" title="AoE Color" aria-label="AoE template color" class="aoe-color-picker" />
+          <button type="button" id="btn-aoe-clear-all" class="btn btn-xs btn-danger-ghost">Remove All</button>
+          <button type="button" id="btn-aoe-done" class="btn btn-xs">Done</button>
+        </div>
+
+        <!-- Bookmarks Popover (DM) -->
+        <div id="map-bookmarks-popover" class="map-tool-popover hidden" role="dialog" aria-label="Camera Bookmarks"></div>
+
+        <!-- Zoom Sensitivity Popover -->
+        <div id="map-zoom-sens-popover" class="map-tool-popover hidden" role="dialog" aria-label="Zoom Sensitivity">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
+            <strong style="font-size:12px;">Zoom Sensitivity</strong>
+            <span id="pop-zoom-sens-val" class="mono" style="font-size:11.5px; color:var(--text-secondary);">1.00×</span>
+          </div>
+          <input id="pop-zoom-sens-slider" type="range" min="0.25" max="2.5" step="0.05" value="1" style="width:180px;" aria-label="Zoom sensitivity multiplier" />
+          <div style="font-size:10.5px; color:var(--text-muted); margin-top:4px;">Applies to mouse wheel, trackpad &amp; pinch zoom (saved locally).</div>
+        </div>
+
+        <!-- Compact Edge Zoom & Map Quick-Tool Pill -->
+        <div class="floating-zoom-bar">
+          <button id="btn-map-zoom-out" class="btn btn-ghost btn-xs btn-pill" type="button" aria-label="Zoom out" data-help="Zoom out on the battle map (scroll all the way out inside a Room to return to the Whole Map).">−</button>
+          <button id="btn-map-fit" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Center and fit the entire battle map neatly inside your screen (F).">Fit</button>
+          <button id="btn-map-zoom-in" class="btn btn-ghost btn-xs btn-pill" type="button" aria-label="Zoom in" data-help="Zoom in closer on the battle map (or scroll mouse wheel up).">+</button>
+          <span class="zoom-bar-sep"></span>
+          <button id="btn-map-focus-party" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Center the camera on all party tokens (P).">Party</button>
+          <button id="btn-map-bookmarks" class="btn btn-ghost btn-xs btn-pill hidden" type="button" aria-label="Camera Bookmarks" data-help="Save &amp; jump to camera bookmarks on this map (Alt+1..5).">★</button>
+          <button id="btn-map-ruler" class="btn btn-ghost btn-xs btn-pill btn-toggle" type="button" data-help="Toggle Distance Ruler to measure feet across the map (R).">Ruler</button>
+          <button id="btn-map-aoe" class="btn btn-ghost btn-xs btn-pill btn-toggle" type="button" data-help="Place Spell AoE Templates (Circle, Cone, Cube, Line) on the map.">AoE</button>
+          <button id="btn-map-selectbox" class="btn btn-ghost btn-xs btn-pill btn-toggle" type="button" data-help="Drag a marquee box to multi-select and group-move tokens (or Shift+Click tokens).">Box</button>
+          <button id="btn-map-lock-props" class="btn btn-ghost btn-xs btn-pill btn-toggle hidden" type="button" data-help="Lock decorations, chests &amp; markers so clicks pass through to tokens underneath (L).">Lock</button>
+          <button id="btn-map-zoom-sens" class="btn btn-ghost btn-xs btn-pill" type="button" data-help="Adjust wheel, trackpad &amp; pinch zoom sensitivity.">Sens</button>
+        </div>
+
+        <div id="map-hint-pill" class="map-hint-pill">
+          LMB: Move · Shift+Click: Multi-Select · RMB: Menu · Ctrl+K: Search · ?: Shortcuts
+        </div>
+
+        <!-- Bottom Quick Token Bar -->
+        <div id="token-quickbar" class="token-quickbar hidden"></div>
+
+        <!-- Flush Edge-to-Edge Hideable Right Side Panel -->
+        <aside id="side-panel" class="side-panel" aria-label="Inspector side panel">
+          <div class="side-panel-header">
+            <div class="side-panel-title" id="side-panel-title">Inspector</div>
+            <div style="display:flex; align-items:center; gap:5px;">
+              <button id="btn-side-panel-expand" class="btn btn-ghost btn-xs" data-help="Toggle between standard and wide side panel layout." type="button">Wide</button>
+              <button id="btn-side-panel-close" class="btn btn-ghost btn-xs" data-help="Hide the side panel to return to full-screen battle map view." type="button">✕ Hide</button>
+            </div>
+          </div>
+          <div id="side-panel-body" class="side-panel-body"></div>
+        </aside>
+      </main>
+    </div>
+  </div>
+
+  <!-- RMB Context Menu Popup -->
+  <div id="ctx-menu" class="ctx-menu hidden" role="menu"></div>
+
+  <!-- Native Modal Dialog (Top-Layer, Light-Dismiss, Focus Trapping) -->
+  <dialog id="modal-root" class="modal-dialog" closedby="any" aria-labelledby="modal-title"></dialog>
+
+  <!-- Quick Search / Command Palette (Ctrl+K) -->
+  <dialog id="cmd-palette-dialog" class="cmd-palette-dialog" closedby="any" aria-label="Quick Search Command Palette">
+    <div class="cmd-palette-head">
+      <input id="cmd-palette-input" class="cmd-palette-input" type="search" placeholder="Search actions, rooms, players, or spawn SRD monsters..." autocomplete="off" spellcheck="false" />
+      <span class="cmd-palette-kbd mono">ESC</span>
+    </div>
+    <div id="cmd-palette-list" class="cmd-palette-list" role="listbox"></div>
+  </dialog>
+
+  <!-- Toast Notifications -->
+  <div id="toast-stack" class="toast-stack" role="status" aria-live="polite" aria-atomic="false"></div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

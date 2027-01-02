@@ -1,0 +1,80 @@
+name: Build & Publish Release Archive
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package and publish (e.g. v2.4.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Package clean release ZIP & SHA256SUMS.txt
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="dist/DnD-Tool-${TAG}"
+          ZIP_NAME="DnD-Tool-${TAG}.zip"
+          rm -rf dist
+          mkdir -p "$STAGE_DIR"
+
+          rsync -a \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='.venv' \
+            --exclude='venv' \
+            --exclude='data' \
+            --exclude='data_backup_*' \
+            --exclude='_pending_update' \
+            --exclude='__pycache__' \
+            --exclude='*.pyc' \
+            --exclude='tests' \
+            --exclude='dist' \
+            ./ "$STAGE_DIR/"
+
+          mkdir -p "$STAGE_DIR/data/maps"
+          : > "$STAGE_DIR/data/maps/.gitkeep"
+
+          (cd dist && zip -r -q "$ZIP_NAME" "DnD-Tool-${TAG}")
+          (cd dist && sha256sum "$ZIP_NAME" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release with ZIP & SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ZIP_PATH="dist/DnD-Tool-${TAG}.zip"
+          SUMS_PATH="dist/SHA256SUMS.txt"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP_PATH" "$SUMS_PATH" --clobber
+          else
+            gh release create "$TAG" "$ZIP_PATH" "$SUMS_PATH" \
+              --title "$TAG" \
+              --generate-notes
+          fi

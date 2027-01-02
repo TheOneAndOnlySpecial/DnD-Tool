@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" width="1600" height="1000">
+  <defs>
+    <radialGradient id="fieldGrad" cx="50%" cy="50%" r="65%">
+      <stop offset="0%" stop-color="#6b6345"/>
+      <stop offset="55%" stop-color="#4e5237"/>
+      <stop offset="100%" stop-color="#2f3323"/>
+    </radialGradient>
+    <radialGradient id="mudGrad" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#5a432c"/>
+      <stop offset="100%" stop-color="#3f2f20" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="bfShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#000" flood-opacity="0.5"/>
+    </filter>
+  </defs>
+  <rect width="1600" height="1000" fill="url(#fieldGrad)"/>
+  <!-- Muddy churned earth patches -->
+  <ellipse cx="800" cy="500" rx="480" ry="260" fill="url(#mudGrad)" opacity="0.85"/>
+  <ellipse cx="420" cy="360" rx="220" ry="120" fill="url(#mudGrad)" opacity="0.65"/>
+  <ellipse cx="1180" cy="640" rx="250" ry="140" fill="url(#mudGrad)" opacity="0.65"/>
+  <!-- Trampled dirt road cutting across battlefield -->
+  <path d="M-20,620 C280,560 540,470 810,505 C1090,540 1320,420 1620,385 L1620,515 C1320,550 1090,665 805,630 C540,595 280,685 -20,745 Z" fill="#6b563c" opacity="0.68"/>
+  <!-- Grass tufts -->
+  <g fill="#3a4526" opacity="0.55">
+    <ellipse cx="180" cy="180" rx="140" ry="80"/>
+    <ellipse cx="1360" cy="190" rx="170" ry="90"/>
+    <ellipse cx="220" cy="840" rx="160" ry="75"/>
+    <ellipse cx="1390" cy="840" rx="150" ry="80"/>
+  </g>
+  <!-- Shell/spell craters -->
+  <g stroke="#2c2217" stroke-width="5">
+    <circle cx="670" cy="340" r="46" fill="#3a2c1e" opacity="0.8"/>
+    <circle cx="960" cy="640" r="54" fill="#382b1d" opacity="0.8"/>
+    <circle cx="520" cy="700" r="34" fill="#3d2f20" opacity="0.72"/>
+  </g>
+  <!-- Wooden barricades / stakes -->
+  <g filter="url(#bfShadow)">
+    <g transform="translate(560 440) rotate(-18)">
+      <rect x="-58" y="-10" width="116" height="20" rx="4" fill="#6e4c2e" stroke="#362212" stroke-width="3"/>
+      <line x1="-42" y1="-10" x2="-42" y2="10" stroke="#3d2715" stroke-width="3"/>
+      <line x1="0" y1="-10" x2="0" y2="10" stroke="#3d2715" stroke-width="3"/>
+      <line x1="42" y1="-10" x2="42" y2="10" stroke="#3d2715" stroke-width="3"/>
+    </g>
+    <g transform="translate(1030 400) rotate(14)">
+      <rect x="-62" y="-10" width="124" height="20" rx="4" fill="#6e4c2e" stroke="#362212" stroke-width="3"/>
+      <line x1="-40" y1="-10" x2="-40" y2="10" stroke="#3d2715" stroke-width="3"/>
+      <line x1="4" y1="-10" x2="4" y2="10" stroke="#3d2715" stroke-width="3"/>
+      <line x1="44" y1="-10" x2="44" y2="10" stroke="#3d2715" stroke-width="3"/>
+    </g>
+    <g transform="translate(835 280) rotate(6)">
+      <rect x="-52" y="-9" width="104" height="18" rx="4" fill="#66452a" stroke="#321f10" stroke-width="3"/>
+    </g>
+    <!-- Cover boulders -->
+    <polygon points="350,490 405,460 445,498 425,542 360,536" fill="#5e5d58" stroke="#302f2c" stroke-width="4"/>
+    <polygon points="1185,520 1245,492 1282,535 1255,580 1190,565" fill="#5c5b56" stroke="#2d2c29" stroke-width="4"/>
+    <polygon points="730,775 795,748 840,785 815,828 742,818" fill="#5b5a55" stroke="#2d2c29" stroke-width="4"/>
+  </g>
+  <!-- Scattered arrows & torn banners -->
+  <g stroke="#2f2318" stroke-width="2.5" opacity="0.65">
+    <line x1="600" y1="530" x2="628" y2="518"/>
+    <line x1="640" y1="555" x2="665" y2="540"/>
+    <line x1="900" y1="450" x2="928" y2="462"/>
+    <line x1="940" y1="430" x2="964" y2="448"/>
+  </g>
+  <g fill="#7f1d1d" opacity="0.72">
+    <polygon points="1140,290 1195,275 1185,305 1140,305"/>
+  </g>
+  <g fill="#1d4ed8" opacity="0.72">
+    <polygon points="440,295 495,310 480,335 440,315"/>
+  </g>
+  <!-- Fallen wagon wheel prop -->
+  <g transform="translate(300 680)" stroke="#4c331e" stroke-width="5" fill="none" opacity="0.8">
+    <circle r="24"/>
+    <line x1="-24" y1="0" x2="24" y2="0"/>
+    <line x1="0" y1="-24" x2="0" y2="24"/>
+    <line x1="-17" y1="-17" x2="17" y2="17"/>
+    <line x1="17" y1="-17" x2="-17" y2="17"/>
+  </g>
+</svg>
