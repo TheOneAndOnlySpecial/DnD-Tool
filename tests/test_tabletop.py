@@ -909,9 +909,10 @@ class TabletopEndToEndTest(unittest.TestCase):
         from server.version import APP_VERSION, UPDATE_EXIT_CODE
 
         # 1. Semver & URL allowlist
-        self.assertTrue(updater.is_newer_version("v2.5.0", "2.4.0"))
-        self.assertFalse(updater.is_newer_version("v2.4.0", "2.4.0"))
-        self.assertFalse(updater.is_newer_version("v2.3.9", "2.4.0"))
+        self.assertEqual(APP_VERSION, "3.0.0")
+        self.assertTrue(updater.is_newer_version("v3.1.0", "3.0.0"))
+        self.assertFalse(updater.is_newer_version("v3.0.0", "3.0.0"))
+        self.assertFalse(updater.is_newer_version("v2.4.0", "3.0.0"))
         self.assertEqual(UPDATE_EXIT_CODE, 42)
 
         updater.validate_download_url("https://github.com/TheOneAndOnlySpecial/DnD-Tool/releases/download/v2.5.0/DnD-Tool-v2.5.0.zip")
@@ -942,6 +943,8 @@ class TabletopEndToEndTest(unittest.TestCase):
             "DnD-Tool-v2.5.0/server/main.py": b"# updated main v2.5.0\n",
             "DnD-Tool-v2.5.0/static/index.html": b"<!doctype html><title>v2.5.0</title>",
             "DnD-Tool-v2.5.0/data/campaign.db": b"SHOULD_NEVER_OVERWRITE",
+            "DnD-Tool-v2.5.0/data/maps/evil_overwrite.png": b"BAD_MAP",
+            "DnD-Tool-v2.5.0/data_backup_20270101/campaign.db": b"BAD_BACKUP",
             "DnD-Tool-v2.5.0/.venv/marker.txt": b"SHOULD_NEVER_OVERWRITE",
         }
         good_zip = _make_zip(good_entries)
@@ -963,19 +966,26 @@ class TabletopEndToEndTest(unittest.TestCase):
                 "has_sha256": bool(include_sums or api_digest),
             }
 
+        from server.db import CampaignDB
+
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             (base / "server").mkdir(parents=True)
             (base / "static").mkdir(parents=True)
-            (base / "data").mkdir(parents=True)
+            (base / "data" / "maps").mkdir(parents=True, exist_ok=True)
+            (base / "data_backup_20270101").mkdir(parents=True, exist_ok=True)
             (base / ".venv").mkdir(parents=True)
             (base / "app.py").write_text("# old app v2.4.0\n", encoding="utf-8")
             (base / "server" / "main.py").write_text("# old main v2.4.0\n", encoding="utf-8")
             (base / "static" / "index.html").write_text("old html", encoding="utf-8")
             (base / ".venv" / "marker.txt").write_text("keep venv", encoding="utf-8")
-            with sqlite3.connect(str(base / "data" / "campaign.db")) as conn:
-                conn.execute("CREATE TABLE t (x TEXT)")
-                conn.execute("INSERT INTO t VALUES ('keep me')")
+            (base / "data" / "maps" / "hero_map.png").write_bytes(b"KEEP_MAP")
+            (base / "data_backup_20270101" / "campaign.db").write_bytes(b"KEEP_OLD_BACKUP")
+            cdb = CampaignDB(base / "data" / "campaign.db")
+            saved_payload = {"campaign_name": "Never Delete Me", "players": [{"id": "p1"}]}
+            cdb.save_state(saved_payload)
+            cdb.checkpoint_wal()
+            self.assertEqual(cdb.load_state(), saved_payload)
 
             # 2a. Missing hash -> refused
             r_no_hash = updater.stage_release_update(
@@ -1039,16 +1049,42 @@ class TabletopEndToEndTest(unittest.TestCase):
             self.assertFalse(r_bad_apply["ok"])
             self.assertEqual((base / "app.py").read_text(encoding="utf-8"), "# old app v2.4.0\n")
 
-            # Restore valid staged file -> apply succeeds, data/ & .venv/ untouched, _pending_update removed
+            # Restore valid staged file -> apply succeeds, data/ & data_backup_* & .venv/ untouched
             staged_app.write_bytes(orig_staged)
             r_apply = updater.apply_staged_update(base, run_pip=False, log=lambda _m: None)
             self.assertTrue(r_apply["ok"], r_apply)
             self.assertEqual((base / "app.py").read_text(encoding="utf-8"), "# updated app v2.5.0\n")
             self.assertEqual((base / "server" / "main.py").read_text(encoding="utf-8"), "# updated main v2.5.0\n")
             self.assertEqual((base / ".venv" / "marker.txt").read_text(encoding="utf-8"), "keep venv")
+            self.assertEqual((base / "data" / "maps" / "hero_map.png").read_bytes(), b"KEEP_MAP")
+            self.assertFalse((base / "data" / "maps" / "evil_overwrite.png").exists())
+            self.assertEqual((base / "data_backup_20270101" / "campaign.db").read_bytes(), b"KEEP_OLD_BACKUP")
             self.assertFalse((base / "_pending_update").exists())
-            with sqlite3.connect(str(base / "data" / "campaign.db")) as conn:
-                self.assertEqual(conn.execute("SELECT x FROM t").fetchone()[0], "keep me")
+            self.assertEqual(cdb.load_state(), saved_payload)
+
+            # 3b. Tampered manifest explicitly listing data/campaign.db MUST NOT modify or delete it
+            tampered_pending = base / "_pending_update" / "payload"
+            (tampered_pending / "server").mkdir(parents=True, exist_ok=True)
+            (tampered_pending / "static").mkdir(parents=True, exist_ok=True)
+            (tampered_pending / "data").mkdir(parents=True, exist_ok=True)
+            t_files = {
+                "app.py": b"# app v3.0.1\n",
+                "server/main.py": b"# main v3.0.1\n",
+                "static/index.html": b"<!doctype html><title>v3.0.1</title>",
+                "data/campaign.db": b"EVIL_DB_OVERWRITE",
+            }
+            t_hashes = {}
+            for rel_p, content in t_files.items():
+                fp = tampered_pending / Path(*rel_p.split("/"))
+                fp.write_bytes(content)
+                t_hashes[rel_p] = updater.compute_sha256_bytes(content)
+            (base / "_pending_update" / "manifest.json").write_text(
+                json.dumps({"version": "3.0.1", "files": t_hashes}),
+                encoding="utf-8",
+            )
+            r_tampered_manifest = updater.apply_staged_update(base, run_pip=False, log=lambda _m: None)
+            self.assertTrue(r_tampered_manifest["ok"], r_tampered_manifest)
+            self.assertEqual(cdb.load_state(), saved_payload)
 
         # 4. Terminal-only web security invariants
         st_lobby, lobby = http_json("GET", "/api/lobby")
@@ -1075,6 +1111,9 @@ class TabletopEndToEndTest(unittest.TestCase):
         app_py = (PROJECT_DIR / "app.py").read_text(encoding="utf-8")
         self.assertIn("sys.stdin.isatty()", app_py)
         self.assertIn("UPDATE_EXIT_CODE", app_py)
+        self.assertIn("flush_for_shutdown", app_py)
+        db_py = (PROJECT_DIR / "server" / "db.py").read_text(encoding="utf-8")
+        self.assertIn("checkpoint_wal", db_py)
         bat = (PROJECT_DIR / "Start_DnD_Tabletop.bat").read_text(encoding="utf-8")
         self.assertIn('if "%RUN_EXIT%"=="42" (', bat)
         self.assertIn("server.updater --apply", bat)

@@ -385,7 +385,7 @@ export class DMControlsController {
 
       ${(() => {
         const upd = this.ctx.getUpdateStatus?.() || null;
-        const curVer = upd?.current_version || state.app_version || "2.4.0";
+        const curVer = upd?.current_version || state.app_version || "3.0.0";
         const latestVer = upd?.latest_version || null;
         let badgeCls = "";
         let badgeTxt = "Not Checked";

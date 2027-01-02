@@ -77,6 +77,12 @@ class CampaignDB:
             )
             conn.commit()
 
+    def checkpoint_wal(self) -> None:
+        """Flush SQLite WAL frames into the main campaign.db file cleanly."""
+        with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            conn.commit()
+
     # --- Saved Character Library ---
 
     def list_saved_characters(self) -> list[dict[str, Any]]:

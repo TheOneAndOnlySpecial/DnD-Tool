@@ -43,7 +43,7 @@ def set_dm_pin_in_db(base_dir: Path, new_pin: str) -> str:
 
     mgr = CampaignManager(db_path, dm_pin=pin)
     mgr.state.setdefault("settings", {})["dm_pin"] = pin
-    mgr.save()
+    mgr.flush_for_shutdown()
     return pin
 
 

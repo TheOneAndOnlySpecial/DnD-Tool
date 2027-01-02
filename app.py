@@ -113,6 +113,12 @@ def _host_terminal_loop(
             continue
         if cmd in ("quit", "exit"):
             print("\nStopping server cleanly...")
+            if manager is not None:
+                try:
+                    manager.flush_for_shutdown()
+                    print("[OK] Campaign data saved to data/campaign.db.")
+                except Exception as exc:
+                    print(f"[WARNING] Could not flush campaign DB before exit: {exc}")
             sys.stdout.flush()
             state_box["exit_code"] = 0
             server.should_exit = True
@@ -120,6 +126,12 @@ def _host_terminal_loop(
         if cmd in ("update", "update --force"):
             force = cmd == "update --force"
             print("")
+            if manager is not None:
+                try:
+                    manager.flush_for_shutdown()
+                    print("[UPDATER] Campaign data saved & checkpointed to data/campaign.db.")
+                except Exception as exc:
+                    print(f"[WARNING] Could not flush campaign DB before update: {exc}")
             res = stage_release_update(base_dir, APP_VERSION, force=force)
             if res.get("ok"):
                 print(
@@ -237,6 +249,11 @@ def main() -> None:
         print(f"\n[ERROR] Could not start server on port {args.port}: {exc}")
         print(f"Tip: Another program may already be using port {args.port}. Try running with --port 8080.")
         sys.exit(1)
+    finally:
+        try:
+            manager.flush_for_shutdown()
+        except Exception:
+            pass
 
     if state_box["exit_code"] == UPDATE_EXIT_CODE:
         print(

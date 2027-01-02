@@ -513,6 +513,11 @@ class CampaignManager:
         self._state_rev += 1
         self.db.save_state(self.state)
 
+    def flush_for_shutdown(self) -> None:
+        """Persist latest in-memory campaign state and checkpoint SQLite WAL cleanly."""
+        self.save()
+        self.db.checkpoint_wal()
+
     # --- Helpers ---
 
     def find_player(self, player_id: str | None) -> dict[str, Any] | None:
