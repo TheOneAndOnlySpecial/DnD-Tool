@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import io
 import json
@@ -22,6 +23,8 @@ from PIL import Image
 from .models import clamp_basic_sheet_rules, new_id
 from .srd_data import get_compendium
 from .state import CampaignManager, ClientConnection
+from .updater import get_cached_update_status
+from .version import APP_VERSION
 
 # Prevent image decompression bomb attacks (~40 megapixels max)
 Image.MAX_IMAGE_PIXELS = 40_000_000
@@ -385,9 +388,20 @@ async def get_lobby() -> dict[str, Any]:
         "join_url": f"http://{lan_ip}:{SERVER_PORT_ENV}",
         "all_join_urls": [f"http://{ip}:{SERVER_PORT_ENV}" for ip in all_ips],
         "dm_online": manager.dm_connected_count() > 0,
+        "app_version": APP_VERSION,
         "players": seats,
         "saved_characters": saved_chars,
     }
+
+
+@app.get("/api/update/status")
+async def get_update_status(
+    refresh: bool = Query(default=False),
+    x_dm_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Strictly read-only release status for the DM UI. Updates can ONLY be triggered in the host terminal."""
+    _verify_dm_token(x_dm_token)
+    return await asyncio.to_thread(get_cached_update_status, refresh)
 
 
 @app.post("/api/auth/dm")

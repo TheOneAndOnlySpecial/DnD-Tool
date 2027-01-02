@@ -47,11 +47,32 @@ pause
 exit /b 1
 
 :launch
+set "OPEN_FLAG=--open"
+echo %* | findstr /C:"--no-open" >nul && set "OPEN_FLAG="
 echo Starting DnD-Tool server...
 echo Tip: If Windows Firewall pops up, click "Allow access" on Private networks.
+echo Tip: Type "update" in this window to verify SHA-256 ^& install the latest release.
 echo.
-"%PY_EXE%" app.py --open %*
+"%PY_EXE%" app.py %OPEN_FLAG% %*
 set "RUN_EXIT=%ERRORLEVEL%"
+
+if "%RUN_EXIT%"=="42" (
+    echo.
+    echo ==============================================================
+    echo   Applying verified DnD-Tool update ^(server stopped safely^)...
+    echo ==============================================================
+    "%PY_EXE%" -m server.updater --apply
+    if errorlevel 1 (
+        echo.
+        echo [WARNING] Update could not be applied cleanly. Restarting previous version...
+    ) else (
+        echo.
+        echo [OK] Update applied! Restarting DnD-Tool...
+    )
+    echo.
+    cmd /c ""%~f0" --no-open %*"
+    exit /b %ERRORLEVEL%
+)
 
 if "%RUN_EXIT%"=="0" goto :done
 echo.

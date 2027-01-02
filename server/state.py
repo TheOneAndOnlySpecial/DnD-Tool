@@ -16,6 +16,7 @@ from typing import Any
 from fastapi import WebSocket
 
 from .db import CampaignDB
+from .version import APP_VERSION
 from .models import (
     ENCOUNTER_BUILDER_BACKGROUNDS,
     PLAYER_COLORS,
@@ -689,6 +690,7 @@ class CampaignManager:
             conn._last_popout_state_sig = sig
         rev = self._state_rev
         view["state_rev"] = rev
+        view["app_version"] = APP_VERSION
         ok = await self.send_to_conn(conn, {"type": "state", "data": view}, timeout=5.0)
         if ok:
             conn._last_sent_rev = rev

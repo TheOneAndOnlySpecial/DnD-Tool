@@ -383,6 +383,55 @@ export class DMControlsController {
         </div>
       </div>
 
+      ${(() => {
+        const upd = this.ctx.getUpdateStatus?.() || null;
+        const curVer = upd?.current_version || state.app_version || "2.4.0";
+        const latestVer = upd?.latest_version || null;
+        let badgeCls = "";
+        let badgeTxt = "Not Checked";
+        if (upd?.ok && upd.update_available) {
+          badgeCls = "badge-accent";
+          badgeTxt = `Update v${latestVer} Available`;
+        } else if (upd?.ok) {
+          badgeCls = "badge-eb";
+          badgeTxt = "Up to Date";
+        } else if (upd?.error) {
+          badgeCls = "badge-warning";
+          badgeTxt = "Offline / Check Failed";
+        }
+        const shaBadge = upd?.ok && upd.update_available
+          ? upd.has_sha256
+            ? `<span class="badge badge-eb">SHA-256 Verified</span>`
+            : `<span class="badge badge-warning">No SHA-256 Hash</span>`
+          : "";
+        return `
+      <div class="panel-card" id="dm-app-updates-card">
+        <div class="panel-card-header" style="flex-wrap:wrap; gap:6px;">
+          <h3 style="margin:0;">App Updates (Host Terminal Only)</h3>
+          <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
+            <span class="badge ${badgeCls}">${esc(badgeTxt)}</span>
+            ${shaBadge}
+          </div>
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px; font-size:12px;">
+          <div>
+            <span>Current: <strong class="mono">v${esc(curVer)}</strong></span>
+            ${latestVer ? `<span style="margin-left:10px; color:var(--text-secondary);">Latest: <strong class="mono">v${esc(latestVer)}</strong></span>` : ""}
+          </div>
+          <button id="btn-dm-check-update" class="btn btn-xs" type="button">Check for Updates</button>
+        </div>
+        <div class="setting-desc" style="padding:8px 10px; border:1px solid var(--border); border-radius:9px; background:var(--bg-subtle, rgba(255,255,255,0.03));">
+          For security, updates can <strong>only</strong> be installed from the host PC. Click the open <strong class="mono">DnD-Tool</strong> server terminal window, type <strong class="mono">update</strong>, and press <strong>Enter</strong> (verifies SHA-256 hash &amp; backs up your campaign before restarting).
+        </div>
+        ${upd?.error ? `<div style="font-size:11.5px; color:var(--warning); margin-top:6px;">${esc(upd.error)}</div>` : ""}
+        ${
+          upd?.ok && upd.update_available && upd.release_notes
+            ? `<div style="margin-top:8px; font-size:11.5px; color:var(--text-secondary); white-space:pre-wrap; max-height:110px; overflow-y:auto; padding:6px 8px; border-radius:8px; border:1px solid var(--border);">${esc(upd.release_notes)}</div>`
+            : ""
+        }
+      </div>`;
+      })()}
+
       <div class="panel-card">
         <div class="panel-card-header">
           <h3>Rolling Auto-Backups (Last 10)</h3>
@@ -455,6 +504,18 @@ export class DMControlsController {
     container.querySelector("#btn-leave-seat")?.addEventListener("click", () => this.ctx.leaveTable?.());
 
     if (!isDM) return;
+
+    container.querySelector("#btn-dm-check-update")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "Checking...";
+      try {
+        await this.ctx.checkForUpdates?.(true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Check for Updates";
+      }
+    });
 
     container.querySelectorAll("[data-setting-bool]").forEach((el) => {
       el.addEventListener("change", () => this.ctx.sendAction("update_settings", { [el.dataset.settingBool]: el.checked }));

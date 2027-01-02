@@ -39,6 +39,16 @@ A self-contained, Python-hosted web application for in-person D&D sessions. Run 
 - **Fog of War, Initiative Tracker & Digital/Physical Dice**: Toggleable Fog of War brush, toggleable Initiative Tracker with turn highlight and **Next Turn**, plus digital rolling and manual physical dice logging.
 - **Google Sans Monochrome UI (Dark & Light Modes)**: Full-bleed edge-to-edge Player UI, collapsible left Side Toolbar, subtle gradients, and 1-click **Fill with Default Test Data**.
 
+## Updating DnD-Tool (Host Terminal Only)
+
+When a newer GitHub Release is published, the DM view shows a read-only update notice. For security, updates **cannot** be triggered from a web browser — only someone at the host PC keyboard can install them:
+
+1. Click the open **`Start_DnD_Tabletop.bat`** (Windows) or **`start.sh`** / **`Start_DnD_Tabletop.command`** (Linux/macOS) terminal window.
+2. Type **`update`** and press **Enter** (you can also type `check` to check releases or `quit` to stop).
+3. The updater downloads the release over HTTPS, **verifies its SHA-256 hash** against `SHA256SUMS.txt` (and GitHub's asset digest), backs up `data/campaign.db`, stops Python cleanly to avoid Windows file locks, swaps app files (leaving `data/` and `.venv/` untouched), updates `requirements.txt` only if changed, and restarts automatically.
+
+*(For offline folder-to-folder upgrades, `Upgrade_From_Previous.bat` / `upgrade.sh` still works too.)*
+
 ## Running Tests
 
 ```bash

@@ -900,6 +900,197 @@ class TabletopEndToEndTest(unittest.TestCase):
                     except Exception:
                         pass
 
+    def test_rq_v24_terminal_gated_updater_sha256_and_apply(self):
+        """Verify v2.4 terminal-only updater: semver, HTTPS host allowlist, SHA-256 checks, zip safety, protected data/ & no web trigger."""
+        import io
+        import sqlite3
+        import zipfile
+        from server import updater
+        from server.version import APP_VERSION, UPDATE_EXIT_CODE
+
+        # 1. Semver & URL allowlist
+        self.assertTrue(updater.is_newer_version("v2.5.0", "2.4.0"))
+        self.assertFalse(updater.is_newer_version("v2.4.0", "2.4.0"))
+        self.assertFalse(updater.is_newer_version("v2.3.9", "2.4.0"))
+        self.assertEqual(UPDATE_EXIT_CODE, 42)
+
+        updater.validate_download_url("https://github.com/TheOneAndOnlySpecial/DnD-Tool/releases/download/v2.5.0/DnD-Tool-v2.5.0.zip")
+        updater.validate_download_url("https://objects.githubusercontent.com/some/asset")
+        for bad_url in (
+            "http://github.com/TheOneAndOnlySpecial/DnD-Tool/releases/latest",
+            "https://evil.example.com/DnD-Tool.zip",
+            "file:///etc/passwd",
+            "https://user:pass@github.com/a/b",
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject URL: {bad_url}"):
+                updater.validate_download_url(bad_url)
+
+        def _make_zip(entries: dict[str, bytes], symlinks: list[str] = ()) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                for path, content in entries.items():
+                    zf.writestr(path, content)
+                for sym in symlinks:
+                    zi = zipfile.ZipInfo(sym)
+                    zi.create_system = 3
+                    zi.external_attr = (0o120777 << 16)
+                    zf.writestr(zi, "/etc/passwd")
+            return buf.getvalue()
+
+        good_entries = {
+            "DnD-Tool-v2.5.0/app.py": b"# updated app v2.5.0\n",
+            "DnD-Tool-v2.5.0/server/main.py": b"# updated main v2.5.0\n",
+            "DnD-Tool-v2.5.0/static/index.html": b"<!doctype html><title>v2.5.0</title>",
+            "DnD-Tool-v2.5.0/data/campaign.db": b"SHOULD_NEVER_OVERWRITE",
+            "DnD-Tool-v2.5.0/.venv/marker.txt": b"SHOULD_NEVER_OVERWRITE",
+        }
+        good_zip = _make_zip(good_entries)
+        good_hash = updater.compute_sha256_bytes(good_zip)
+        sums_url = "https://github.com/TheOneAndOnlySpecial/DnD-Tool/releases/download/v2.5.0/SHA256SUMS.txt"
+        zip_url = "https://github.com/TheOneAndOnlySpecial/DnD-Tool/releases/download/v2.5.0/DnD-Tool-v2.5.0.zip"
+        sums_bytes = f"{good_hash}  DnD-Tool-v2.5.0.zip\n".encode("utf-8")
+
+        def _mk_checker(api_digest=good_hash, include_sums=True):
+            return lambda _cur: {
+                "ok": True,
+                "current_version": "2.4.0",
+                "latest_version": "2.5.0",
+                "update_available": True,
+                "zip_name": "DnD-Tool-v2.5.0.zip",
+                "zip_url": zip_url,
+                "sha256sums_url": sums_url if include_sums else None,
+                "api_digest": api_digest,
+                "has_sha256": bool(include_sums or api_digest),
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "server").mkdir(parents=True)
+            (base / "static").mkdir(parents=True)
+            (base / "data").mkdir(parents=True)
+            (base / ".venv").mkdir(parents=True)
+            (base / "app.py").write_text("# old app v2.4.0\n", encoding="utf-8")
+            (base / "server" / "main.py").write_text("# old main v2.4.0\n", encoding="utf-8")
+            (base / "static" / "index.html").write_text("old html", encoding="utf-8")
+            (base / ".venv" / "marker.txt").write_text("keep venv", encoding="utf-8")
+            with sqlite3.connect(str(base / "data" / "campaign.db")) as conn:
+                conn.execute("CREATE TABLE t (x TEXT)")
+                conn.execute("INSERT INTO t VALUES ('keep me')")
+
+            # 2a. Missing hash -> refused
+            r_no_hash = updater.stage_release_update(
+                base, "2.4.0",
+                _check_fn=_mk_checker(api_digest=None, include_sums=False),
+                _download_fn=lambda u, _lim: good_zip,
+                log=lambda _m: None,
+            )
+            self.assertFalse(r_no_hash["ok"])
+            self.assertIn("SHA-256", r_no_hash["error"])
+
+            # 2b. Conflicting SHA256SUMS.txt vs API digest -> refused
+            bad_hash = "0" * 64
+            r_conflict = updater.stage_release_update(
+                base, "2.4.0",
+                _check_fn=_mk_checker(api_digest=bad_hash, include_sums=True),
+                _download_fn=lambda u, _lim: sums_bytes if u == sums_url else good_zip,
+                log=lambda _m: None,
+            )
+            self.assertFalse(r_conflict["ok"])
+            self.assertIn("conflict", r_conflict["error"].lower())
+
+            # 2c. Tampered ZIP bytes -> SHA-256 mismatch refused
+            tampered_zip = good_zip + b"X"
+            r_mismatch = updater.stage_release_update(
+                base, "2.4.0",
+                _check_fn=_mk_checker(api_digest=good_hash, include_sums=True),
+                _download_fn=lambda u, _lim: sums_bytes if u == sums_url else tampered_zip,
+                log=lambda _m: None,
+            )
+            self.assertFalse(r_mismatch["ok"])
+            self.assertIn("FAILED", r_mismatch["error"])
+
+            # 2d. Zip-slip, symlink, and missing app.py archives rejected
+            slip_zip = _make_zip({**good_entries, "DnD-Tool-v2.5.0/../evil.txt": b"pwn"})
+            with self.assertRaises(ValueError):
+                updater.safe_extract_zip(slip_zip, base / "_test_slip")
+            sym_zip = _make_zip(good_entries, symlinks=["DnD-Tool-v2.5.0/link"])
+            with self.assertRaises(ValueError):
+                updater.safe_extract_zip(sym_zip, base / "_test_sym")
+            missing_zip = _make_zip({"DnD-Tool-v2.5.0/static/index.html": b"hi"})
+            with self.assertRaises(ValueError):
+                updater.safe_extract_zip(missing_zip, base / "_test_miss")
+
+            # 3. Valid staging creates DB backup and manifest; tampered staged file aborts apply safely
+            r_stage = updater.stage_release_update(
+                base, "2.4.0",
+                _check_fn=_mk_checker(api_digest=good_hash, include_sums=True),
+                _download_fn=lambda u, _lim: sums_bytes if u == sums_url else good_zip,
+                log=lambda _m: None,
+            )
+            self.assertTrue(r_stage["ok"], r_stage)
+            self.assertTrue(Path(r_stage["backup_path"]).is_file())
+            self.assertTrue((base / "_pending_update" / "manifest.json").is_file())
+
+            # Tamper staged app.py -> apply MUST abort without touching base/app.py
+            staged_app = base / "_pending_update" / "payload" / "app.py"
+            orig_staged = staged_app.read_bytes()
+            staged_app.write_bytes(b"# tampered!\n")
+            r_bad_apply = updater.apply_staged_update(base, run_pip=False, log=lambda _m: None)
+            self.assertFalse(r_bad_apply["ok"])
+            self.assertEqual((base / "app.py").read_text(encoding="utf-8"), "# old app v2.4.0\n")
+
+            # Restore valid staged file -> apply succeeds, data/ & .venv/ untouched, _pending_update removed
+            staged_app.write_bytes(orig_staged)
+            r_apply = updater.apply_staged_update(base, run_pip=False, log=lambda _m: None)
+            self.assertTrue(r_apply["ok"], r_apply)
+            self.assertEqual((base / "app.py").read_text(encoding="utf-8"), "# updated app v2.5.0\n")
+            self.assertEqual((base / "server" / "main.py").read_text(encoding="utf-8"), "# updated main v2.5.0\n")
+            self.assertEqual((base / ".venv" / "marker.txt").read_text(encoding="utf-8"), "keep venv")
+            self.assertFalse((base / "_pending_update").exists())
+            with sqlite3.connect(str(base / "data" / "campaign.db")) as conn:
+                self.assertEqual(conn.execute("SELECT x FROM t").fetchone()[0], "keep me")
+
+        # 4. Terminal-only web security invariants
+        st_lobby, lobby = http_json("GET", "/api/lobby")
+        self.assertEqual(st_lobby, 200)
+        self.assertEqual(lobby.get("app_version"), APP_VERSION)
+
+        # GET /api/update/status requires DM auth
+        st_unauth, _ = http_json("GET", "/api/update/status")
+        self.assertIn(st_unauth, (401, 403))
+
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        st_ok, upd_status = http_json("GET", "/api/update/status", headers={"X-DM-Token": dm_auth["token"]})
+        self.assertEqual(st_ok, 200)
+        self.assertTrue(upd_status.get("terminal_required"))
+        self.assertEqual(upd_status.get("current_version"), APP_VERSION)
+
+        # No POST/PUT/DELETE endpoint to trigger updates remotely
+        st_post, _ = http_json("POST", "/api/update/apply", {}, headers={"X-DM-Token": dm_auth["token"]})
+        self.assertIn(st_post, (404, 405))
+        st_post2, _ = http_json("POST", "/api/update/status", {}, headers={"X-DM-Token": dm_auth["token"]})
+        self.assertEqual(st_post2, 405)
+
+        # 5. Launcher, workflow, app.py & UI contracts
+        app_py = (PROJECT_DIR / "app.py").read_text(encoding="utf-8")
+        self.assertIn("sys.stdin.isatty()", app_py)
+        self.assertIn("UPDATE_EXIT_CODE", app_py)
+        bat = (PROJECT_DIR / "Start_DnD_Tabletop.bat").read_text(encoding="utf-8")
+        self.assertIn('if "%RUN_EXIT%"=="42" (', bat)
+        self.assertIn("server.updater --apply", bat)
+        self.assertIn("--no-open", bat)
+        for sh_name in ("start.sh", "Start_DnD_Tabletop.command"):
+            sh = (PROJECT_DIR / sh_name).read_text(encoding="utf-8")
+            self.assertIn("server.updater --apply", sh)
+            self.assertIn("-eq 42", sh)
+        wf = (PROJECT_DIR / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("SHA256SUMS.txt", wf)
+        self.assertIn("sha256sum", wf)
+        dm_js = (PROJECT_DIR / "static" / "js" / "dm.js").read_text(encoding="utf-8")
+        self.assertIn("App Updates (Host Terminal Only)", dm_js)
+        self.assertNotIn("Update Now", dm_js)
+        self.assertIn('id="btn-dm-check-update"', dm_js)
+
     def test_security_hardening_srd_enemy_stats_and_path_fog(self):
         """Test security headers, upload validation, SRD compendium, full enemy stat blocks, path fog strokes, and PIN rate limit."""
         # 1. Security headers present on root page

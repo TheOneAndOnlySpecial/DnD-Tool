@@ -36,4 +36,34 @@ if [ -z "$PY_EXE" ]; then
   PY_EXE=".venv/bin/python"
 fi
 
-"$PY_EXE" app.py --open "$@"
+OPEN_FLAG="--open"
+for arg in "$@"; do
+  if [ "$arg" = "--no-open" ]; then
+    OPEN_FLAG=""
+  fi
+done
+
+echo 'Tip: Type "update" in this terminal to verify SHA-256 & install the latest release.'
+echo ""
+
+set +e
+"$PY_EXE" app.py $OPEN_FLAG "$@"
+RUN_EXIT=$?
+set -e
+
+if [ "$RUN_EXIT" -eq 42 ]; then
+  echo ""
+  echo "=============================================================="
+  echo "  Applying verified DnD-Tool update (server stopped safely)..."
+  echo "=============================================================="
+  if "$PY_EXE" -m server.updater --apply; then
+    echo ""
+    echo "[OK] Update applied! Restarting DnD-Tool..."
+  else
+    echo ""
+    echo "[WARNING] Update could not be applied cleanly. Restarting previous version..."
+  fi
+  echo ""
+  exec "$0" --no-open "$@"
+fi
+exit "$RUN_EXIT"

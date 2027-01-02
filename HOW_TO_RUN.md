@@ -24,6 +24,12 @@ If you already set up an earlier version of DnD-Tool in another folder, you do *
 - **Windows**: Double-click **`Upgrade_From_Previous.bat`** and pick your old DnD-Tool folder! It safely backs up and copies your SQLite campaign database (`data/campaign.db`), saved characters, and `data/maps/*` images, and either copies your previous `.venv` packages into the new folder (offline, ~2 seconds) or connects directly to your previous `.venv`.
 - **macOS / Linux**: Run `./upgrade.sh /path/to/old/DnD-Tool` (or `python3 upgrade.py --from /path/to/old/DnD-Tool`).
 
+### Built-In Terminal Updater (SHA-256 Verified, No Manual Redownload!)
+When a newer release is available on GitHub, the DM screen displays a read-only notification banner (and **Settings → App Updates (Host Terminal Only)** shows the version details). For maximum security, updates **must be typed into the open host terminal window**:
+1. Click the open **`Start_DnD_Tabletop.bat`** (Windows) or **`start.sh`** / **`Start_DnD_Tabletop.command`** terminal window.
+2. Type **`update`** and press **Enter** (`check` checks for releases; `quit` stops the server).
+3. DnD-Tool downloads the release over HTTPS, verifies its **SHA-256 hash** (refusing mismatches or unsigned releases), backs up `data/campaign.db`, stops Python safely so Windows never hits file locks, swaps only app files (never touches `data/` or `.venv/`), and restarts automatically — connected browsers reload smoothly.
+
 ---
 
 ## 2. Launching on Windows, macOS, or Linux

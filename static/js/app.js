@@ -69,6 +69,11 @@ class TabletopApp {
     this.ebPointerBreakout = false;
     this._pinAnchors = new Map();
     this._lastPinRole = null;
+    this._bootAppVersion = null;
+    this._updateStatus = null;
+    this._updateBannerDismissed = false;
+    this._updateChecking = false;
+    this._autoUpdateChecked = false;
 
     // Pop-Out Second-Screen Map detection
     const urlParams = new URLSearchParams(window.location.search);
@@ -133,6 +138,8 @@ class TabletopApp {
       openShortcutsModal: () => this.openShortcutsModal(),
       showNameHoverBubble: (fullName, clientX, clientY) => this.showNameHoverBubble(fullName, clientX, clientY),
       hideNameHoverBubble: () => this.hideNameHoverBubble(),
+      getUpdateStatus: () => this._updateStatus,
+      checkForUpdates: (refresh = true) => this.checkForUpdates(refresh),
       onToolModeChanged: () => this._syncMapToolButtons(),
       onLocalMapViewChanged: () => {
         if (this.activePanel === "map-builder" || this.activePanel === "fog") {
@@ -1766,6 +1773,10 @@ class TabletopApp {
       this._hasConnectedOnce = true;
       this._invalidateAllClientCaches();
       this._startWsHeartbeat();
+      if (!this.isPopout && this.auth?.role === "dm" && !this._autoUpdateChecked) {
+        this._autoUpdateChecked = true;
+        setTimeout(() => this.checkForUpdates(false), 1800);
+      }
     };
 
     ws.onmessage = (ev) => {
@@ -1788,6 +1799,17 @@ class TabletopApp {
           return;
         }
         if (msg.type === "state") {
+          const incomingVer = String(msg.data?.app_version || "").trim();
+          if (incomingVer) {
+            if (this._bootAppVersion === null) {
+              this._bootAppVersion = incomingVer;
+            } else if (incomingVer !== this._bootAppVersion) {
+              this._bootAppVersion = incomingVer;
+              this.showToast(`Server updated to v${incomingVer} — reloading...`, "success");
+              setTimeout(() => window.location.reload(), 900);
+              return;
+            }
+          }
           const rev = Number(msg.data?.state_rev);
           if (Number.isFinite(rev) && this._lastStateRev >= 0 && rev < this._lastStateRev) {
             return;
@@ -2160,6 +2182,7 @@ class TabletopApp {
     this._syncMessageBadge();
 
     this.renderApprovalBar();
+    this.renderUpdateBanner();
     this.renderInitiativeBar();
     this.rollPromptsCtrl.renderPassiveBar(document.getElementById("dm-passive-bar"));
     this.rollPromptsCtrl.renderPlayerBanner(document.getElementById("player-roll-prompt-banner"), this.isPopout);
@@ -2511,6 +2534,72 @@ class TabletopApp {
     `;
     bar.querySelector("#bar-apr-yes")?.addEventListener("click", () => this.sendAction("resolve_approval", { request_id: req.id, approved: true }));
     bar.querySelector("#bar-apr-no")?.addEventListener("click", () => this.sendAction("resolve_approval", { request_id: req.id, approved: false }));
+  }
+
+  async checkForUpdates(refresh = false) {
+    if (this.isPopout || !this.auth || this.auth.role !== "dm" || !this.auth.token) return null;
+    if (this._updateChecking) return this._updateStatus;
+    this._updateChecking = true;
+    try {
+      const qs = refresh ? "?refresh=1" : "";
+      const res = await fetch(`/api/update/status${qs}`, {
+        headers: { "X-DM-Token": this.auth.token },
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      this._updateStatus = data;
+      if (refresh && data.update_available) {
+        this._updateBannerDismissed = false;
+      }
+      this.renderUpdateBanner();
+      if (this.activePanel === "settings") {
+        this.renderSidePanel(true);
+      }
+      if (refresh) {
+        if (data.ok && data.update_available) {
+          this.showToast(`Update v${data.latest_version} available — type "update" in the host server terminal.`, "info");
+        } else if (data.ok) {
+          this.showToast(`Up to date (v${data.current_version}).`, "success");
+        } else if (data.error) {
+          this.showToast(data.error, "warning");
+        }
+      }
+      return data;
+    } catch {
+      return null;
+    } finally {
+      this._updateChecking = false;
+    }
+  }
+
+  renderUpdateBanner() {
+    const bar = document.getElementById("dm-update-banner");
+    if (!bar) return;
+    const isDM = this.state?.viewer?.role === "dm";
+    const isPreview = Boolean(this.state?.viewer?.is_preview);
+    const upd = this._updateStatus;
+    if (!isDM || isPreview || this.isPopout || !upd?.ok || !upd.update_available || this._updateBannerDismissed) {
+      bar.classList.add("hidden");
+      return;
+    }
+    const shaNote = upd.has_sha256 ? "SHA-256 verified" : "no SHA-256 hash";
+    bar.classList.remove("hidden");
+    bar.innerHTML = `
+      <span>
+        <span class="badge badge-accent" style="margin-right:6px;">UPDATE</span>
+        <strong>v${esc(upd.latest_version || "new")}</strong> available (running v${esc(upd.current_version || "")} · ${esc(shaNote)}) —
+        Type <strong class="mono">update</strong> in the host server terminal to install.
+      </span>
+      <div style="display:flex; align-items:center; gap:6px;">
+        <button id="btn-upd-banner-details" class="btn btn-xs btn-primary" type="button">Details</button>
+        <button id="btn-upd-banner-dismiss" class="btn btn-xs btn-ghost" type="button" aria-label="Dismiss update notice">✕</button>
+      </div>
+    `;
+    bar.querySelector("#btn-upd-banner-details")?.addEventListener("click", () => this.openPanel("settings"));
+    bar.querySelector("#btn-upd-banner-dismiss")?.addEventListener("click", () => {
+      this._updateBannerDismissed = true;
+      bar.classList.add("hidden");
+    });
   }
 
   renderInitiativeBar() {
