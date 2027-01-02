@@ -1108,17 +1108,17 @@ async def websocket_endpoint(
         while True:
             raw = await ws.receive_text()
             if len(raw.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
-                await ws.send_json({"type": "ack", "ok": False, "error": "Message exceeds maximum allowed size."})
+                await manager.send_to_conn(conn, {"type": "ack", "ok": False, "error": "Message exceeds maximum allowed size."})
                 continue
 
             try:
                 msg = json.loads(raw)
             except json.JSONDecodeError:
-                await ws.send_json({"type": "ack", "ok": False, "error": "Invalid JSON message"})
+                await manager.send_to_conn(conn, {"type": "ack", "ok": False, "error": "Invalid JSON message"})
                 continue
 
             if not isinstance(msg, dict):
-                await ws.send_json({"type": "ack", "ok": False, "error": "Malformed message"})
+                await manager.send_to_conn(conn, {"type": "ack", "ok": False, "error": "Malformed message"})
                 continue
 
             msg_id = msg.get("id")
@@ -1126,21 +1126,34 @@ async def websocket_endpoint(
             payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
 
             if action == "ping":
-                await ws.send_json({"type": "pong", "id": msg_id})
+                await manager.send_to_conn(conn, {"type": "pong", "id": msg_id, "state_rev": manager.state_rev})
+                continue
+
+            if action == "request_state":
+                allowed, _ = pointer_limiter.check_and_record("sync")
+                if not allowed:
+                    continue
+                ok = await manager.send_state_to_conn(conn, force=True)
+                if msg_id is not None:
+                    await manager.send_to_conn(conn, {"type": "ack", "id": msg_id, "ok": ok, "state_rev": manager.state_rev})
                 continue
 
             if action in ("player_pointer", "dm_viewport"):
                 allowed, _ = pointer_limiter.check_and_record("ptr")
                 if not allowed:
                     continue
-                result = await manager.dispatch(conn=conn, action=action, payload=payload)
+                try:
+                    result = await manager.dispatch(conn=conn, action=action, payload=payload)
+                except Exception:
+                    continue
                 if msg_id is not None:
-                    await ws.send_json({"type": "ack", "id": msg_id, **result})
+                    await manager.send_to_conn(conn, {"type": "ack", "id": msg_id, **result})
                 continue
 
             allowed, retry_after = ws_limiter.check_and_record("ws")
             if not allowed:
-                await ws.send_json(
+                await manager.send_to_conn(
+                    conn,
                     {
                         "type": "ack",
                         "id": msg_id,
@@ -1148,14 +1161,15 @@ async def websocket_endpoint(
                         "throttled": True,
                         "retry_after": retry_after,
                         "error": f"Rate limit reached — please wait {retry_after}s.",
-                    }
+                    },
                 )
                 continue
 
             if action in HEAVY_WS_ACTIONS:
                 h_ok, h_retry = heavy_ws_limiter.check_and_record("heavy")
                 if not h_ok:
-                    await ws.send_json(
+                    await manager.send_to_conn(
+                        conn,
                         {
                             "type": "ack",
                             "id": msg_id,
@@ -1163,14 +1177,15 @@ async def websocket_endpoint(
                             "throttled": True,
                             "retry_after": h_retry,
                             "error": f"Too many rapid actions — please wait {h_retry}s.",
-                        }
+                        },
                     )
                     continue
 
             if not is_dm_conn:
                 ip_ok, ip_retry = ws_ip_limiter.check_and_record(client_ip)
                 if not ip_ok:
-                    await ws.send_json(
+                    await manager.send_to_conn(
+                        conn,
                         {
                             "type": "ack",
                             "id": msg_id,
@@ -1178,12 +1193,25 @@ async def websocket_endpoint(
                             "throttled": True,
                             "retry_after": ip_retry,
                             "error": f"Network rate limit reached — please wait {ip_retry}s.",
-                        }
+                        },
                     )
                     continue
 
-            result = await manager.dispatch(conn=conn, action=action, payload=payload)
-            await ws.send_json({"type": "ack", "id": msg_id, **result})
+            try:
+                result = await manager.dispatch(conn=conn, action=action, payload=payload)
+            except Exception:
+                await manager.send_to_conn(
+                    conn,
+                    {
+                        "type": "ack",
+                        "id": msg_id,
+                        "ok": False,
+                        "error": "Action could not be applied — syncing table state.",
+                    },
+                )
+                await manager.send_state_to_conn(conn, force=True)
+                continue
+            await manager.send_to_conn(conn, {"type": "ack", "id": msg_id, **result})
     except WebSocketDisconnect:
         pass
     except Exception:

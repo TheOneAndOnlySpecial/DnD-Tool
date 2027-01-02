@@ -90,6 +90,17 @@ class TabletopApp {
     this._panelAnimTimer = null;
     this._lastActiveInitEntryId = null;
     this._turnBannerTimer = null;
+    this._lastStateRev = -1;
+    this._wsConnected = false;
+    this._hasConnectedOnce = false;
+    this._reconnectAttempts = 0;
+    this._heartbeatTimer = null;
+    this._pongWatchdogTimer = null;
+    this._lastWsActivityTs = 0;
+    this._lastVisibilitySyncTs = 0;
+    this._disconnectedBannerTimer = null;
+    this._pendingPanelRender = false;
+    this._recoveryListenersBound = false;
 
     const ctx = {
       isPopout: this.isPopout,
@@ -99,6 +110,7 @@ class TabletopApp {
       getCompendium: () => this.compendium,
       sendAction: (action, payload) => this.sendAction(action, payload),
       sendPointer: (payload) => this.sendPointer(payload),
+      syncNow: () => this.requestStateSync(true),
       getLowDetail: () => this.lowDetail,
       setLowDetail: (enabled) => this.applyLowDetail(enabled, { persist: true }),
       getTheme: () => document.documentElement.dataset.theme || "dark",
@@ -157,6 +169,7 @@ class TabletopApp {
       initDelayedHelpTooltips();
       this._bindGlobalUI();
     }
+    this._initRecoveryListeners();
     this._initPopoutBridge();
     this._boot();
   }
@@ -1228,6 +1241,7 @@ class TabletopApp {
 
   _syncMapToolButtons() {
     const isDM = this.state?.viewer?.role === "dm";
+    const isEB = Boolean(this.state?.viewer?.permissions?.is_encounter_builder);
     const mc = this.mapCtrl;
     if (!mc) return;
     document.getElementById("btn-map-ruler")?.classList.toggle("active", Boolean(mc.rulerMode));
@@ -1242,7 +1256,7 @@ class TabletopApp {
         btn.classList.toggle("active", btn.dataset.aoeShape === mc.aoeTool);
       });
     }
-    document.getElementById("btn-aoe-clear-all")?.classList.toggle("hidden", !isDM);
+    document.getElementById("btn-aoe-clear-all")?.classList.toggle("hidden", !(isDM || isEB));
   }
 
   _renderBookmarksPopover() {
@@ -1571,14 +1585,161 @@ class TabletopApp {
     });
   }
 
-  // --- WebSocket ---
+  // --- WebSocket & Sync Resilience ---
+
+  _initRecoveryListeners() {
+    if (this._recoveryListenersBound) return;
+    this._recoveryListenersBound = true;
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden || !this.auth) return;
+      const now = performance.now();
+      if (now - this._lastVisibilitySyncTs < 1500) return;
+      this._lastVisibilitySyncTs = now;
+      this.requestStateSync(false);
+    });
+
+    window.addEventListener("online", () => {
+      if (!this.auth) return;
+      this._reconnectAttempts = 0;
+      this.requestStateSync(false);
+    });
+
+    window.addEventListener("pageshow", (e) => {
+      if (e.persisted && this.auth) {
+        this.requestStateSync(true);
+      }
+    });
+
+    // Flush deferred side-panel re-render as soon as user leaves a text input
+    const panelBody = document.getElementById("side-panel-body");
+    panelBody?.addEventListener("focusout", () => {
+      if (!this._pendingPanelRender) return;
+      setTimeout(() => {
+        if (!this._pendingPanelRender) return;
+        const el = document.activeElement;
+        const stillTyping = el && panelBody.contains(el) && this._isTextEntryEl(el);
+        if (!stillTyping) {
+          this._pendingPanelRender = false;
+          this.renderSidePanel(true);
+        }
+      }, 60);
+    });
+  }
+
+  _isTextEntryEl(el) {
+    if (!el) return false;
+    if (el.tagName === "TEXTAREA" || el.isContentEditable) return true;
+    if (el.tagName === "INPUT") {
+      const t = (el.type || "text").toLowerCase();
+      return !["checkbox", "radio", "button", "submit", "reset", "range", "color", "file"].includes(t);
+    }
+    return false;
+  }
+
+  _stopWsHeartbeat() {
+    if (this._heartbeatTimer) {
+      clearInterval(this._heartbeatTimer);
+      this._heartbeatTimer = null;
+    }
+    if (this._pongWatchdogTimer) {
+      clearTimeout(this._pongWatchdogTimer);
+      this._pongWatchdogTimer = null;
+    }
+  }
+
+  _sendHeartbeatPing(watchdogMs = 5000) {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (this._pongWatchdogTimer) {
+      clearTimeout(this._pongWatchdogTimer);
+      this._pongWatchdogTimer = null;
+    }
+    try {
+      ws.send(JSON.stringify({ id: `hb_${this.msgCounter++}`, action: "ping", payload: {} }));
+    } catch {
+      this.connectWebSocket();
+      return;
+    }
+    this._pongWatchdogTimer = setTimeout(() => {
+      this._pongWatchdogTimer = null;
+      if (this.ws !== ws || !this.auth) return;
+      // Half-open zombie socket detected — force reconnect cleanly!
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+      this.connectWebSocket();
+    }, watchdogMs);
+  }
+
+  _startWsHeartbeat() {
+    this._stopWsHeartbeat();
+    this._heartbeatTimer = setInterval(() => {
+      if (!this.auth || document.hidden) return;
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        if (!this.reconnectTimer) this.connectWebSocket();
+        return;
+      }
+      this._sendHeartbeatPing(5000);
+    }, 8000);
+  }
+
+  _invalidateAllClientCaches() {
+    this._lastRenderSigs = { approval: "", init: "", panel: "" };
+    this._pendingPanelRender = false;
+    this.mapCtrl?.invalidateAllCaches?.();
+  }
+
+  requestStateSync(forceReconnect = false) {
+    if (!this.auth) return;
+    this._invalidateAllClientCaches();
+    const ws = this.ws;
+    if (forceReconnect || !ws || ws.readyState !== WebSocket.OPEN) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+      this.connectWebSocket();
+      return;
+    }
+    try {
+      ws.send(JSON.stringify({ action: "request_state", payload: {} }));
+      this._sendHeartbeatPing(3000);
+    } catch {
+      this.connectWebSocket();
+    }
+  }
+
+  _rejectPendingAcks(errorMsg) {
+    for (const [id, resolver] of this.pendingAcks.entries()) {
+      this.pendingAcks.delete(id);
+      try {
+        resolver({ ok: false, error: errorMsg });
+      } catch {
+        // ignore
+      }
+    }
+  }
 
   connectWebSocket() {
     if (!this.auth) return;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this._stopWsHeartbeat();
     if (this.ws) {
-      this.ws.onclose = null;
-      this.ws.close();
+      const oldWs = this.ws;
+      this.ws = null;
+      oldWs.onopen = null;
+      oldWs.onmessage = null;
+      oldWs.onerror = null;
+      oldWs.onclose = null;
+      try {
+        oldWs.close();
+      } catch {
+        // ignore
+      }
     }
+    this._lastStateRev = -1;
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const params = new URLSearchParams({
       role: this.auth.role,
@@ -1592,10 +1753,48 @@ class TabletopApp {
     const ws = new WebSocket(`${proto}//${window.location.host}/ws?${params.toString()}`);
     this.ws = ws;
 
+    ws.onopen = () => {
+      if (this.ws !== ws) return;
+      this._wsConnected = true;
+      this._reconnectAttempts = 0;
+      this._lastWsActivityTs = performance.now();
+      clearTimeout(this._disconnectedBannerTimer);
+      this._disconnectedBannerTimer = null;
+      if (this._hasConnectedOnce) {
+        this.showToast("Reconnected — table synced!", "success");
+      }
+      this._hasConnectedOnce = true;
+      this._invalidateAllClientCaches();
+      this._startWsHeartbeat();
+    };
+
     ws.onmessage = (ev) => {
+      if (this.ws !== ws) return;
+      this._lastWsActivityTs = performance.now();
       try {
         const msg = JSON.parse(ev.data);
+        if (msg.type === "pong") {
+          if (this._pongWatchdogTimer) {
+            clearTimeout(this._pongWatchdogTimer);
+            this._pongWatchdogTimer = null;
+          }
+          if (typeof msg.state_rev === "number" && msg.state_rev > this._lastStateRev) {
+            try {
+              ws.send(JSON.stringify({ action: "request_state", payload: {} }));
+            } catch {
+              this.connectWebSocket();
+            }
+          }
+          return;
+        }
         if (msg.type === "state") {
+          const rev = Number(msg.data?.state_rev);
+          if (Number.isFinite(rev) && this._lastStateRev >= 0 && rev < this._lastStateRev) {
+            return;
+          }
+          if (Number.isFinite(rev)) {
+            this._lastStateRev = rev;
+          }
           this.state = msg.data;
           this.renderAll();
         } else if (msg.type === "dm_viewport") {
@@ -1627,12 +1826,27 @@ class TabletopApp {
           }
         }
       } catch {
+        // ignore malformed frames
+      }
+    };
+
+    ws.onerror = () => {
+      if (this.ws !== ws) return;
+      try {
+        ws.close();
+      } catch {
         // ignore
       }
     };
 
     ws.onclose = (ev) => {
+      if (this.ws !== ws) return;
+      this._wsConnected = false;
+      this._stopWsHeartbeat();
+      this._rejectPendingAcks("Connection lost — reconnecting...");
       if (ev.code === 4401) {
+        clearTimeout(this._disconnectedBannerTimer);
+        this._disconnectedBannerTimer = null;
         sessionStorage.removeItem(SESSION_KEY);
         this.auth = null;
         this.closePanel(true);
@@ -1642,8 +1856,19 @@ class TabletopApp {
         return;
       }
       if (this.auth) {
+        if (!this._disconnectedBannerTimer && this._hasConnectedOnce) {
+          this._disconnectedBannerTimer = setTimeout(() => {
+            this._disconnectedBannerTimer = null;
+            if (!this._wsConnected && this.auth) {
+              this.showToast("Connection lost — reconnecting automatically...", "warning");
+            }
+          }, 2000);
+        }
+        const delays = [500, 1000, 1500, 2500, 3000];
+        const delay = delays[Math.min(this._reconnectAttempts, delays.length - 1)];
+        this._reconnectAttempts += 1;
         clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = setTimeout(() => this.connectWebSocket(), 1500);
+        this.reconnectTimer = setTimeout(() => this.connectWebSocket(), delay);
       }
     };
   }
@@ -1651,19 +1876,37 @@ class TabletopApp {
   sendAction(action, payload = {}) {
     return new Promise((resolve) => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        if (this.auth && !this.reconnectTimer) {
+          this.connectWebSocket();
+        }
         this.showToast("Reconnecting to host laptop...", "warning");
         resolve({ ok: false, error: "Not connected" });
         return;
       }
       const id = `m_${this.msgCounter++}`;
       this.pendingAcks.set(id, resolve);
-      this.ws.send(JSON.stringify({ id, action, payload }));
+      try {
+        this.ws.send(JSON.stringify({ id, action, payload }));
+      } catch {
+        this.pendingAcks.delete(id);
+        this.connectWebSocket();
+        resolve({ ok: false, error: "Send failed — reconnecting..." });
+        return;
+      }
       setTimeout(() => {
         if (this.pendingAcks.has(id)) {
           this.pendingAcks.delete(id);
-          resolve({ ok: true });
+          this._sendHeartbeatPing(2500);
+          try {
+            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+              this.ws.send(JSON.stringify({ action: "request_state", payload: {} }));
+            }
+          } catch {
+            this.connectWebSocket();
+          }
+          resolve({ ok: false, timed_out: true, error: "No response from host — resyncing..." });
         }
-      }, 4000);
+      }, 5000);
     });
   }
 
@@ -2042,9 +2285,12 @@ class TabletopApp {
           be: s.builder_encounters,
           abc: s.active_builder_combat,
           aid: s.active_map_id,
+          own: Boolean(s.viewer?.is_active_encounter_owner),
+          ie: Boolean(s.settings?.initiative_enabled),
+          aoe: am ? (s.aoe_templates || []).filter((a) => a.map_id === am.id).length : 0,
           apr: (s.approvals || []).filter((a) => a.action_type === "load_builder_encounter").map((a) => [a.id, a.payload?.encounter_id]),
           p: (s.players || []).map((x) => [x.id, x.name, x.sheet?.character_name, x.color]),
-          lt: am && am.map_kind === "builder_encounter" ? (s.tokens || []).filter((t) => t.map_id === am.id).map((t) => [t.id, t.name, t.faction, t.owner_player_id, t.x, t.y]) : [],
+          lt: am && am.map_kind === "builder_encounter" ? (s.tokens || []).filter((t) => t.map_id === am.id).map((t) => [t.id, t.name, t.faction, t.owner_player_id, t.x, t.y, t.hp, t.max_hp, t.hidden, t.size]) : [],
         });
       }
       case "dictionary":
@@ -2062,15 +2308,16 @@ class TabletopApp {
     const sig = this._panelSliceSignature(this.activePanel);
     if (!force && sig === this._lastRenderSigs.panel) return;
 
-    // Never clobber an active form/search input while typing in any inspector panel!
+    // Never clobber an active text input while typing in any inspector panel (checkboxes/buttons/sliders stay live!)
     const activeEl = document.activeElement;
     const isTypingInPanel =
       !force &&
       activeEl &&
       body.contains(activeEl) &&
-      ["INPUT", "TEXTAREA", "SELECT"].includes(activeEl.tagName);
+      this._isTextEntryEl(activeEl);
 
     if (this.activePanel === "upgrades" && isTypingInPanel && this.upgradesCtrl.showForm) {
+      this._pendingPanelRender = true;
       return;
     }
     if (
@@ -2086,9 +2333,11 @@ class TabletopApp {
         this.activePanel === "encounter-builder") &&
       isTypingInPanel
     ) {
+      this._pendingPanelRender = true;
       return;
     }
 
+    this._pendingPanelRender = false;
     this._lastRenderSigs.panel = sig;
     const prevScroll = body.scrollTop;
 
@@ -2268,9 +2517,10 @@ class TabletopApp {
     const bar = document.getElementById("initiative-bar");
     const settings = this.state?.settings || {};
     const isDM = this.state?.viewer?.role === "dm";
+    const canManageInit = isDM || Boolean(this.state?.viewer?.is_active_encounter_owner);
     const myPid = this.state?.viewer?.player_id;
     const init = this.state?.initiative || { round: 1, active_index: 0, entries: [] };
-    const sig = JSON.stringify({ en: !!settings.initiative_enabled, isDM, myPid, init });
+    const sig = JSON.stringify({ en: !!settings.initiative_enabled, isDM, canManageInit, myPid, init });
     if (sig === this._lastRenderSigs.init) return;
     this._lastRenderSigs.init = sig;
 
@@ -2289,7 +2539,7 @@ class TabletopApp {
     if (!activeEntryId && entries.length > 0) activeEntryId = entries[init.active_index % entries.length]?.id || null;
     const activeEntry = entries.find((e) => e.id === activeEntryId) || null;
     const isMyTurn = !isDM && activeEntry && activeEntry.player_id === myPid;
-    const canNext = isDM || (isMyTurn && settings.allow_active_player_next_turn !== false);
+    const canNext = canManageInit || (isMyTurn && settings.allow_active_player_next_turn !== false);
 
     if (activeEntryId && activeEntry && activeEntryId !== this._lastActiveInitEntryId) {
       const activeIdx = entries.findIndex((e) => e.id === activeEntryId);
@@ -2304,7 +2554,7 @@ class TabletopApp {
         } else if (!isDM && onDeckEntry && onDeckEntry.player_id === myPid) {
           msg = `ON DECK — You're up next after ${activeEntry.name}!`;
           cls += " turn-ondeck";
-        } else if (isDM) {
+        } else if (canManageInit) {
           msg = `Turn: ${activeEntry.name}${onDeckEntry ? ` · On Deck: ${onDeckEntry.name}` : ""}`;
         }
         if (msg) {
@@ -2333,7 +2583,7 @@ class TabletopApp {
                 <span class="init-val">${e.value}</span>
                 <span>${renderShortName(e.name, 10)}</span>
                 ${isActive ? `<span style="font-size:10px; opacity:0.85;">${!isDM && e.player_id === myPid ? "YOUR TURN" : "TURN"}</span>` : ""}
-                ${isDM ? `<button type="button" class="btn btn-ghost btn-xs" style="padding:0 3px; color:inherit;" data-init-rm="${esc(e.id)}">✕</button>` : ""}
+                ${canManageInit ? `<button type="button" class="btn btn-ghost btn-xs" style="padding:0 3px; color:inherit;" data-init-rm="${esc(e.id)}">✕</button>` : ""}
               </div>`;
           })
           .join("")
@@ -2343,11 +2593,11 @@ class TabletopApp {
       <span class="badge badge-accent">Rd ${init.round || 1}</span>
       <div class="init-list">${chipsHtml}</div>
       <div style="display:flex; align-items:center; gap:5px; flex-shrink:0;">
-        <button id="btn-init-submit" class="btn btn-xs" type="button">${isDM ? "+ Init" : "My Init"}</button>
-        ${isDM ? `<button id="btn-init-roll-all" class="btn btn-xs" type="button">Auto-Roll</button>` : ""}
-        ${isDM ? `<button id="btn-init-prev" class="btn btn-xs" type="button">◀</button>` : ""}
+        <button id="btn-init-submit" class="btn btn-xs" type="button">${canManageInit ? "+ Init" : "My Init"}</button>
+        ${canManageInit ? `<button id="btn-init-roll-all" class="btn btn-xs" type="button">Auto-Roll</button>` : ""}
+        ${canManageInit ? `<button id="btn-init-prev" class="btn btn-xs" type="button">◀</button>` : ""}
         ${canNext ? `<button id="btn-init-next" class="btn btn-primary btn-xs" type="button">${isMyTurn ? "End Turn →" : "Next →"}</button>` : ""}
-        ${isDM ? `<button id="btn-init-clear" class="btn btn-ghost btn-xs" type="button">Clear</button>` : ""}
+        ${canManageInit ? `<button id="btn-init-clear" class="btn btn-ghost btn-xs" type="button">Clear</button>` : ""}
       </div>
     `;
 
@@ -2356,24 +2606,24 @@ class TabletopApp {
     bar.querySelector("#btn-init-roll-all")?.addEventListener("click", () => this.sendAction("initiative_roll_all_tokens"));
     bar.querySelector("#btn-init-clear")?.addEventListener("click", () => this.sendAction("initiative_clear"));
     bar.querySelectorAll("[data-init-rm]").forEach((btn) => btn.addEventListener("click", () => this.sendAction("initiative_remove", { entry_id: btn.dataset.initRm })));
-    bar.querySelector("#btn-init-submit")?.addEventListener("click", () => this.openInitiativeModal(isDM));
+    bar.querySelector("#btn-init-submit")?.addEventListener("click", () => this.openInitiativeModal(canManageInit));
   }
 
-  openInitiativeModal(isDM) {
+  openInitiativeModal(canManageInit) {
     const state = this.state;
-    const me = !isDM ? (state.players || []).find((p) => p.id === state.viewer?.player_id) : null;
+    const me = !canManageInit ? (state.players || []).find((p) => p.id === state.viewer?.player_id) : null;
     const myBonus = Number(me?.sheet?.initiative_bonus || 0);
-    const tokenOpts = isDM
+    const tokenOpts = canManageInit
       ? [`<option value="">Custom Name...</option>`]
           .concat((state.tokens || []).filter((t) => t.map_id === state.active_map_id).map((t) => `<option value="${esc(t.id)}">${esc(t.name)} (${esc(t.faction)})</option>`))
           .join("")
       : "";
 
     this.openModal(
-      isDM ? "Add / Roll Initiative" : "Roll or Enter Initiative",
+      canManageInit ? "Add / Roll Initiative" : "Roll or Enter Initiative",
       `<div class="form-stack">
         ${
-          isDM
+          canManageInit
             ? `<div class="form-row">
                 <div><label class="field-label">Map Token</label><select id="ini-tok-sel" class="select" style="width:100%">${tokenOpts}</select></div>
                 <div><label class="field-label">Or Name</label><input id="ini-name" class="input" style="width:100%" placeholder="Goblin Boss" /></div>
@@ -2398,7 +2648,7 @@ class TabletopApp {
         </div>
       </div>`,
       (root) => {
-        const buildBase = () => (!isDM ? {} : { token_id: root.querySelector("#ini-tok-sel").value || null, name: root.querySelector("#ini-name").value.trim(), faction: root.querySelector("#ini-faction").value, bonus: Number(root.querySelector("#ini-bonus").value || 0) });
+        const buildBase = () => (!canManageInit ? {} : { token_id: root.querySelector("#ini-tok-sel").value || null, name: root.querySelector("#ini-name").value.trim(), faction: root.querySelector("#ini-faction").value, bonus: Number(root.querySelector("#ini-bonus").value || 0) });
         root.querySelector("#btn-ini-digital").addEventListener("click", async () => {
           const res = await this.sendAction("initiative_submit", { ...buildBase(), source: "digital" });
           if (res?.ok) this.closeModal();

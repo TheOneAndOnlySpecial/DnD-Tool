@@ -571,6 +571,335 @@ class TabletopEndToEndTest(unittest.TestCase):
                 txt = p.read_text(encoding="utf-8", errors="ignore")
                 self.assertNotIn(forbidden_prefix, txt, f"Hardcoded sandbox path in {rel}")
 
+    def test_ro_v222_sync_resilience_rev_heartbeat_and_dead_socket(self) -> None:
+        """Verify state_rev monotonicity, pong rev, request_state, pop-out dedup, dead-socket active closure, and frontend sync contract."""
+        import asyncio
+        from server.state import CampaignManager, ClientConnection
+
+        # 1. Live WebSocket state_rev, ping/pong rev, request_state, and pop-out dedup
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        dm_tok = dm_auth["token"]
+        http_json("POST", "/api/demo/populate", {}, headers={"X-DM-Token": dm_tok})
+        _, lobby = http_json("GET", "/api/lobby")
+        p1_id = lobby["players"][0]["id"]
+        _, p1_auth = http_json("POST", "/api/auth/player", {"player_id": p1_id})
+
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_tok}", timeout=5)
+        ws_p1 = websocket.create_connection(
+            f"{WS_URL}?role=player&player_id={p1_id}&token={p1_auth['token']}", timeout=5
+        )
+        ws_pop = websocket.create_connection(
+            f"{WS_URL}?role=dm&token={dm_tok}&popout=1&view=player", timeout=5
+        )
+        try:
+            dm_st = ws_recv_until(ws_dm, "state")["data"]
+            p1_st = ws_recv_until(ws_p1, "state")["data"]
+            pop_st = ws_recv_until(ws_pop, "state")["data"]
+            self.assertIsInstance(dm_st.get("state_rev"), int)
+            self.assertIsInstance(p1_st.get("state_rev"), int)
+            self.assertIsInstance(pop_st.get("state_rev"), int)
+            rev0 = p1_st["state_rev"]
+
+            # Drain any pending initial connection broadcast triggered when ws_pop joined
+            ws_p1.settimeout(0.25)
+            while True:
+                try:
+                    fr = json.loads(ws_p1.recv())
+                    if fr.get("type") == "state":
+                        rev0 = fr["data"]["state_rev"]
+                except Exception:
+                    break
+            ws_p1.settimeout(5)
+
+            # Trigger mutation via DM -> player receives strictly higher state_rev
+            ack_m, _ = ws_call(ws_dm, "sr1", "update_settings", {"campaign_name": "Sync Test Table"})
+            self.assertTrue(ack_m["ok"])
+            p1_frame = ws_recv_until(ws_p1, "state")["data"]
+            self.assertGreater(p1_frame["state_rev"], rev0)
+            self.assertEqual(p1_frame["settings"]["campaign_name"], "Sync Test Table")
+
+            # Non-map change (DM scratchpad) must NOT spam unchanged popout window even though state_rev bumped
+            ws_pop.settimeout(0.35)
+            while True:
+                try:
+                    ws_pop.recv()
+                except Exception:
+                    break
+            ack_sp, _ = ws_call(ws_dm, "sr2", "update_dm_scratchpad", {"content": "Secret note only"})
+            self.assertTrue(ack_sp["ok"])
+            pop_spammed = False
+            try:
+                fr = json.loads(ws_pop.recv())
+                if fr.get("type") == "state":
+                    pop_spammed = True
+            except Exception:
+                pass
+            self.assertFalse(pop_spammed, "Pop-out received redundant state frame on DM scratchpad edit")
+            ws_pop.settimeout(5)
+
+            # Ping returns pong carrying latest state_rev >= player's last rev
+            ws_p1.send(json.dumps({"id": "hb_1", "action": "ping", "payload": {}}))
+            pong = ws_recv_until(ws_p1, "pong", "hb_1")
+            self.assertGreaterEqual(pong["state_rev"], p1_frame["state_rev"])
+
+            # request_state forces a fresh state frame + ack
+            ws_pop.send(json.dumps({"id": "rs_1", "action": "request_state", "payload": {}}))
+            forced_pop = ws_recv_until(ws_pop, "state")["data"]
+            self.assertEqual(forced_pop["state_rev"], pong["state_rev"])
+            rs_ack = ws_recv_until(ws_pop, "ack", "rs_1")
+            self.assertTrue(rs_ack["ok"])
+
+            # Unknown/bad action keeps WebSocket alive and responds with ok=False
+            bad_ack, _ = ws_call(ws_p1, "bad_1", "nonexistent_action_xyz", {"x": 1})
+            self.assertFalse(bad_ack["ok"])
+            ws_p1.send(json.dumps({"id": "hb_2", "action": "ping", "payload": {}}))
+            self.assertEqual(ws_recv_until(ws_p1, "pong", "hb_2")["type"], "pong")
+        finally:
+            ws_pop.close()
+            ws_p1.close()
+            ws_dm.close()
+
+        # 2. Direct unit test: dead socket is actively closed & removed while healthy client still gets broadcast
+        with tempfile.TemporaryDirectory() as tmpd:
+            mgr = CampaignManager(Path(tmpd) / "dead.db", dm_pin="1234")
+
+            class _FakeWS:
+                def __init__(self, fail_send: bool = False) -> None:
+                    self.fail_send = fail_send
+                    self.sent: list[dict] = []
+                    self.closed = False
+                    self.close_code = None
+
+                async def send_json(self, payload: dict) -> None:
+                    if self.fail_send:
+                        raise RuntimeError("Simulated Wi-Fi drop")
+                    self.sent.append(payload)
+
+                async def close(self, code: int = 1000, reason: str = "") -> None:
+                    self.closed = True
+                    self.close_code = code
+
+            dead_ws = _FakeWS(fail_send=True)
+            good_ws = _FakeWS(fail_send=False)
+            c_dead = ClientConnection(ws=dead_ws, role="dm")  # type: ignore[arg-type]
+            c_good = ClientConnection(ws=good_ws, role="dm")  # type: ignore[arg-type]
+            mgr.connections = [c_dead, c_good]
+
+            async def _run() -> None:
+                await mgr.broadcast_state()
+
+            asyncio.run(_run())
+            self.assertTrue(dead_ws.closed, "Dead socket must be actively closed so client reconnects")
+            self.assertEqual(dead_ws.close_code, 1011)
+            self.assertTrue(c_dead._closed)
+            self.assertNotIn(c_dead, mgr.connections)
+            self.assertIn(c_good, mgr.connections)
+            self.assertEqual(len(good_ws.sent), 1)
+            self.assertEqual(good_ws.sent[0]["type"], "state")
+
+        # 3. Frontend sync resilience contract checks
+        app_js = (PROJECT_DIR / "static" / "js" / "app.js").read_text(encoding="utf-8")
+        for needle in (
+            "_startWsHeartbeat()",
+            "requestStateSync(",
+            "_lastStateRev",
+            "_initRecoveryListeners()",
+            "_isTextEntryEl(",
+            "_pendingPanelRender",
+            'window.addEventListener("online"',
+            'window.addEventListener("pageshow"',
+            'action: "request_state"',
+        ):
+            self.assertIn(needle, app_js, f"Missing sync resilience symbol in app.js: {needle}")
+        map_js = (PROJECT_DIR / "static" / "js" / "map.js").read_text(encoding="utf-8")
+        for needle in ("invalidateAllCaches()", "_hashStrokeList(", "img.onerror", 'window.addEventListener("blur"'):
+            self.assertIn(needle, map_js, f"Missing map sync resilience symbol in map.js: {needle}")
+        dm_js = (PROJECT_DIR / "static" / "js" / "dm.js").read_text(encoding="utf-8")
+        self.assertIn('id="btn-sync-now"', dm_js)
+
+    def test_rp_v23_encounter_owner_dm_perms_and_aoe_edge_removal(self):
+        """Verify v2.3 active Encounter Builder owner gets DM-like perms (no Fog), non-owner isolation, player restore on close, and AoE edge/remove-all perms."""
+        def _sync_state(ws, req_id):
+            ack, latest_state = ws_call(ws, req_id, "request_state", {})
+            self.assertTrue(ack["ok"])
+            if latest_state is not None:
+                return latest_state
+            return ws_recv_until(ws, "state")["data"]
+
+        _, dm_auth = http_json("POST", "/api/auth/dm", {"pin": "4242"})
+        ws_dm = websocket.create_connection(f"{WS_URL}?role=dm&token={dm_auth['token']}", timeout=5)
+        ws_alice = None
+        ws_bob = None
+        ws_carol = None
+        try:
+            ws_recv_until(ws_dm, "state")
+            ws_call(ws_dm, "v23_reset", "reset_campaign", {})
+
+            _, alice_auth = http_json("POST", "/api/auth/player", {"name": "Alice", "character_name": "Aria"})
+            _, bob_auth = http_json("POST", "/api/auth/player", {"name": "Bob", "character_name": "Bram"})
+            _, carol_auth = http_json("POST", "/api/auth/player", {"name": "Carol", "character_name": "Cora"})
+            alice_id = alice_auth["player_id"]
+            bob_id = bob_auth["player_id"]
+            carol_id = carol_auth["player_id"]
+
+            ws_alice = websocket.create_connection(f"{WS_URL}?role=player&player_id={alice_id}&token={alice_auth['token']}", timeout=5)
+            ws_bob = websocket.create_connection(f"{WS_URL}?role=player&player_id={bob_id}&token={bob_auth['token']}", timeout=5)
+            ws_carol = websocket.create_connection(f"{WS_URL}?role=player&player_id={carol_id}&token={carol_auth['token']}", timeout=5)
+            ws_recv_until(ws_alice, "state")
+            ws_recv_until(ws_bob, "state")
+            ws_recv_until(ws_carol, "state")
+
+            # Assign Alice and Carol as Encounter Builders; Bob stays normal player
+            self.assertTrue(ws_call(ws_dm, "v23_eb_a", "update_player_permissions", {"player_id": alice_id, "permissions": {"is_encounter_builder": True}})[0]["ok"])
+            self.assertTrue(ws_call(ws_dm, "v23_eb_c", "update_player_permissions", {"player_id": carol_id, "permissions": {"is_encounter_builder": True}})[0]["ok"])
+
+            # Before any encounter is loaded: Alice is NOT active encounter owner
+            st_a_before = _sync_state(ws_alice, "v23_sa_pre")
+            self.assertFalse(st_a_before["viewer"].get("is_active_encounter_owner", False))
+            starter_enemy = next(t for t in st_a_before["tokens"] if t["faction"] == "enemy")
+            self.assertIsNone(starter_enemy.get("hp"))
+            self.assertFalse(ws_call(ws_alice, "v23_pre_add", "add_token", {"name": "No", "faction": "enemy"})[0]["ok"])
+            self.assertFalse(ws_call(ws_alice, "v23_pre_upd", "update_token", {"token_id": starter_enemy["id"], "hp_delta": -5})[0]["ok"])
+            bob_sheet = next(p for p in _sync_state(ws_dm, "v23_sdm_pre")["players"] if p["id"] == bob_id)["sheet"]
+            self.assertFalse(ws_call(ws_alice, "v23_pre_sh", "update_sheet", {"player_id": bob_id, "sheet": bob_sheet})[0]["ok"])
+
+            # Alice creates an encounter and requests load; DM approves
+            ack_cr, _ = ws_call(ws_alice, "v23_cr", "builder_create_encounter", {"name": "Bridge Brawl", "background_id": "bridge", "include_party": True})
+            self.assertTrue(ack_cr["ok"])
+            enc_id = ack_cr["encounter"]["id"]
+            ack_req, _ = ws_call(ws_alice, "v23_req", "builder_request_load_encounter", {"encounter_id": enc_id})
+            self.assertTrue(ack_req["ok"])
+            st_dm_ap = _sync_state(ws_dm, "v23_sdm_ap")
+            ap = next(a for a in st_dm_ap["approvals"] if a["action_type"] == "load_builder_encounter" and a["payload"].get("encounter_id") == enc_id)
+            ack_res, _ = ws_call(ws_dm, "v23_ap", "resolve_approval", {"request_id": ap["id"], "approved": True})
+            self.assertTrue(ack_res["ok"])
+
+            # During Alice's active encounter: Alice gets DM-like permissions (NO Fog)
+            st_a_live = _sync_state(ws_alice, "v23_sa_live")
+            self.assertTrue(st_a_live["viewer"].get("is_active_encounter_owner", False))
+            live_map_id = st_a_live["active_map_id"]
+
+            # Add enemy (with hidden flag) + ally + chest + decoration to verify owner sees full stats & hidden items
+            ack_add_e, _ = ws_call(ws_alice, "v23_add_e", "add_token", {"map_id": live_map_id, "name": "Hobgoblin", "faction": "enemy", "hp": 30, "max_hp": 30, "ac": 16, "hidden": True, "notes": "Secret flank"})
+            self.assertTrue(ack_add_e["ok"])
+            e_id = ack_add_e["token"]["id"]
+            ack_add_ally, _ = ws_call(ws_alice, "v23_add_ally", "add_token", {"map_id": live_map_id, "name": "Scout", "faction": "ally", "hp": 18, "max_hp": 18})
+            self.assertTrue(ack_add_ally["ok"])
+            ally_id = ack_add_ally["token"]["id"]
+
+            ack_ch, _ = ws_call(ws_alice, "v23_add_ch", "add_chest", {"map_id": live_map_id, "name": "Hidden Crate", "hidden": True, "notes": "Trap"})
+            self.assertTrue(ack_ch["ok"])
+            ch_id = ack_ch["chest"]["id"]
+            ack_dec, _ = ws_call(ws_alice, "v23_add_dec", "add_map_decoration", {"map_id": live_map_id, "kind": "trap", "hidden": True})
+            self.assertTrue(ack_dec["ok"])
+
+            st_a_live2 = _sync_state(ws_alice, "v23_sa_live2")
+            e_view = next(t for t in st_a_live2["tokens"] if t["id"] == e_id)
+            self.assertEqual(e_view["hp"], 30)
+            self.assertEqual(e_view["ac"], 16)
+            self.assertEqual(e_view["notes"], "Secret flank")
+            self.assertTrue(any(c["id"] == ch_id for c in st_a_live2["chests"]))
+            live_m_view = next(m for m in st_a_live2["maps"] if m["id"] == live_map_id)
+            self.assertTrue(any(d["id"] == ack_dec["decoration"]["id"] for d in live_m_view["decorations"]))
+            bob_p_view = next(p for p in st_a_live2["players"] if p["id"] == bob_id)
+            self.assertFalse(bob_p_view.get("is_readonly", True))
+
+            # Update enemy & Bob's player token + duplicate enemy
+            self.assertTrue(ws_call(ws_alice, "v23_upd_e", "update_token", {"token_id": e_id, "hp_delta": -7, "size": "large", "hidden": False})[0]["ok"])
+            bob_tok = next(t for t in st_a_live2["tokens"] if t.get("owner_player_id") == bob_id)
+            self.assertTrue(ws_call(ws_alice, "v23_upd_b", "update_token", {"token_id": bob_tok["id"], "hp_delta": -3})[0]["ok"])
+            ack_dup, _ = ws_call(ws_alice, "v23_dup", "duplicate_token", {"token_id": e_id})
+            self.assertTrue(ack_dup["ok"])
+            dup_id = ack_dup["token"]["id"]
+
+            # Update Bob's sheet & quick_hp
+            bob_sh_edit = dict(bob_p_view["sheet"])
+            bob_sh_edit["hp"] = 12
+            self.assertTrue(ws_call(ws_alice, "v23_sh_b", "update_sheet", {"player_id": bob_id, "sheet": bob_sh_edit})[0]["ok"])
+            self.assertTrue(ws_call(ws_alice, "v23_qhp_b", "quick_hp", {"player_id": bob_id, "mode": "damage", "amount": 2})[0]["ok"])
+
+            # Delete Bob's player token, re-add via builder_live_add_token, add custom HP enemy
+            self.assertTrue(ws_call(ws_alice, "v23_del_b", "delete_token", {"token_id": bob_tok["id"]})[0]["ok"])
+            self.assertTrue(ws_call(ws_alice, "v23_readd_b", "builder_live_add_token", {"faction": "player", "owner_player_id": bob_id})[0]["ok"])
+            ack_live_e, _ = ws_call(ws_alice, "v23_live_e", "builder_live_add_token", {"faction": "enemy", "name": "Orc", "hp": 25, "max_hp": 25, "ac": 13, "count": 1})
+            self.assertTrue(ack_live_e["ok"])
+            orc_id = ack_live_e["token_ids"][0]
+
+            # Initiative, chest update/delete, ping recenter, batch ops
+            self.assertTrue(ws_call(ws_alice, "v23_it", "initiative_toggle", {"enabled": True})[0]["ok"])
+            self.assertTrue(ws_call(ws_alice, "v23_ir", "initiative_roll_all_tokens", {})[0]["ok"])
+            self.assertTrue(ws_call(ws_alice, "v23_in", "initiative_next", {})[0]["ok"])
+            self.assertTrue(ws_call(ws_alice, "v23_ic", "initiative_clear", {})[0]["ok"])
+            self.assertTrue(ws_call(ws_alice, "v23_uch", "update_chest", {"chest_id": ch_id, "locked": True})[0]["ok"])
+            self.assertTrue(ws_call(ws_alice, "v23_dch", "delete_chest", {"chest_id": ch_id})[0]["ok"])
+            self.assertTrue(ws_call(ws_alice, "v23_png", "map_ping", {"map_id": live_map_id, "x": 300, "y": 300, "recenter": True})[0]["ok"])
+            self.assertTrue(ws_call(ws_alice, "v23_bupd", "batch_update_tokens", {"token_ids": [e_id, dup_id], "patch": {"hp_delta": -2}})[0]["ok"])
+            self.assertTrue(ws_call(ws_alice, "v23_bdel", "batch_delete_tokens", {"token_ids": [dup_id, ally_id, orc_id]})[0]["ok"])
+            self.assertTrue(ws_call(ws_alice, "v23_del_e", "delete_token", {"token_id": e_id})[0]["ok"])
+
+            # Strictly NO Fog of War & NO close_builder_combat for Alice
+            self.assertFalse(ws_call(ws_alice, "v23_fog_no", "fog_stroke", {"map_id": live_map_id, "op": "reveal_all"})[0]["ok"])
+            self.assertFalse(ws_call(ws_alice, "v23_fmap_no", "update_map", {"map_id": live_map_id, "fog_enabled": True})[0]["ok"])
+            self.assertFalse(ws_call(ws_alice, "v23_cls_no", "close_builder_combat", {})[0]["ok"])
+
+            # Non-owner Encounter Builder (Carol) stays blocked while Alice's encounter is active
+            st_c_live = _sync_state(ws_carol, "v23_sc_live")
+            self.assertFalse(st_c_live["viewer"].get("is_active_encounter_owner", False))
+            self.assertFalse(ws_call(ws_carol, "v23_c_add", "add_token", {"map_id": live_map_id, "name": "Nope", "faction": "enemy"})[0]["ok"])
+            self.assertFalse(ws_call(ws_carol, "v23_c_ladd", "builder_live_add_token", {"name": "Nope", "faction": "enemy"})[0]["ok"])
+            self.assertFalse(ws_call(ws_carol, "v23_c_sh", "update_sheet", {"player_id": bob_id, "sheet": bob_sh_edit})[0]["ok"])
+            bob_live_tok = next(t for t in st_a_live2["tokens"] if t.get("owner_player_id") == bob_id)
+            self.assertFalse(ws_call(ws_carol, "v23_c_upd", "update_token", {"token_id": bob_live_tok["id"], "hp_delta": -1})[0]["ok"])
+
+            # Remove Bob's player token right before close_builder_combat to verify automatic restoration
+            st_a_preclose = _sync_state(ws_alice, "v23_sa_pc")
+            bob_curr = next((t for t in st_a_preclose["tokens"] if t.get("owner_player_id") == bob_id), None)
+            if bob_curr:
+                self.assertTrue(ws_call(ws_alice, "v23_rm_b_pc", "delete_token", {"token_id": bob_curr["id"]})[0]["ok"])
+
+            # DM closes combat -> Bob's token restored, Alice loses owner perms
+            ack_close, _ = ws_call(ws_dm, "v23_close", "close_builder_combat", {})
+            self.assertTrue(ack_close["ok"])
+            st_a_after = _sync_state(ws_alice, "v23_sa_after")
+            self.assertFalse(st_a_after["viewer"].get("is_active_encounter_owner", False))
+            self.assertTrue(any(t.get("owner_player_id") == bob_id for t in st_a_after["tokens"]))
+            self.assertFalse(ws_call(ws_alice, "v23_post_sh", "update_sheet", {"player_id": bob_id, "sheet": bob_sh_edit})[0]["ok"])
+
+            # AoE edge removal & Remove All permissions
+            ret_map_id = st_a_after["active_map_id"]
+            a_bob1 = ws_call(ws_bob, "v23_aoe_b1", "add_aoe_template", {"map_id": ret_map_id, "shape": "circle", "x": 300, "y": 300, "radius_ft": 20})[0]["template"]["id"]
+            a_bob2 = ws_call(ws_bob, "v23_aoe_b2", "add_aoe_template", {"map_id": ret_map_id, "shape": "cube", "x": 500, "y": 300, "radius_ft": 15})[0]["template"]["id"]
+            a_dm1 = ws_call(ws_dm, "v23_aoe_d1", "add_aoe_template", {"map_id": ret_map_id, "shape": "cone", "x": 700, "y": 300, "radius_ft": 30})[0]["template"]["id"]
+
+            # Bob can delete his own single AoE, NOT DM's, and NOT clear all
+            self.assertTrue(ws_call(ws_bob, "v23_aoe_bd1", "delete_aoe_template", {"template_id": a_bob1})[0]["ok"])
+            self.assertFalse(ws_call(ws_bob, "v23_aoe_bd_dm", "delete_aoe_template", {"template_id": a_dm1})[0]["ok"])
+            self.assertFalse(ws_call(ws_bob, "v23_aoe_bclr", "clear_aoe_templates", {"map_id": ret_map_id})[0]["ok"])
+
+            # Alice (Encounter Builder) can delete Bob's remaining AoE AND remove all AoEs
+            self.assertTrue(ws_call(ws_alice, "v23_aoe_ad_b2", "delete_aoe_template", {"template_id": a_bob2})[0]["ok"])
+            st_mid = _sync_state(ws_dm, "v23_aoe_mid")
+            self.assertEqual([a["id"] for a in st_mid.get("aoe_templates", []) if a.get("map_id") == ret_map_id], [a_dm1])
+            self.assertTrue(ws_call(ws_alice, "v23_aoe_aclr", "clear_aoe_templates", {"map_id": ret_map_id})[0]["ok"])
+            st_end = _sync_state(ws_dm, "v23_aoe_end")
+            self.assertEqual([a for a in st_end.get("aoe_templates", []) if a.get("map_id") == ret_map_id], [])
+
+            # Frontend contract checks
+            map_js = (PROJECT_DIR / "static" / "js" / "map.js").read_text(encoding="utf-8")
+            for needle in ("hitTestAoEEdge(", "Remove This AoE", "Remove All AoE", "isActiveEncounterOwner(", "canManageActiveMap("):
+                self.assertIn(needle, map_js, f"Missing v2.3 symbol in map.js: {needle}")
+            index_html = (PROJECT_DIR / "static" / "index.html").read_text(encoding="utf-8")
+            self.assertIn('id="btn-aoe-clear-all" class="btn btn-xs btn-danger-ghost">Remove All</button>', index_html)
+            eb_js = (PROJECT_DIR / "static" / "js" / "encounter_builder.js").read_text(encoding="utf-8")
+            self.assertIn("DM-Mode Active (No Fog)", eb_js)
+        finally:
+            for ws in (ws_dm, ws_alice, ws_bob, ws_carol):
+                if ws:
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+
     def test_security_hardening_srd_enemy_stats_and_path_fog(self):
         """Test security headers, upload validation, SRD compendium, full enemy stat blocks, path fog strokes, and PIN rate limit."""
         # 1. Security headers present on root page

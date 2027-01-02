@@ -276,6 +276,11 @@ export class DMControlsController {
         </div>
 
         <div class="setting-row" style="border-top:1px solid var(--border); padding-top:10px; margin-top:4px;">
+          <div><strong>Live Sync</strong><div class="setting-desc">Force an immediate reconnect &amp; full table resync without refreshing the page.</div></div>
+          <button id="btn-sync-now" class="btn btn-xs" type="button">Sync Now</button>
+        </div>
+
+        <div class="setting-row">
           <div><strong>Leave Table</strong><div class="setting-desc">Return to the Lobby to switch characters or sign in as DM (data stays saved).</div></div>
           <button id="btn-leave-seat" class="btn btn-xs btn-danger-ghost" type="button">Leave Table</button>
         </div>
@@ -442,6 +447,10 @@ export class DMControlsController {
     });
     container.querySelectorAll("[data-pin-toggle]").forEach((btn) => {
       btn.addEventListener("click", () => this.ctx.togglePinRailId?.(btn.dataset.pinToggle));
+    });
+    container.querySelector("#btn-sync-now")?.addEventListener("click", () => {
+      this.ctx.syncNow?.();
+      this.ctx.showToast("Syncing table with host...", "info");
     });
     container.querySelector("#btn-leave-seat")?.addEventListener("click", () => this.ctx.leaveTable?.());
 

@@ -103,6 +103,7 @@ export class BattleMapController {
     this.selectedPortalId = null;
     this.selectedNoGoId = null;
     this.selectedAoEId = null;
+    this._hoveredAoEId = null;
     this.lockProps = (() => {
       try {
         return localStorage.getItem("dnd_lock_props_v22") === "1";
@@ -341,8 +342,12 @@ export class BattleMapController {
 
   _bindEvents() {
     window.addEventListener("resize", () => this.resizeCanvas());
+    window.addEventListener("blur", () => {
+      this._cancelActiveCanvasInteractions();
+    });
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
+        this._cancelActiveCanvasInteractions();
         if (this._rafId) {
           cancelAnimationFrame(this._rafId);
           this._rafId = null;
@@ -356,6 +361,7 @@ export class BattleMapController {
           this._frameCapTimer = null;
         }
       } else {
+        this.resizeCanvas();
         this.requestRender();
       }
     });
@@ -795,8 +801,9 @@ export class BattleMapController {
   deleteSelectedObject() {
     const map = this.getActiveMap();
     const dm = this.isDM();
+    const canManage = this.canManageActiveMap(map);
     if (!map) return false;
-    if (this.selectedTokenIds.size > 1 && dm) {
+    if (this.selectedTokenIds.size > 1 && canManage) {
       const ids = Array.from(this.selectedTokenIds);
       this.ctx.sendAction("batch_delete_tokens", { token_ids: ids });
       this.selectedTokenIds.clear();
@@ -810,7 +817,7 @@ export class BattleMapController {
       this.requestRender();
       return true;
     }
-    if (!dm) {
+    if (!canManage) {
       const isEB = Boolean(this.ctx.getState()?.viewer?.permissions?.is_encounter_builder);
       if (isEB && map.map_kind === "builder_encounter" && this.selectedTokenId) {
         const tok = this.getMapTokens().find((t) => t.id === this.selectedTokenId);
@@ -826,7 +833,7 @@ export class BattleMapController {
     }
     if (this.selectedTokenId) {
       const tok = this.getMapTokens().find((t) => t.id === this.selectedTokenId);
-      if (tok && tok.faction !== "player") {
+      if (tok && (tok.faction !== "player" || map.map_kind === "builder_encounter")) {
         this.ctx.sendAction("delete_token", { token_id: tok.id });
         this.selectedTokenId = null;
         this.selectedTokenIds.clear();
@@ -852,13 +859,88 @@ export class BattleMapController {
       this.renderQuickbar();
       return true;
     }
-    if (this.selectedPortalId) {
+    if (dm && this.selectedPortalId) {
       this.ctx.sendAction("delete_map_portal", { map_id: map.id, portal_id: this.selectedPortalId });
       this.selectedPortalId = null;
       this.renderQuickbar();
       return true;
     }
     return false;
+  }
+
+  _distPointToSegment(px, py, x1, y1, x2, y2) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq < 1e-6) return Math.hypot(px - x1, py - y1);
+    const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+    return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+  }
+
+  _canRemoveAoE(aoe, state = null) {
+    if (!aoe) return false;
+    const st = state || this.ctx.getState();
+    const viewer = st?.viewer || {};
+    if (this.isDM()) return true;
+    if (viewer.permissions?.is_encounter_builder) return true;
+    return Boolean(aoe.created_by_player_id && aoe.created_by_player_id === viewer.player_id);
+  }
+
+  hitTestAoEEdge(wx, wy, map) {
+    if (!map) return null;
+    const state = this.ctx.getState();
+    const list = (state?.aoe_templates || []).filter((a) => a.map_id === map.id);
+    if (!list.length) return null;
+    const gs = Number(map.grid_size || 64);
+    const tol = Math.max(12, 14 / Math.max(0.4, this.zoom)) + this._touchHitPad();
+    for (let i = list.length - 1; i >= 0; i--) {
+      const a = list[i];
+      const rPx = Math.max(12, (Number(a.radius_ft || 20) / 5) * gs);
+      const ang = a.tx !== null && a.tx !== undefined ? Math.atan2(a.ty - a.y, a.tx - a.x) : 0;
+      if (a.shape === "circle") {
+        if (Math.abs(Math.hypot(wx - a.x, wy - a.y) - rPx) <= tol) return a;
+      } else if (a.shape === "cube") {
+        const x1 = a.x;
+        const y1 = a.y;
+        const x2 = a.x + rPx;
+        const y2 = a.y + rPx;
+        const dTop = this._distPointToSegment(wx, wy, x1, y1, x2, y1);
+        const dRight = this._distPointToSegment(wx, wy, x2, y1, x2, y2);
+        const dBot = this._distPointToSegment(wx, wy, x2, y2, x1, y2);
+        const dLeft = this._distPointToSegment(wx, wy, x1, y2, x1, y1);
+        if (Math.min(dTop, dRight, dBot, dLeft) <= tol) return a;
+      } else if (a.shape === "cone") {
+        const halfSpread = Math.atan(0.5);
+        const e1x = a.x + Math.cos(ang - halfSpread) * rPx;
+        const e1y = a.y + Math.sin(ang - halfSpread) * rPx;
+        const e2x = a.x + Math.cos(ang + halfSpread) * rPx;
+        const e2y = a.y + Math.sin(ang + halfSpread) * rPx;
+        const dSide1 = this._distPointToSegment(wx, wy, a.x, a.y, e1x, e1y);
+        const dSide2 = this._distPointToSegment(wx, wy, a.x, a.y, e2x, e2y);
+        if (Math.min(dSide1, dSide2) <= tol) return a;
+        const dist = Math.hypot(wx - a.x, wy - a.y);
+        if (Math.abs(dist - rPx) <= tol) {
+          let diff = Math.atan2(wy - a.y, wx - a.x) - ang;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          if (Math.abs(diff) <= halfSpread + 0.08) return a;
+        }
+      } else if (a.shape === "line") {
+        const hw = Math.max(10, ((Number(a.width_ft || 5) / 5) * gs) / 2);
+        const cos = Math.cos(-ang);
+        const sin = Math.sin(-ang);
+        const dx = wx - a.x;
+        const dy = wy - a.y;
+        const lx = dx * cos - dy * sin;
+        const ly = dx * sin + dy * cos;
+        const dTop = this._distPointToSegment(lx, ly, 0, -hw, rPx, -hw);
+        const dRight = this._distPointToSegment(lx, ly, rPx, -hw, rPx, hw);
+        const dBot = this._distPointToSegment(lx, ly, rPx, hw, 0, hw);
+        const dLeft = this._distPointToSegment(lx, ly, 0, hw, 0, -hw);
+        if (Math.min(dTop, dRight, dBot, dLeft) <= tol) return a;
+      }
+    }
+    return null;
   }
 
   _drawAoELayer(g, map) {
@@ -888,11 +970,16 @@ export class BattleMapController {
       const rPx = Math.max(12, ((Number(a.radius_ft || 20) / 5) * gs));
       const ang = a.tx !== null && a.tx !== undefined ? Math.atan2(a.ty - a.y, a.tx - a.x) : 0;
       const dist = a.tx !== null && a.tx !== undefined ? Math.hypot(a.tx - a.x, a.ty - a.y) : rPx;
+      const isHighlighted = a.id !== "__preview__" && (this.selectedAoEId === a.id || this._hoveredAoEId === a.id);
       g.save();
-      g.globalAlpha = a.id === "__preview__" ? 0.65 : 0.85;
-      g.fillStyle = col + "38";
-      g.strokeStyle = col;
-      g.lineWidth = (this.selectedAoEId === a.id ? 3.5 : 2.2) / Math.max(0.4, this.zoom);
+      g.globalAlpha = a.id === "__preview__" ? 0.65 : isHighlighted ? 0.96 : 0.85;
+      g.fillStyle = col + (isHighlighted ? "46" : "38");
+      g.strokeStyle = isHighlighted ? "#ffffff" : col;
+      g.lineWidth = (isHighlighted ? 3.8 : 2.2) / Math.max(0.4, this.zoom);
+      if (isHighlighted && !this.lowDetail && !this.isPopout) {
+        g.shadowColor = col;
+        g.shadowBlur = 10;
+      }
       g.setLineDash(a.id === "__preview__" ? [8 / Math.max(0.4, this.zoom), 5 / Math.max(0.4, this.zoom)] : []);
       if (a.shape === "circle") {
         const rad = a.id === "__preview__" && dist > 18 ? dist : rPx;
@@ -1214,6 +1301,22 @@ export class BattleMapController {
 
   isDM() {
     return this.ctx.getState()?.viewer?.role === "dm";
+  }
+
+  isActiveEncounterOwner(map = null) {
+    const state = this.ctx.getState();
+    const targetMap = map || this.getActiveMap();
+    return Boolean(
+      state &&
+      state.viewer?.is_active_encounter_owner &&
+      targetMap &&
+      targetMap.map_kind === "builder_encounter" &&
+      state.active_builder_combat?.map_id === targetMap.id
+    );
+  }
+
+  canManageActiveMap(map = null) {
+    return this.isDM() || this.isActiveEncounterOwner(map);
   }
 
   isMasterControlLockedForViewer() {
@@ -1641,7 +1744,7 @@ export class BattleMapController {
       return;
     }
     if (this.draggingToken) {
-      if (!this.isDM() && this.isPointInNoGoZone(map, this.draggingToken.curX, this.draggingToken.curY)) {
+      if (!this.canManageActiveMap(map) && this.isPointInNoGoZone(map, this.draggingToken.curX, this.draggingToken.curY)) {
         this.canvas.style.cursor = "not-allowed";
       } else {
         this.canvas.style.cursor = "grabbing";
@@ -1668,6 +1771,7 @@ export class BattleMapController {
 
     // 4. Active DM drawing / painting tools
     const dm = this.isDM();
+    const canManage = this.canManageActiveMap(map);
     if (
       dm &&
       (this.portalDrawMode !== "off" ||
@@ -1683,7 +1787,7 @@ export class BattleMapController {
     // 5. Context-aware hover hit testing
     const w = this.hoverWorld;
     if (w) {
-      if (dm && this.hitTestResizeHandle(w.x, w.y, map)) {
+      if (canManage && this.hitTestResizeHandle(w.x, w.y, map)) {
         this.canvas.style.cursor = "nwse-resize";
         return;
       }
@@ -1696,11 +1800,11 @@ export class BattleMapController {
       }
       const hitTok = this.hitTestToken(w.x, w.y, map);
       if (hitTok) {
-        this.canvas.style.cursor = dm || hitTok.can_move ? "move" : "pointer";
+        this.canvas.style.cursor = canManage || hitTok.can_move ? "move" : "pointer";
         return;
       }
       if (this.hitTestMarker(w.x, w.y)) {
-        this.canvas.style.cursor = dm ? "move" : "pointer";
+        this.canvas.style.cursor = canManage ? "move" : "pointer";
         return;
       }
       const hitDoor = this.hitTestPortal(w.x, w.y, true);
@@ -1709,10 +1813,10 @@ export class BattleMapController {
         return;
       }
       if (this.hitTestChest(w.x, w.y)) {
-        this.canvas.style.cursor = dm ? "move" : "pointer";
+        this.canvas.style.cursor = canManage ? "move" : "pointer";
         return;
       }
-      if (dm && (this.hitTestDecoration(w.x, w.y) || this.hitTestAnnotation(w.x, w.y))) {
+      if (canManage && (this.hitTestDecoration(w.x, w.y) || this.hitTestAnnotation(w.x, w.y))) {
         this.canvas.style.cursor = "move";
         return;
       }
@@ -2157,7 +2261,7 @@ export class BattleMapController {
   }
 
   hitTestResizeHandle(wx, wy, map) {
-    if (!this.isDM() || !this.selectedTokenId) return null;
+    if (!this.canManageActiveMap(map) || !this.selectedTokenId) return null;
     const tok = this.getMapTokens().find((t) => t.id === this.selectedTokenId);
     if (!tok) return null;
     const hp = this.resizeHandlePos(tok, map);
@@ -2635,10 +2739,11 @@ export class BattleMapController {
       }
     }
 
-    // Hit Room Marker (skipped when DM enables Lock Props so tokens on top always grab cleanly)
-    const hitMk = (this.isDM() && this.lockProps) ? null : this.hitTestMarker(world.x, world.y);
+    const canManage = this.canManageActiveMap(map);
+    // Hit Room Marker (skipped when manager enables Lock Props so tokens on top always grab cleanly)
+    const hitMk = (canManage && this.lockProps) ? null : this.hitTestMarker(world.x, world.y);
     if (hitMk) {
-      if (this.isDM()) {
+      if (canManage) {
         this.selectedMarkerId = hitMk.id;
         this.selectedChestId = null;
         this.selectedTokenId = null;
@@ -2720,7 +2825,7 @@ export class BattleMapController {
       const groupOrigins = {};
       if (this.selectedTokenIds.size > 1) {
         for (const t of this.getMapTokens()) {
-          if (this.selectedTokenIds.has(t.id) && (this.isDM() || t.can_move)) {
+          if (this.selectedTokenIds.has(t.id) && (canManage || t.can_move)) {
             groupOrigins[t.id] = { x: t.x, y: t.y };
           }
         }
@@ -2740,10 +2845,10 @@ export class BattleMapController {
       return;
     }
 
-    // Hit Chest (LMB: DM selects/drags; Player clicks to inspect/loot!)
+    // Hit Chest (LMB: DM/owner selects/drags; Player clicks to inspect/loot!)
     const hitChest = this.hitTestChest(world.x, world.y);
     if (hitChest) {
-      if (this.isDM()) {
+      if (canManage) {
         this.selectedChestId = hitChest.id;
         this.selectedTokenId = null;
         this.selectedTokenIds.clear();
@@ -2765,8 +2870,8 @@ export class BattleMapController {
       return;
     }
 
-    // Hit Decoration / Annotation / Selectable Room Box or No-Go Rect (DM, skipped when Lock Props is ON)
-    if (this.isDM() && !this.lockProps) {
+    // Hit Decoration / Annotation / Selectable Room Box or No-Go Rect (skipped when Lock Props is ON)
+    if (canManage && !this.lockProps) {
       const hitDec = this.hitTestDecoration(world.x, world.y);
       if (hitDec) {
         this.selectedDecorationId = hitDec.id;
@@ -2791,7 +2896,7 @@ export class BattleMapController {
         return;
       }
 
-      // Hit Text Annotation (DM can drag text annotations directly on canvas!)
+      // Hit Text Annotation (can drag text annotations directly on canvas!)
       const hitAnn = this.hitTestAnnotation(world.x, world.y);
       if (hitAnn && hitAnn.kind === "text") {
         this.draggingAnnotation = {
@@ -2808,23 +2913,11 @@ export class BattleMapController {
         return;
       }
 
-      // Click a Room Interaction Box or No-Go Rect to select it (enables corner resize handles!)
-      if (hitDoor && hitDoor.kind === "room_box") {
-        this.selectedPortalId = hitDoor.id;
-        this.selectedNoGoId = null;
-        this.selectedTokenId = null;
-        this.selectedTokenIds.clear();
-        this.selectedDecorationId = null;
-        this.selectedChestId = null;
-        this.selectedMarkerId = null;
-        this.renderQuickbar();
-      } else {
-        const hitNg = [...(map.no_go_strokes || [])]
-          .reverse()
-          .find((s) => s.shape === "rect" && s.mode !== "erase" && world.x >= s.x && world.x <= s.x + s.w && world.y >= s.y && world.y <= s.y + s.h);
-        if (hitNg) {
-          this.selectedNoGoId = hitNg.id;
-          this.selectedPortalId = null;
+      // Click a Room Interaction Box or No-Go Rect to select it (DM only — enables corner resize handles!)
+      if (this.isDM()) {
+        if (hitDoor && hitDoor.kind === "room_box") {
+          this.selectedPortalId = hitDoor.id;
+          this.selectedNoGoId = null;
           this.selectedTokenId = null;
           this.selectedTokenIds.clear();
           this.selectedDecorationId = null;
@@ -2832,8 +2925,22 @@ export class BattleMapController {
           this.selectedMarkerId = null;
           this.renderQuickbar();
         } else {
-          this.selectedPortalId = null;
-          this.selectedNoGoId = null;
+          const hitNg = [...(map.no_go_strokes || [])]
+            .reverse()
+            .find((s) => s.shape === "rect" && s.mode !== "erase" && world.x >= s.x && world.x <= s.x + s.w && world.y >= s.y && world.y <= s.y + s.h);
+          if (hitNg) {
+            this.selectedNoGoId = hitNg.id;
+            this.selectedPortalId = null;
+            this.selectedTokenId = null;
+            this.selectedTokenIds.clear();
+            this.selectedDecorationId = null;
+            this.selectedChestId = null;
+            this.selectedMarkerId = null;
+            this.renderQuickbar();
+          } else {
+            this.selectedPortalId = null;
+            this.selectedNoGoId = null;
+          }
         }
       }
     }
@@ -3124,7 +3231,8 @@ export class BattleMapController {
       return;
     }
 
-    if (this.draggingDecoration && this.isDM()) {
+    const canManage = this.canManageActiveMap(map);
+    if (this.draggingDecoration && canManage) {
       const nx = Math.max(16, Math.min(map.width - 16, world.x - this.draggingDecoration.offsetX));
       const ny = Math.max(16, Math.min(map.height - 16, world.y - this.draggingDecoration.offsetY));
       if (Math.hypot(nx - this.draggingDecoration.startX, ny - this.draggingDecoration.startY) > 4) {
@@ -3137,7 +3245,7 @@ export class BattleMapController {
       return;
     }
 
-    if (this.draggingMarker && this.isDM()) {
+    if (this.draggingMarker && canManage) {
       const nx = Math.max(16, Math.min(map.width - 16, world.x - this.draggingMarker.offsetX));
       const ny = Math.max(16, Math.min(map.height - 16, world.y - this.draggingMarker.offsetY));
       if (Math.hypot(nx - this.draggingMarker.startX, ny - this.draggingMarker.startY) > 4) {
@@ -3150,7 +3258,7 @@ export class BattleMapController {
       return;
     }
 
-    if (this.draggingAnnotation && this.isDM()) {
+    if (this.draggingAnnotation && canManage) {
       const nx = Math.max(20, Math.min(map.width - 20, world.x - this.draggingAnnotation.offsetX));
       const ny = Math.max(20, Math.min(map.height - 20, world.y - this.draggingAnnotation.offsetY));
       if (Math.hypot(nx - this.draggingAnnotation.startX, ny - this.draggingAnnotation.startY) > 4) {
@@ -3176,7 +3284,7 @@ export class BattleMapController {
       return;
     }
 
-    if (this.draggingChest && this.isDM()) {
+    if (this.draggingChest && canManage) {
       let nx = Math.max(20, Math.min(map.width - 20, world.x - this.draggingChest.offsetX));
       let ny = Math.max(20, Math.min(map.height - 20, world.y - this.draggingChest.offsetY));
       if (Math.hypot(nx - this.draggingChest.startX, ny - this.draggingChest.startY) > 4) {
@@ -3187,7 +3295,7 @@ export class BattleMapController {
       this.requestRender();
     }
 
-    // Re-render on plain hover only if brush reticle / live polygon preview is visible or portals are hover-highlighted
+    // Re-render on plain hover only if brush reticle / live polygon preview is visible or portals/AoE edges are hover-highlighted
     const dm = this.isDM();
     if (
       (dm && (this.noGoTool === "brush" || this.noGoTool === "erase" || (map.fog_enabled && (this.fogTool === "reveal" || this.fogTool === "hide")) || this.fogPolyPoints.length > 0))
@@ -3198,6 +3306,15 @@ export class BattleMapController {
       const hitId = hitDoor ? hitDoor.id : null;
       if (hitId !== this._lastHoverPortalId) {
         this._lastHoverPortalId = hitId;
+        this.requestRender();
+      }
+    }
+
+    if (!this.isPopout && !this.draggingToken && !this.panning && !this.resizingToken) {
+      const hitEdge = this.hitTestAoEEdge(world.x, world.y, map);
+      const nextAoeHover = hitEdge && this._canRemoveAoE(hitEdge) ? hitEdge.id : null;
+      if (nextAoeHover !== this._hoveredAoEId) {
+        this._hoveredAoEId = nextAoeHover;
         this.requestRender();
       }
     }
@@ -3414,7 +3531,7 @@ export class BattleMapController {
       this.selectedTokenIds.clear();
       if (maxX - minX >= 8 || maxY - minY >= 8) {
         for (const t of this.getMapTokens()) {
-          if (t.x >= minX && t.x <= maxX && t.y >= minY && t.y <= maxY && (this.isDM() || t.can_move)) {
+          if (t.x >= minX && t.x <= maxX && t.y >= minY && t.y <= maxY && (this.canManageActiveMap(map) || t.can_move)) {
             this.selectedTokenIds.add(t.id);
           }
         }
@@ -3659,7 +3776,7 @@ export class BattleMapController {
     if (this.draggingDecoration && map) {
       const dd = this.draggingDecoration;
       this.draggingDecoration = null;
-      if (dd.moved && this.isDM()) {
+      if (dd.moved && this.canManageActiveMap(map)) {
         await this.ctx.sendAction("update_map_decoration", {
           map_id: map.id,
           decoration_id: dd.decorationId,
@@ -3679,7 +3796,7 @@ export class BattleMapController {
         this.openMarkerQuickModal(mk);
         return;
       }
-      if (dm.moved && this.isDM()) {
+      if (dm.moved && this.canManageActiveMap(map)) {
         await this.ctx.sendAction("update_map_marker", {
           map_id: map.id,
           marker_id: dm.markerId,
@@ -3694,7 +3811,7 @@ export class BattleMapController {
     if (this.draggingAnnotation && map) {
       const da = this.draggingAnnotation;
       this.draggingAnnotation = null;
-      if (da.moved && this.isDM()) {
+      if (da.moved && this.canManageActiveMap(map)) {
         await this.ctx.sendAction("update_map_annotation", {
           map_id: map.id,
           annotation_id: da.annotationId,
@@ -3714,7 +3831,7 @@ export class BattleMapController {
         this.openChestModal(chest);
         return;
       }
-      if (dc.moved && this.isDM()) {
+      if (dc.moved && this.canManageActiveMap(map)) {
         await this.ctx.sendAction("move_chest", { chest_id: dc.chestId, x: Math.round(dc.curX), y: Math.round(dc.curY) });
       }
       this._updateCursor(e);
@@ -3757,7 +3874,7 @@ export class BattleMapController {
       }
 
       // Client-side No-Go Zone check for players (server also enforces!)
-      if (!this.isDM() && this.isPointInNoGoZone(map, fx, fy)) {
+      if (!this.canManageActiveMap(map) && this.isPointInNoGoZone(map, fx, fy)) {
         this._noGoBumpFlashTs = performance.now();
         this.ctx.showToast("Out of bounds — you cannot place your token in a No-Go Zone.", "warning");
         this._updateCursor(e);
@@ -4030,18 +4147,23 @@ export class BattleMapController {
   _openContextMenu(clientX, clientY, wx, wy, map) {
     const dm = this.isDM();
     const state = this.ctx.getState();
+    const isEB = Boolean(state.viewer?.permissions?.is_encounter_builder);
+    const canManage = this.canManageActiveMap(map);
+    const hasMapAoe = (state?.aoe_templates || []).some((a) => a.map_id === map.id);
 
     // 0. Right-click on Room Marker
     const mk = this.hitTestMarker(wx, wy);
     if (mk) {
-      if (dm) {
+      if (canManage) {
         const items = [
-          ...(mk.linked_room_id && mk.linked_room_type !== "none"
+          ...(dm && mk.linked_room_id && mk.linked_room_type !== "none"
             ? [{ label: mk.linked_room_type === "saved_room" ? `Load Room: ${mk.linked_room_name}` : `Toggle Room: ${mk.linked_room_name}`, hint: "Linked", onClick: () => this.triggerMarkerLinkedRoom(mk) }]
             : []),
-          { label: mk.above_fog ? "Move Under Fog of War" : "Show Above Fog of War", hint: "Fog", onClick: () => this.ctx.sendAction("update_map_marker", { map_id: map.id, marker_id: mk.id, above_fog: !mk.above_fog }) },
-          { label: mk.hidden ? "Reveal Marker to Players" : "Make Marker DM-Only", onClick: () => this.ctx.sendAction("update_map_marker", { map_id: map.id, marker_id: mk.id, hidden: !mk.hidden }) },
-          { label: "Duplicate Marker (Adjacent)", onClick: () => this.ctx.sendAction("duplicate_map_marker", { map_id: map.id, marker_id: mk.id }) },
+          ...(dm
+            ? [{ label: mk.above_fog ? "Move Under Fog of War" : "Show Above Fog of War", hint: "Fog", onClick: () => this.ctx.sendAction("update_map_marker", { map_id: map.id, marker_id: mk.id, above_fog: !mk.above_fog }) }]
+            : []),
+          { label: mk.hidden ? "Reveal Marker to Players" : "Hide Marker from Players", onClick: () => this.ctx.sendAction("update_map_marker", { map_id: map.id, marker_id: mk.id, hidden: !mk.hidden }) },
+          ...(dm ? [{ label: "Duplicate Marker (Adjacent)", onClick: () => this.ctx.sendAction("duplicate_map_marker", { map_id: map.id, marker_id: mk.id }) }] : []),
           { label: "Ping & Recenter Players Here", hint: "Show", onClick: () => this.ctx.sendAction("map_ping", { x: mk.x, y: mk.y, map_id: map.id, recenter: true }) },
           { label: "Edit Marker", onClick: () => this.openEditMarkerModal(mk) },
           "---",
@@ -4091,8 +4213,9 @@ export class BattleMapController {
         this.selectedTokenIds.add(tok.id);
       }
       this.renderQuickbar();
-      if (dm) {
+      if (canManage) {
         const barShown = tok.faction === "enemy" ? this._isEnemyBarVisibleToPlayers(tok, state) : true;
+        const canDeleteTok = tok.faction !== "player" || map?.map_kind === "builder_encounter";
         const items = [
           { label: "Damage −5 HP", hint: "HP", onClick: () => this.ctx.sendAction("update_token", { token_id: tok.id, hp_delta: -5 }) },
           { label: "Heal +5 HP", hint: "HP", onClick: () => this.ctx.sendAction("update_token", { token_id: tok.id, hp_delta: 5 }) },
@@ -4118,24 +4241,31 @@ export class BattleMapController {
           { label: "Edit Token Details", onClick: () => this.openEditTokenModal(tok) },
           ...(tok.faction !== "player"
             ? [
-                {
-                  label: "Save to Compendium",
-                  hint: "Bestiary",
-                  onClick: async () => {
-                    const r = await this.ctx.sendAction("save_map_entity_to_compendium", { entity_type: "token", entity_id: tok.id });
-                    if (r?.ok) this.ctx.showToast(`Saved "${r.name || tok.name}" to Enemy Compendium!`, "success");
-                  },
-                },
+                ...(dm
+                  ? [
+                      {
+                        label: "Save to Compendium",
+                        hint: "Bestiary",
+                        onClick: async () => {
+                          const r = await this.ctx.sendAction("save_map_entity_to_compendium", { entity_type: "token", entity_id: tok.id });
+                          if (r?.ok) this.ctx.showToast(`Saved "${r.name || tok.name}" to Enemy Compendium!`, "success");
+                        },
+                      },
+                    ]
+                  : []),
                 { label: "Duplicate (Adjacent)", onClick: () => this.ctx.sendAction("duplicate_token", { token_id: tok.id }) },
+              ]
+            : []),
+          ...(canDeleteTok
+            ? [
                 "---",
-                { label: "Delete Token", danger: true, onClick: () => { this.ctx.sendAction("delete_token", { token_id: tok.id }); this.selectedTokenId = null; this.selectedTokenIds.clear(); this.renderQuickbar(); } },
+                { label: tok.faction === "player" ? "Remove Player from Encounter" : "Delete Token", danger: true, onClick: () => { this.ctx.sendAction("delete_token", { token_id: tok.id }); this.selectedTokenId = null; this.selectedTokenIds.clear(); this.renderQuickbar(); } },
               ]
             : []),
         ];
         this._showContextMenuAt(clientX, clientY, `${tok.name} (${tok.size})`, items);
       } else {
         const isMyTok = tok.owner_player_id && tok.owner_player_id === state.viewer?.player_id;
-        const isEB = Boolean(state.viewer?.permissions?.is_encounter_builder);
         const canRemoveLiveEnemy = isEB && map?.map_kind === "builder_encounter" && tok.faction === "enemy";
         const showSheetOpt = tok.owner_player_id && (!isEB || isMyTok);
         const items = [
@@ -4156,19 +4286,23 @@ export class BattleMapController {
       const items = [
         { label: "Inspect / Open Chest", onClick: () => this.openChestModal(chest) },
         { label: "Loot All → Bag of Holding", onClick: () => this.ctx.sendAction("loot_chest", { chest_id: chest.id, to_type: "shared", to_id: "bag_of_holding" }) },
-        ...(dm
+        ...(canManage
           ? [
               "---",
               { label: chest.locked ? "Unlock Chest" : "Lock Chest", onClick: () => this.ctx.sendAction("update_chest", { chest_id: chest.id, locked: !chest.locked }) },
               { label: chest.hidden ? "Reveal Chest" : "Hide Chest", onClick: () => this.ctx.sendAction("update_chest", { chest_id: chest.id, hidden: !chest.hidden }) },
-              {
-                label: "Save Loot to Compendium",
-                hint: "Items",
-                onClick: async () => {
-                  const r = await this.ctx.sendAction("save_map_entity_to_compendium", { entity_type: "chest", entity_id: chest.id });
-                  if (r?.ok) this.ctx.showToast(`Saved ${r.saved_count || 0} item(s) to Item Compendium!`, "success");
-                },
-              },
+              ...(dm
+                ? [
+                    {
+                      label: "Save Loot to Compendium",
+                      hint: "Items",
+                      onClick: async () => {
+                        const r = await this.ctx.sendAction("save_map_entity_to_compendium", { entity_type: "chest", entity_id: chest.id });
+                        if (r?.ok) this.ctx.showToast(`Saved ${r.saved_count || 0} item(s) to Item Compendium!`, "success");
+                      },
+                    },
+                  ]
+                : []),
               { label: "Duplicate (Adjacent)", onClick: () => this.ctx.sendAction("duplicate_chest", { chest_id: chest.id }) },
               { label: "Ping & Recenter Players Here", hint: "Show", onClick: () => this.ctx.sendAction("map_ping", { x: chest.x, y: chest.y, map_id: map.id, recenter: true }) },
               { label: "Delete Chest", danger: true, onClick: () => { this.ctx.sendAction("delete_chest", { chest_id: chest.id }); this.selectedChestId = null; this.renderQuickbar(); } },
@@ -4179,9 +4313,9 @@ export class BattleMapController {
       return;
     }
 
-    // 2a. Right-click on Decoration (DM)
-    const dec = dm ? this.hitTestDecoration(wx, wy) : null;
-    if (dm && dec) {
+    // 2a. Right-click on Decoration (DM or active encounter owner)
+    const dec = canManage ? this.hitTestDecoration(wx, wy) : null;
+    if (canManage && dec) {
       const meta = DECORATION_CATALOG.find((c) => c.kind === dec.kind);
       this._showContextMenuAt(clientX, clientY, `Prop: ${dec.label || meta?.name || dec.kind}`, [
         { label: "Rotate +45°", hint: "R", onClick: () => this.ctx.sendAction("update_map_decoration", { map_id: map.id, decoration_id: dec.id, rotation: (Number(dec.rotation || 0) + 45) % 360 }) },
@@ -4191,14 +4325,18 @@ export class BattleMapController {
         { label: "Scale Larger (+0.25×)", onClick: () => this.ctx.sendAction("update_map_decoration", { map_id: map.id, decoration_id: dec.id, scale: Math.min(3.0, Number(dec.scale || 1) + 0.25) }) },
         { label: dec.hidden ? "Reveal to Players" : "Hide from Players", onClick: () => this.ctx.sendAction("update_map_decoration", { map_id: map.id, decoration_id: dec.id, hidden: !dec.hidden }) },
         "---",
-        {
-          label: "Save to Compendium",
-          hint: "Props",
-          onClick: async () => {
-            const r = await this.ctx.sendAction("save_map_entity_to_compendium", { entity_type: "decoration", map_id: map.id, entity_id: dec.id });
-            if (r?.ok) this.ctx.showToast(`Saved "${dec.label || meta?.name || dec.kind}" to Saved Props!`, "success");
-          },
-        },
+        ...(dm
+          ? [
+              {
+                label: "Save to Compendium",
+                hint: "Props",
+                onClick: async () => {
+                  const r = await this.ctx.sendAction("save_map_entity_to_compendium", { entity_type: "decoration", map_id: map.id, entity_id: dec.id });
+                  if (r?.ok) this.ctx.showToast(`Saved "${dec.label || meta?.name || dec.kind}" to Saved Props!`, "success");
+                },
+              },
+            ]
+          : []),
         { label: "Duplicate (Adjacent)", onClick: () => this.ctx.sendAction("duplicate_map_decoration", { map_id: map.id, decoration_id: dec.id }) },
         { label: "Ping & Recenter Players Here", hint: "Show", onClick: () => this.ctx.sendAction("map_ping", { x: dec.x, y: dec.y, map_id: map.id, recenter: true }) },
         "---",
@@ -4207,22 +4345,24 @@ export class BattleMapController {
       return;
     }
 
-    // 2a2. Right-click on Spell AoE Template
-    const hitAoe = (state?.aoe_templates || []).find((a) => a.map_id === map.id && Math.hypot(wx - a.x, wy - a.y) <= 46);
-    if (hitAoe && (dm || hitAoe.created_by_player_id === state.viewer?.player_id)) {
+    // 2a2. Right-click on the EDGE of a Spell AoE Template (DM, creator, or Encounter Builder)
+    const hitAoe = this.hitTestAoEEdge(wx, wy, map);
+    if (hitAoe && this._canRemoveAoE(hitAoe, state)) {
       this._showContextMenuAt(clientX, clientY, `AoE: ${hitAoe.shape} (${hitAoe.radius_ft} ft)`, [
-        { label: "Remove AoE Template", danger: true, onClick: () => this.ctx.sendAction("delete_aoe_template", { template_id: hitAoe.id }) },
-        ...(dm ? [{ label: "Clear All AoE Templates", danger: true, onClick: () => this.ctx.sendAction("clear_aoe_templates", { map_id: map.id }) }] : []),
+        { label: "Remove This AoE", danger: true, onClick: () => this.ctx.sendAction("delete_aoe_template", { template_id: hitAoe.id }) },
+        ...(dm || isEB ? [{ label: "Remove All AoE", danger: true, onClick: () => this.ctx.sendAction("clear_aoe_templates", { map_id: map.id }) }] : []),
       ]);
       return;
     }
 
-    // 2b. Right-click on Annotation (DM)
-    const ann = dm ? this.hitTestAnnotation(wx, wy) : null;
-    if (dm && ann) {
+    // 2b. Right-click on Annotation (DM or active encounter owner; no Fog toggle for non-DM)
+    const ann = canManage ? this.hitTestAnnotation(wx, wy) : null;
+    if (canManage && ann) {
       this._showContextMenuAt(clientX, clientY, ann.text ? `Note: ${ann.text.slice(0, 24)}` : `Annotation (${ann.kind})`, [
-        { label: ann.above_fog ? "Obstruct Under Fog of War" : "Always Show Over Fog of War", hint: "Fog", onClick: () => this.ctx.sendAction("update_map_annotation", { map_id: map.id, annotation_id: ann.id, above_fog: !ann.above_fog }) },
-        { label: ann.hidden ? "Reveal to Players" : "Make DM-Only", onClick: () => this.ctx.sendAction("update_map_annotation", { map_id: map.id, annotation_id: ann.id, hidden: !ann.hidden }) },
+        ...(dm
+          ? [{ label: ann.above_fog ? "Obstruct Under Fog of War" : "Always Show Over Fog of War", hint: "Fog", onClick: () => this.ctx.sendAction("update_map_annotation", { map_id: map.id, annotation_id: ann.id, above_fog: !ann.above_fog }) }]
+          : []),
+        { label: ann.hidden ? "Reveal to Players" : "Hide from Players", onClick: () => this.ctx.sendAction("update_map_annotation", { map_id: map.id, annotation_id: ann.id, hidden: !ann.hidden }) },
         "---",
         { label: "Delete Annotation", danger: true, onClick: () => this.ctx.sendAction("delete_map_annotation", { map_id: map.id, annotation_id: ann.id }) },
       ]);
@@ -4293,7 +4433,21 @@ export class BattleMapController {
         "---",
         { label: "Place Room-Linked Marker Here", onClick: () => this.openAddMarkerModal(wx, wy) },
         { label: "Add Text Annotation Here", onClick: () => this.openAddAnnotationModal(wx, wy) },
+        ...(hasMapAoe ? [{ label: "Remove All AoE Templates", danger: true, onClick: () => this.ctx.sendAction("clear_aoe_templates", { map_id: map.id }) }] : []),
         ...(parentMap ? [{ label: `↑ Zoom Out to ${parentMap.name}`, onClick: () => this.zoomOutToParentMap() }] : []),
+        "---",
+        { label: "Fit Map to Screen", hint: "F", onClick: () => this.fitToScreen() },
+      ]);
+    } else if (canManage) {
+      this._showContextMenuAt(clientX, clientY, `${map.name} (Encounter Owner)`, [
+        { label: "Ping & Show Players (Recenter Camera)", hint: "Show", onClick: () => this.ctx.sendAction("map_ping", { x: wx, y: wy, map_id: map.id, recenter: true }) },
+        { label: "Ping Location", onClick: () => this.ctx.sendAction("map_ping", { x: wx, y: wy, map_id: map.id }) },
+        "---",
+        { label: "Add Red Enemy Here", onClick: () => this.openAddTokenModal("enemy", wx, wy) },
+        { label: "Add Blue Ally Here", onClick: () => this.openAddTokenModal("ally", wx, wy) },
+        { label: "Place Treasure Chest Here", onClick: () => this.openAddChestModal(wx, wy) },
+        { label: "Add Text Annotation Here", onClick: () => this.openAddAnnotationModal(wx, wy) },
+        ...(hasMapAoe ? ["---", { label: "Remove All AoE Templates", danger: true, onClick: () => this.ctx.sendAction("clear_aoe_templates", { map_id: map.id }) }] : []),
         "---",
         { label: "Fit Map to Screen", hint: "F", onClick: () => this.fitToScreen() },
       ]);
@@ -4303,6 +4457,7 @@ export class BattleMapController {
         ...(parentMap ? [{ label: `↑ Zoom Out to ${parentMap.name}`, onClick: () => this.zoomOutToParentMap(false) }] : []),
         ...(this.localViewMapId ? [{ label: "↩ Back to Current Room", onClick: () => this.returnToServerActiveMap() }] : []),
         { label: "Ping Here", onClick: () => this.ctx.sendAction("map_ping", { x: wx, y: wy, map_id: map.id }) },
+        ...(isEB && hasMapAoe ? [{ label: "Remove All AoE Templates", danger: true, onClick: () => this.ctx.sendAction("clear_aoe_templates", { map_id: map.id }) }] : []),
         { label: "Fit Map to Screen", onClick: () => this.fitToScreen() },
       ]);
     }
@@ -4626,12 +4781,13 @@ export class BattleMapController {
     const map = this.getActiveMap();
     const hintPill = document.getElementById("map-hint-pill");
     const dm = this.isDM();
+    const canManage = this.canManageActiveMap(map);
 
     // Multi-Select Token Quickbar (2+ tokens selected)
     if (state && map && this.selectedTokenIds && this.selectedTokenIds.size > 1) {
       const ids = Array.from(this.selectedTokenIds).filter((id) => this.getMapTokens().some((t) => t.id === id));
       if (ids.length > 1) {
-        const mSig = JSON.stringify({ multi: ids.sort(), dm });
+        const mSig = JSON.stringify({ multi: ids.sort(), dm, canManage });
         if (mSig === this._lastQuickbarSig) return;
         this._lastQuickbarSig = mSig;
         this.quickbar.classList.remove("hidden");
@@ -4639,7 +4795,7 @@ export class BattleMapController {
         this.quickbar.innerHTML = `
           <span class="badge badge-accent">${ids.length} SELECTED</span>
           <strong>Group Move Ready</strong>
-          ${dm ? `<button id="btn-ms-hide" class="btn btn-xs" type="button">Hide All</button>
+          ${canManage ? `<button id="btn-ms-hide" class="btn btn-xs" type="button">Hide All</button>
                   <button id="btn-ms-show" class="btn btn-xs" type="button">Reveal All</button>
                   <button id="btn-ms-dup" class="btn btn-xs" type="button">Duplicate All</button>
                   <button id="btn-ms-del" class="btn btn-xs btn-danger-ghost" type="button">Delete All</button>` : ""}
@@ -4665,11 +4821,11 @@ export class BattleMapController {
       }
     }
 
-    // DM Chest Quickbar with 3-dot (⋮) menu
-    if (state && map && dm && !this.selectedTokenId && !this.selectedDecorationId && this.selectedChestId) {
+    // Chest Quickbar with 3-dot (⋮) menu (DM or active encounter owner)
+    if (state && map && canManage && !this.selectedTokenId && !this.selectedDecorationId && this.selectedChestId) {
       const ch = this.getMapChests().find((c) => c.id === this.selectedChestId);
       if (ch) {
-        const cSig = JSON.stringify({ chest: ch.id, name: ch.name, locked: !!ch.locked, hidden: !!ch.hidden });
+        const cSig = JSON.stringify({ chest: ch.id, name: ch.name, locked: !!ch.locked, hidden: !!ch.hidden, canManage });
         if (cSig === this._lastQuickbarSig) return;
         this._lastQuickbarSig = cSig;
         this.quickbar.classList.remove("hidden");
@@ -4702,11 +4858,11 @@ export class BattleMapController {
       this.selectedChestId = null;
     }
 
-    // DM Marker Quickbar with 3-dot (⋮) menu
-    if (state && map && dm && !this.selectedTokenId && !this.selectedDecorationId && !this.selectedChestId && this.selectedMarkerId) {
+    // Marker Quickbar with 3-dot (⋮) menu (DM or active encounter owner)
+    if (state && map && canManage && !this.selectedTokenId && !this.selectedDecorationId && !this.selectedChestId && this.selectedMarkerId) {
       const mk = this.getMapMarkers().find((m) => m.id === this.selectedMarkerId);
       if (mk) {
-        const mkSig = JSON.stringify({ mk: mk.id, label: mk.label, hidden: !!mk.hidden, linked: mk.linked_room_id });
+        const mkSig = JSON.stringify({ mk: mk.id, label: mk.label, hidden: !!mk.hidden, linked: mk.linked_room_id, dm, canManage });
         if (mkSig === this._lastQuickbarSig) return;
         this._lastQuickbarSig = mkSig;
         this.quickbar.classList.remove("hidden");
@@ -4714,7 +4870,7 @@ export class BattleMapController {
         this.quickbar.innerHTML = `
           <span class="badge">MARKER</span>
           <strong>${renderShortName(mk.label, 10)}</strong>
-          ${mk.linked_room_id && mk.linked_room_type !== "none" ? `<button id="btn-mk-enter" class="btn btn-primary btn-xs" type="button">Enter Room</button>` : ""}
+          ${dm && mk.linked_room_id && mk.linked_room_type !== "none" ? `<button id="btn-mk-enter" class="btn btn-primary btn-xs" type="button">Enter Room</button>` : ""}
           <button id="btn-mk-edit" class="btn btn-xs" type="button">Edit</button>
           <button id="btn-mk-more" class="btn btn-xs btn-kebab" type="button" aria-label="More marker actions" title="More actions">⋮</button>
           <button id="btn-mk-del" class="btn btn-xs btn-danger-ghost" type="button">Delete</button>
@@ -4737,8 +4893,8 @@ export class BattleMapController {
       this.selectedMarkerId = null;
     }
 
-    // DM Decoration touch quickbar with 3-dot (⋮) menu (Save to Compendium / Duplicate Adjacent!)
-    if (state && map && dm && !this.selectedTokenId && this.selectedDecorationId) {
+    // Decoration touch quickbar with 3-dot (⋮) menu (DM or active encounter owner)
+    if (state && map && canManage && !this.selectedTokenId && this.selectedDecorationId) {
       const dec = this.getMapDecorations().find((d) => d.id === this.selectedDecorationId);
       if (dec) {
         const meta = DECORATION_CATALOG.find((c) => c.kind === dec.kind);
@@ -4820,6 +4976,7 @@ export class BattleMapController {
     const barShown = tok.faction === "enemy" ? this._isEnemyBarVisibleToPlayers(tok, state) : true;
     const qSig = JSON.stringify({
       dm,
+      canManage,
       id: tok.id,
       name: tok.name,
       faction: tok.faction,
@@ -4835,6 +4992,7 @@ export class BattleMapController {
       isDead,
       owner: tok.owner_player_id,
       me: state.viewer?.player_id,
+      mkind: map?.map_kind,
     });
     if (qSig === this._lastQuickbarSig) return;
     this._lastQuickbarSig = qSig;
@@ -4847,7 +5005,7 @@ export class BattleMapController {
       this._openContextMenu(r.left, Math.max(12, r.top - 280), tok.x, tok.y, map);
     };
 
-    if (!dm) {
+    if (!canManage) {
       const hpText = tok.hp !== null && tok.hp !== undefined ? `${tok.hp}/${tok.max_hp}${tok.temp_hp ? ` (+${tok.temp_hp})` : ""} HP` : tok.hp_status || "";
       const isMine = tok.owner_player_id === state.viewer?.player_id;
       const isEB = Boolean(state.viewer?.permissions?.is_encounter_builder);
@@ -4875,6 +5033,7 @@ export class BattleMapController {
     }
 
     const sizeBtns = TOKEN_SIZES.map((s) => `<button class="size-btn ${tok.size === s.key ? "active" : ""}" data-size="${s.key}" title="${s.label}" type="button">${s.short}</button>`).join("");
+    const canDeleteTok = tok.faction !== "player" || map?.map_kind === "builder_encounter";
 
     this.quickbar.innerHTML = `
       <div style="display:flex; align-items:center; gap:6px;">
@@ -4902,8 +5061,8 @@ export class BattleMapController {
         <button id="btn-tok-init" class="btn btn-xs" type="button">+ Init</button>
         ${tok.owner_player_id ? `<button id="btn-tok-sheet" class="btn btn-primary btn-xs" type="button">Sheet</button>` : ""}
         <button id="btn-tok-edit" class="btn btn-xs" type="button">Edit</button>
-        <button id="btn-tok-more" class="btn btn-xs btn-kebab" type="button" aria-label="More token actions" title="More actions (Save to Compendium, Duplicate, Ping & Recenter)">⋮</button>
-        ${tok.faction !== "player" ? `<button id="btn-tok-del" class="btn btn-xs btn-danger-ghost" type="button">Delete</button>` : ""}
+        <button id="btn-tok-more" class="btn btn-xs btn-kebab" type="button" aria-label="More token actions" title="More actions">⋮</button>
+        ${canDeleteTok ? `<button id="btn-tok-del" class="btn btn-xs btn-danger-ghost" type="button">${tok.faction === "player" ? "Remove" : "Delete"}</button>` : ""}
         <button id="btn-close-qbar" class="btn btn-ghost btn-xs" type="button" aria-label="Close quickbar">✕</button>
       </div>
     `;
@@ -5023,7 +5182,7 @@ export class BattleMapController {
   }
 
   openChestModal(chest) {
-    const dm = this.isDM();
+    const dm = this.canManageActiveMap();
     const state = this.ctx.getState();
     const isLockedForPlayer = !dm && chest.locked && !chest.opened;
     const itemTpls = state.item_templates || [];
@@ -5260,22 +5419,78 @@ export class BattleMapController {
     );
   }
 
-  // --- Canvas Render Loop ---
+  // --- Canvas Render Loop & Cache Hygiene ---
+
+  _hashStrokeList(strokes) {
+    if (!Array.isArray(strokes) || strokes.length === 0) return "0";
+    const s = JSON.stringify(strokes);
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return `${strokes.length}:${(h >>> 0).toString(36)}`;
+  }
+
+  invalidateAllCaches() {
+    this._lastFogBaseSig = "";
+    this._lastFogCanvasSig = "";
+    this._lastNoGoSig = "";
+    this._lastNavSig = "";
+    this._lastFogBarSig = "";
+    this._lastQuickbarSig = "";
+    for (const [url, entry] of Array.from(this.imgCache.entries())) {
+      if (!entry.loaded || !entry.img?.complete || entry.img.naturalWidth === 0) {
+        if (entry.retryTimer) clearTimeout(entry.retryTimer);
+        this.imgCache.delete(url);
+      }
+    }
+    this._cancelActiveCanvasInteractions();
+    this.requestRender();
+  }
 
   _getMapImage(url) {
     if (!url) return null;
     if (this.imgCache.has(url)) {
       const entry = this.imgCache.get(url);
-      return entry.loaded ? entry.img : null;
+      if (entry.loaded && entry.img.complete && entry.img.naturalWidth > 0) {
+        return entry.img;
+      }
+      return null;
     }
-    const img = new Image();
-    const entry = { img, loaded: false };
+    const entry = { img: new Image(), loaded: false, attempts: 0, retryTimer: null };
     this.imgCache.set(url, entry);
-    img.onload = () => {
-      entry.loaded = true;
-      this.requestRender();
+
+    const loadAttempt = (bust = false) => {
+      const img = new Image();
+      entry.img = img;
+      entry.loaded = false;
+      img.onload = () => {
+        if (this.imgCache.get(url) !== entry) return;
+        entry.loaded = img.naturalWidth > 0;
+        entry.attempts = 0;
+        this.requestRender();
+      };
+      img.onerror = () => {
+        if (this.imgCache.get(url) !== entry) return;
+        entry.loaded = false;
+        entry.attempts += 1;
+        if (entry.attempts <= 3) {
+          const delays = [1000, 2500, 5000];
+          const delay = delays[Math.min(entry.attempts - 1, delays.length - 1)];
+          entry.retryTimer = setTimeout(() => {
+            entry.retryTimer = null;
+            if (this.imgCache.get(url) === entry) loadAttempt(true);
+          }, delay);
+        } else {
+          // Evict so a later state sync or Sync Now can try again cleanly
+          this.imgCache.delete(url);
+        }
+      };
+      img.src = bust ? `${url}${url.includes("?") ? "&" : "?"}_retry=${entry.attempts}_${Date.now()}` : url;
     };
-    img.src = url;
+
+    loadAttempt(false);
     return null;
   }
 
@@ -5454,6 +5669,7 @@ export class BattleMapController {
     if (!state || !map || state.map_hidden) return;
 
     const dm = this.isDM();
+    const canManage = this.canManageActiveMap(map);
     const isLight = document.documentElement.getAttribute("data-theme") === "light";
     const animNow = this.lowDetail ? 0 : now;
 
@@ -5528,7 +5744,7 @@ export class BattleMapController {
     }
 
     // Map Decorations Layer (beds, torches, tables, rugs, traps, campfires, etc. — below tokens!)
-    this._drawDecorationsLayer(g, animNow, dm);
+    this._drawDecorationsLayer(g, animNow, canManage);
 
     // Live Zone Drawing Preview
     if (this.drawingZone) {
@@ -5551,7 +5767,7 @@ export class BattleMapController {
       const cx = this.draggingChest && this.draggingChest.chestId === ch.id ? this.draggingChest.curX : ch.x;
       const cy = this.draggingChest && this.draggingChest.chestId === ch.id ? this.draggingChest.curY : ch.y;
       g.save();
-      if (ch.hidden && dm) g.globalAlpha = 0.5;
+      if (ch.hidden && canManage) g.globalAlpha = 0.5;
       g.fillStyle = "rgba(0,0,0,0.4)";
       g.beginPath();
       g.roundRect(cx - 18, cy - 14, 36, 30, 7);
@@ -5633,7 +5849,7 @@ export class BattleMapController {
       drawSculptedToken(g, tok, tx, ty, r, {
         now: animNow,
         zoom: this.zoom,
-        dm,
+        dm: canManage,
         isSelected,
         isMine,
         isEncounterBuilderMine: isEncounterBuilder && isMine,
@@ -6058,7 +6274,7 @@ export class BattleMapController {
     const resizeKey = this.resizingBox && this.resizingBox.kind === "nogo"
       ? `${this.resizingBox.id}:${Math.round(this.resizingBox.x)},${Math.round(this.resizingBox.y)},${Math.round(this.resizingBox.w)},${Math.round(this.resizingBox.h)}`
       : "";
-    const sig = `${map.id}|${map.width}x${map.height}|${strokes.length}|${strokes.map((s) => `${s.id}:${s.x},${s.y},${s.w},${s.h}`).join(";")}|${pendingPts}|${resizeKey}`;
+    const sig = `${map.id}|${map.width}x${map.height}|${this._hashStrokeList(strokes)}|${pendingPts}|${resizeKey}`;
 
     if (this._lastNoGoSig !== sig) {
       this._lastNoGoSig = sig;
@@ -6666,6 +6882,7 @@ export class BattleMapController {
     const dm = this.isDM();
     const map = this.getActiveMap();
     if (!map) return;
+    const canManage = this.canManageActiveMap(map);
     const linkedZone = mk.linked_room_type === "zone" ? (map.zones || []).find((z) => z.id === mk.linked_room_id) : null;
     const roomBtnLabel =
       mk.linked_room_type === "saved_room"
@@ -6682,14 +6899,14 @@ export class BattleMapController {
         <div style="display:flex; gap:6px; flex-wrap:wrap;">
           <span class="badge">${mk.above_fog ? "Visible Above Fog" : "Obstructed Under Fog"}</span>
           ${mk.linked_room_name ? `<span class="badge">Linked: ${esc(mk.linked_room_name)}</span>` : ""}
-          ${dm && mk.hidden ? `<span class="badge badge-warning">DM Only</span>` : ""}
+          ${canManage && mk.hidden ? `<span class="badge badge-warning">Hidden</span>` : ""}
         </div>
-        ${dm && mk.notes ? `<div class="panel-card" style="font-size:12.5px; color:var(--text-secondary);">${esc(mk.notes)}</div>` : ""}
+        ${canManage && mk.notes ? `<div class="panel-card" style="font-size:12.5px; color:var(--text-secondary);">${esc(mk.notes)}</div>` : ""}
         ${
-          dm
+          canManage
             ? `<div style="display:flex; gap:6px; flex-wrap:wrap;">
-                 ${roomBtnLabel ? `<button id="btn-mk-go-room" class="btn btn-primary btn-sm" type="button" style="flex:1;">${esc(roomBtnLabel)}</button>` : ""}
-                 <button id="btn-mk-toggle-fog" class="btn btn-sm" type="button">${mk.above_fog ? "Move Under Fog" : "Show Above Fog"}</button>
+                 ${dm && roomBtnLabel ? `<button id="btn-mk-go-room" class="btn btn-primary btn-sm" type="button" style="flex:1;">${esc(roomBtnLabel)}</button>` : ""}
+                 ${dm ? `<button id="btn-mk-toggle-fog" class="btn btn-sm" type="button">${mk.above_fog ? "Move Under Fog" : "Show Above Fog"}</button>` : ""}
                  <button id="btn-mk-open-edit" class="btn btn-sm" type="button">Edit</button>
                  <button id="btn-mk-del-now" class="btn btn-danger-ghost btn-sm" type="button">Delete</button>
                </div>`
@@ -6960,9 +7177,8 @@ export class BattleMapController {
     const fh = Math.max(1, Math.round(map.height * scale));
     const strokes = map.fog_strokes || [];
     const pend = this.pendingFogStroke && this.pendingFogStroke.map_id === map.id ? this.pendingFogStroke : null;
-    const lastS = strokes[strokes.length - 1];
     const texOp = this.lowDetail ? 0 : (this.localFogTextureOverride ?? (map.fog_texture_opacity ?? 0.65));
-    const baseSig = `${map.id}|ld${this.lowDetail ? 1 : 0}|${fw}x${fh}|${map.fog_default_hidden !== false}|t${Math.round(texOp * 100)}|${strokes.length}|${lastS ? `${lastS.mode}:${lastS.shape}:${lastS.feather || 0}:${lastS.x || 0}:${(lastS.points || []).length}` : ""}`;
+    const baseSig = `${map.id}|ld${this.lowDetail ? 1 : 0}|${fw}x${fh}|${map.fog_default_hidden !== false}|t${Math.round(texOp * 100)}|${this._hashStrokeList(strokes)}`;
     const fogSig = `${baseSig}|${pend ? `${pend.feather || 0}:${pend.points.length}` : "0"}`;
 
     // Rebuild cached base canvas only when committed strokes or texture intensity change

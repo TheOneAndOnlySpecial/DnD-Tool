@@ -23,12 +23,13 @@ export class CharacterSheetController {
     const players = state.players || [];
     if (players.length === 0) return null;
     const isDM = state.viewer?.role === "dm";
-    if (!isDM && !this.selectedPlayerId) {
+    const canManageAll = isDM || Boolean(state.viewer?.is_active_encounter_owner);
+    if (!canManageAll && !this.selectedPlayerId) {
       this.selectedPlayerId = state.viewer?.player_id;
     }
     let target = players.find((p) => p.id === this.selectedPlayerId);
     if (!target) {
-      target = isDM ? players[0] : players.find((p) => p.id === state.viewer?.player_id) || players[0];
+      target = canManageAll ? players[0] : players.find((p) => p.id === state.viewer?.player_id) || players[0];
       this.selectedPlayerId = target?.id || null;
     }
     return target;
@@ -44,6 +45,7 @@ export class CharacterSheetController {
     }
 
     const isDM = state.viewer?.role === "dm";
+    const canManageAll = isDM || Boolean(state.viewer?.is_active_encounter_owner);
     const players = state.players || [];
 
     if (players.length === 0) {
@@ -76,8 +78,8 @@ export class CharacterSheetController {
     if (!player) return;
 
     const isOwn = !isDM && player.id === state.viewer?.player_id;
-    const canEdit = isDM || (isOwn && !player.is_readonly);
-    const sheetHidden = !!player.sheet_hidden && !isDM;
+    const canEdit = canManageAll || (isOwn && !player.is_readonly);
+    const sheetHidden = !!player.sheet_hidden && !canManageAll;
     const dis = canEdit ? "" : "disabled";
 
     const playerSwitcherOpts = players

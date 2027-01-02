@@ -87,6 +87,9 @@ export class EncounterBuilderController {
     const activeMap = (state.maps || []).find((m) => m.id === state.active_map_id);
     const liveActive = Boolean(activeCombat && activeMap && activeMap.map_kind === "builder_encounter");
     const liveTokens = liveActive ? (state.tokens || []).filter((t) => t.map_id === activeMap.id) : [];
+    const isOwnerLive = liveActive && (isDM || Boolean(viewer.is_active_encounter_owner));
+    const initEnabled = Boolean(state.settings?.initiative_enabled);
+    const liveAoeCount = liveActive ? (state.aoe_templates || []).filter((a) => a.map_id === activeMap.id).length : 0;
 
     // Pending approval lookup per draft encounter
     const pendingByEncId = new Set(
@@ -95,46 +98,107 @@ export class EncounterBuilderController {
         .map((a) => a.payload.encounter_id)
     );
 
+    const liveRosterHtml = isOwnerLive
+      ? liveTokens.length
+        ? liveTokens
+            .map((t) => {
+              const isMe = t.faction === "player" && t.owner_player_id && t.owner_player_id === myPid;
+              const badgeCls = t.faction === "enemy" ? "badge-enemy" : isMe ? "badge-eb" : "badge-ally";
+              const badgeTxt = t.faction === "enemy" ? "Enemy" : t.faction === "ally" ? "Ally" : isMe ? "You" : "Player";
+              return `
+              <div class="eb-token-row" style="flex-wrap:wrap; gap:6px; align-items:center;">
+                <div style="display:flex; align-items:center; gap:6px; min-width:0; flex:1;">
+                  <span class="badge ${badgeCls}">${badgeTxt}</span>
+                  <span>${renderShortName(t.name, 10)}</span>
+                  <span class="mono" style="font-size:11px; color:var(--text-secondary);">${t.hp ?? 0}/${t.max_hp ?? 1} HP</span>
+                  ${t.hidden ? `<span class="badge badge-warning" style="font-size:9.5px;">Hidden</span>` : ""}
+                </div>
+                <div style="display:flex; align-items:center; gap:3px; flex-wrap:wrap;">
+                  <button type="button" class="btn btn-xs btn-danger-ghost" data-eb-live-hp="${esc(t.id)}" data-eb-hp-delta="-5" title="Damage -5 HP">-5</button>
+                  <button type="button" class="btn btn-xs" data-eb-live-hp="${esc(t.id)}" data-eb-hp-delta="5" title="Heal +5 HP">+5</button>
+                  <button type="button" class="btn btn-xs" data-eb-live-edit="${esc(t.id)}" title="${t.owner_player_id ? "Open character sheet" : "Edit token"}">${t.owner_player_id ? "Sheet" : "Edit"}</button>
+                  <button type="button" class="btn btn-xs btn-ghost" data-eb-live-hide="${esc(t.id)}" title="${t.hidden ? "Reveal to players" : "Hide from players"}">${t.hidden ? "Show" : "Hide"}</button>
+                  <button type="button" class="btn btn-xs btn-danger-ghost" data-eb-live-rm="${esc(t.id)}" aria-label="Remove token from live encounter">✕</button>
+                </div>
+              </div>`;
+            })
+            .join("")
+        : `<div style="font-size:11.5px; color:var(--text-muted);">No tokens on the live encounter map yet.</div>`
+      : "";
+
     const liveCardHtml = liveActive
       ? `
       <div class="panel-card eb-live-card">
-        <div class="panel-card-header">
-          <div style="display:flex; align-items:center; gap:6px;">
+        <div class="panel-card-header" style="flex-wrap:wrap; gap:6px;">
+          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
             <span class="badge badge-eb">LIVE</span>
+            ${isOwnerLive ? `<span class="badge badge-accent">DM-Mode Active (No Fog)</span>` : ""}
             <h3 style="margin:0;">${esc(activeCombat.encounter_name || "Active Encounter")}</h3>
           </div>
           ${isDM ? `<button type="button" class="btn btn-xs btn-danger-ghost" id="eb-btn-close-combat">Close Combat</button>` : ""}
         </div>
         <div style="font-size:12px; color:var(--text-secondary); margin-bottom:8px;">
-          Drag <strong>any monster or player</strong> on the main map to track locations. Your own hero token is highlighted in <strong style="color:#4ade80;">Green</strong>. Other players' stats and enemy stats remain hidden.
+          ${
+            isOwnerLive
+              ? `You have <strong>DM-like control</strong> over this active encounter — add, edit, damage, hide, and remove <strong>all enemies, allies, and players</strong> (plus initiative &amp; AoE). <strong>No Fog of War</strong> access.`
+              : `Drag <strong>any monster or player</strong> on the main map to track locations. Your own hero token is highlighted in <strong style="color:#4ade80;">Green</strong>. Other players' stats and enemy stats remain hidden.`
+          }
         </div>
-        <form id="eb-live-monster-form" class="eb-inline-form">
-          <input id="eb-live-m-name" class="input input-sm" style="flex:1; min-width:110px;" placeholder="Monster name (e.g. Goblin)" required />
-          <select id="eb-live-m-size" class="select select-sm">
-            <option value="small">Small</option>
-            <option value="medium" selected>Med</option>
-            <option value="large">Large</option>
-            <option value="huge">Huge</option>
-            <option value="gargantuan">Garg</option>
-          </select>
-          <input id="eb-live-m-count" class="input input-sm" type="number" min="1" max="6" value="1" style="width:52px;" title="Count" />
-          <button type="submit" class="btn btn-primary btn-xs">+ Add</button>
-        </form>
         ${
-          players.length
+          isOwnerLive
+            ? `<div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
+                 <button type="button" class="btn btn-xs ${initEnabled ? "btn-primary" : ""}" id="eb-btn-toggle-init">${initEnabled ? "Initiative: ON" : "Turn On Initiative"}</button>
+                 <button type="button" class="btn btn-xs btn-danger-ghost" id="eb-btn-remove-all-aoe">Remove All AoE${liveAoeCount ? ` (${liveAoeCount})` : ""}</button>
+               </div>`
+            : ""
+        }
+        ${
+          isOwnerLive
+            ? `<form id="eb-live-monster-form" class="eb-inline-form" style="flex-wrap:wrap; gap:5px;">
+                <input id="eb-live-m-name" class="input input-sm" style="flex:1; min-width:110px;" placeholder="Enemy or ally name" required />
+                <select id="eb-live-m-faction" class="select select-sm" aria-label="Faction">
+                  <option value="enemy" selected>Enemy</option>
+                  <option value="ally">Ally</option>
+                </select>
+                <select id="eb-live-m-size" class="select select-sm" aria-label="Size">
+                  <option value="small">Small</option>
+                  <option value="medium" selected>Med</option>
+                  <option value="large">Large</option>
+                  <option value="huge">Huge</option>
+                  <option value="gargantuan">Garg</option>
+                </select>
+                <input id="eb-live-m-hp" class="input input-sm mono" type="number" min="1" max="999" value="15" style="width:58px;" title="Max HP" placeholder="HP" />
+                <input id="eb-live-m-count" class="input input-sm mono" type="number" min="1" max="6" value="1" style="width:48px;" title="Count" />
+                <button type="submit" class="btn btn-primary btn-xs">+ Add</button>
+              </form>`
+            : `<div style="font-size:11.5px; color:var(--text-muted); margin-bottom:4px;">Only the Encounter Builder who created this active encounter (or the DM) can modify live tokens.</div>`
+        }
+        ${
+          players.length && isOwnerLive
             ? `<div style="margin-top:8px;">
-                <div class="field-label" style="margin-bottom:4px;">Place Seated Player on Live Map</div>
+                <div class="field-label" style="margin-bottom:4px;">Seated Players on Live Map</div>
                 <div class="eb-chip-row">
                   ${players
                     .map((p) => {
-                      const onMap = liveTokens.some((t) => t.owner_player_id === p.id);
+                      const tok = liveTokens.find((t) => t.owner_player_id === p.id);
                       const cname = p.sheet?.character_name || p.name;
                       const isMe = p.id === myPid;
-                      return `<button type="button" class="btn btn-xs ${onMap ? "btn-ghost" : ""}" data-eb-live-add-player="${esc(p.id)}" ${onMap ? 'title="Already on map — click to re-center"' : ""}>${isMe ? "● " : ""}${renderShortName(cname, 10)}${onMap ? " ✓" : " +"}</button>`;
+                      return `<div style="display:inline-flex; align-items:center; gap:2px;">
+                        <button type="button" class="btn btn-xs ${tok ? "btn-ghost" : ""}" data-eb-live-add-player="${esc(p.id)}" ${tok ? 'title="Already on map — click to re-center"' : 'title="Place player on map"'}>${isMe ? "● " : ""}${renderShortName(cname, 10)}${tok ? " ✓" : " +"}</button>
+                        ${tok ? `<button type="button" class="btn btn-xs btn-danger-ghost" style="padding:2px 5px;" data-eb-live-rm="${esc(tok.id)}" title="Remove ${esc(cname)} from encounter">✕</button>` : ""}
+                      </div>`;
                     })
                     .join("")}
                 </div>
               </div>`
+            : ""
+        }
+        ${
+          isOwnerLive
+            ? `<div style="border-top:1px solid var(--border); padding-top:8px; margin-top:8px;">
+                 <div class="field-label" style="margin-bottom:4px;">Live Combatants Roster (${liveTokens.length})</div>
+                 <div class="eb-token-list">${liveRosterHtml}</div>
+               </div>`
             : ""
         }
       </div>`
@@ -326,13 +390,34 @@ export class EncounterBuilderController {
       this.ctx.sendAction("close_builder_combat", {});
     });
 
+    container.querySelector("#eb-btn-toggle-init")?.addEventListener("click", () => {
+      const enabled = Boolean(this.ctx.getState()?.settings?.initiative_enabled);
+      this.ctx.sendAction("initiative_toggle", { enabled: !enabled });
+    });
+
+    container.querySelector("#eb-btn-remove-all-aoe")?.addEventListener("click", async () => {
+      const mid = this.ctx.getState()?.active_map_id;
+      const res = await this.ctx.sendAction("clear_aoe_templates", { map_id: mid || null });
+      if (res?.ok) this.ctx.showToast("Removed all AoE templates on this map.", "success");
+    });
+
     container.querySelector("#eb-live-monster-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const name = container.querySelector("#eb-live-m-name")?.value.trim();
       if (!name) return;
+      const faction = container.querySelector("#eb-live-m-faction")?.value || "enemy";
       const size = container.querySelector("#eb-live-m-size")?.value || "medium";
+      const hpRaw = container.querySelector("#eb-live-m-hp")?.value;
+      const hp = Math.max(1, Number(hpRaw || 15));
       const count = Math.max(1, Math.min(6, Number(container.querySelector("#eb-live-m-count")?.value || 1)));
-      const res = await this.ctx.sendAction("builder_live_add_token", { faction: "enemy", name, size, count });
+      const res = await this.ctx.sendAction("builder_live_add_token", {
+        faction,
+        name,
+        size,
+        hp,
+        max_hp: hp,
+        count,
+      });
       if (res?.ok) {
         container.querySelector("#eb-live-m-name").value = "";
         this.ctx.showToast(`Added ${count > 1 ? `${count}× ` : ""}${name} to the live map!`, "success");
@@ -345,6 +430,43 @@ export class EncounterBuilderController {
           faction: "player",
           owner_player_id: btn.dataset.ebLiveAddPlayer,
         });
+      });
+    });
+
+    container.querySelectorAll("[data-eb-live-hp]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.ctx.sendAction("update_token", {
+          token_id: btn.dataset.ebLiveHp,
+          hp_delta: Number(btn.dataset.ebHpDelta || 0),
+        });
+      });
+    });
+
+    container.querySelectorAll("[data-eb-live-edit]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tid = btn.dataset.ebLiveEdit;
+        const tok = (this.ctx.getState()?.tokens || []).find((t) => t.id === tid);
+        if (!tok) return;
+        if (tok.owner_player_id) {
+          this.ctx.openPanel("sheet", { playerId: tok.owner_player_id });
+        } else {
+          this.ctx.mapCtrl?.openEditTokenModal?.(tok);
+        }
+      });
+    });
+
+    container.querySelectorAll("[data-eb-live-hide]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tid = btn.dataset.ebLiveHide;
+        const tok = (this.ctx.getState()?.tokens || []).find((t) => t.id === tid);
+        if (!tok) return;
+        this.ctx.sendAction("update_token", { token_id: tid, hidden: !tok.hidden });
+      });
+    });
+
+    container.querySelectorAll("[data-eb-live-rm]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.ctx.sendAction("delete_token", { token_id: btn.dataset.ebLiveRm });
       });
     });
 

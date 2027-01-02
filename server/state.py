@@ -136,6 +136,9 @@ class ClientConnection:
         self.preview_as_player_id: str | None = None
         self.is_popout = bool(is_popout)
         self._last_popout_state_sig: str | None = None
+        self._send_lock = asyncio.Lock()
+        self._last_sent_rev: int = -1
+        self._closed: bool = False
 
 
 class CampaignManager:
@@ -145,12 +148,23 @@ class CampaignManager:
         self.db = CampaignDB(db_path)
         self.connections: list[ClientConnection] = []
         self._lock = asyncio.Lock()
+        self._state_rev: int = 0
+        self._broadcast_lock = asyncio.Lock()
+        self._broadcast_pending: bool = False
         self.dm_viewport: dict[str, Any] | None = None
         self.active_pointers: dict[str, dict[str, Any]] = {}
         self._undo_stack: list[dict[str, Any]] = []
         self._redo_stack: list[dict[str, Any]] = []
         self._undo_limit = 30
         self.state = self._load_or_init(dm_pin)
+
+    @property
+    def state_rev(self) -> int:
+        return self._state_rev
+
+    def bump_state_rev(self) -> int:
+        self._state_rev += 1
+        return self._state_rev
 
     def _backups_dir(self) -> Path:
         return self.db.db_path.parent / "backups"
@@ -494,6 +508,7 @@ class CampaignManager:
         self.save()
 
     def save(self) -> None:
+        self._state_rev += 1
         self.db.save_state(self.state)
 
     # --- Helpers ---
@@ -546,6 +561,23 @@ class CampaignManager:
             return False
         return bool((p.get("permissions") or {}).get("is_encounter_builder", False))
 
+    def is_active_encounter_builder_owner(self, player_id: str | None, map_id: str | None = None) -> bool:
+        """True iff player_id is an Encounter Builder who created the currently active live combat encounter."""
+        if not player_id or not self.is_encounter_builder(player_id):
+            return False
+        abc = self.state.get("active_builder_combat")
+        if not isinstance(abc, dict):
+            return False
+        combat_map_id = abc.get("map_id")
+        if not combat_map_id or self.state.get("active_map_id") != combat_map_id:
+            return False
+        if map_id is not None and map_id != combat_map_id:
+            return False
+        active_m = self.find_map(combat_map_id)
+        if not active_m or active_m.get("map_kind") != "builder_encounter":
+            return False
+        return abc.get("owner_player_id") == player_id
+
     def find_builder_encounter(self, encounter_id: str | None) -> dict[str, Any] | None:
         if not encounter_id:
             return None
@@ -568,11 +600,14 @@ class CampaignManager:
 
     async def register_connection(self, conn: ClientConnection) -> None:
         self.connections.append(conn)
+        self._state_rev += 1
         await self.broadcast_state()
 
     async def unregister_connection(self, conn: ClientConnection) -> None:
+        conn._closed = True
         if conn in self.connections:
             self.connections.remove(conn)
+        self._state_rev += 1
         ptr_key = conn.player_id if conn.player_id else ("dm" if conn.role == "dm" else None)
         if ptr_key and ptr_key in self.active_pointers:
             old = self.active_pointers.pop(ptr_key, None)
@@ -580,12 +615,84 @@ class CampaignManager:
                 await self.broadcast_player_pointer({**old, "active": False, "pulse": False})
         await self.broadcast_state()
 
-    async def send_to_conn(self, conn: ClientConnection, payload: dict[str, Any]) -> bool:
+    async def _drop_dead_connections(self, dead: list[ClientConnection]) -> None:
+        """Remove broken connections AND actively close their sockets so clients immediately reconnect."""
+        unique: list[ClientConnection] = []
+        seen: set[int] = set()
+        for d in dead:
+            if id(d) in seen:
+                continue
+            seen.add(id(d))
+            unique.append(d)
+            d._closed = True
+            if d in self.connections:
+                self.connections.remove(d)
+        if not unique:
+            return
+        async def _close_one(c: ClientConnection) -> None:
+            try:
+                await asyncio.wait_for(c.ws.close(code=1011, reason="Sync lost"), timeout=1.0)
+            except Exception:
+                pass
+        await asyncio.gather(*(_close_one(c) for c in unique), return_exceptions=True)
+
+    async def send_to_conn(
+        self,
+        conn: ClientConnection,
+        payload: dict[str, Any],
+        timeout: float = 4.0,
+    ) -> bool:
+        if conn._closed:
+            return False
         try:
-            await conn.ws.send_json(payload)
+            async with conn._send_lock:
+                if conn._closed:
+                    return False
+                await asyncio.wait_for(conn.ws.send_json(payload), timeout=timeout)
             return True
         except Exception:
             return False
+
+    async def _send_ephemeral_to_conn(
+        self,
+        conn: ClientConnection,
+        payload: dict[str, Any],
+        timeout: float = 2.0,
+    ) -> str:
+        """Returns 'ok', 'timeout' (skip without kicking on transient jitter), or 'dead'."""
+        if conn._closed:
+            return "dead"
+        try:
+            async with conn._send_lock:
+                if conn._closed:
+                    return "dead"
+                await asyncio.wait_for(conn.ws.send_json(payload), timeout=timeout)
+            return "ok"
+        except asyncio.TimeoutError:
+            return "timeout"
+        except Exception:
+            return "dead"
+
+    async def send_state_to_conn(self, conn: ClientConnection, force: bool = False) -> bool:
+        if conn._closed:
+            return False
+        view = self.build_view_for(
+            role=conn.role,
+            player_id=conn.player_id,
+            preview_as_player_id=conn.preview_as_player_id,
+            is_popout=conn.is_popout,
+        )
+        if conn.is_popout:
+            sig = json.dumps(view, sort_keys=True, separators=(",", ":"))
+            if not force and sig == conn._last_popout_state_sig:
+                return True
+            conn._last_popout_state_sig = sig
+        rev = self._state_rev
+        view["state_rev"] = rev
+        ok = await self.send_to_conn(conn, {"type": "state", "data": view}, timeout=5.0)
+        if ok:
+            conn._last_sent_rev = rev
+        return ok
 
     async def send_toast(
         self,
@@ -594,67 +701,66 @@ class CampaignManager:
         target_role: str | None = None,
         target_player_id: str | None = None,
     ) -> None:
-        dead: list[ClientConnection] = []
-        for conn in list(self.connections):
-            if conn.is_popout:
-                continue
-            if target_role and conn.role != target_role:
-                continue
-            if target_player_id and conn.player_id != target_player_id:
-                continue
-            ok = await self.send_to_conn(
-                conn,
-                {"type": "toast", "message": message, "level": level},
-            )
-            if not ok:
-                dead.append(conn)
-        for d in dead:
-            if d in self.connections:
-                self.connections.remove(d)
+        targets = [
+            conn
+            for conn in list(self.connections)
+            if not conn.is_popout
+            and (not target_role or conn.role == target_role)
+            and (not target_player_id or conn.player_id == target_player_id)
+        ]
+        if not targets:
+            return
+        payload = {"type": "toast", "message": message, "level": level}
+        results = await asyncio.gather(
+            *(self.send_to_conn(c, payload) for c in targets),
+            return_exceptions=True,
+        )
+        dead = [c for c, res in zip(targets, results) if res is not True]
+        if dead:
+            await self._drop_dead_connections(dead)
 
     async def broadcast_ping(
         self, x: float, y: float, map_id: str, label: str, color: str, recenter: bool = False
     ) -> None:
-        dead: list[ClientConnection] = []
-        for conn in list(self.connections):
-            ok = await self.send_to_conn(
-                conn,
-                {
-                    "type": "map_ping",
-                    "x": x,
-                    "y": y,
-                    "map_id": map_id,
-                    "label": label,
-                    "color": color,
-                    "recenter": bool(recenter),
-                },
-            )
-            if not ok:
-                dead.append(conn)
-        for d in dead:
-            if d in self.connections:
-                self.connections.remove(d)
+        targets = list(self.connections)
+        if not targets:
+            return
+        payload = {
+            "type": "map_ping",
+            "x": x,
+            "y": y,
+            "map_id": map_id,
+            "label": label,
+            "color": color,
+            "recenter": bool(recenter),
+        }
+        results = await asyncio.gather(
+            *(self.send_to_conn(c, payload) for c in targets),
+            return_exceptions=True,
+        )
+        dead = [c for c, res in zip(targets, results) if res is not True]
+        if dead:
+            await self._drop_dead_connections(dead)
 
     async def broadcast_state(self) -> None:
-        dead: list[ClientConnection] = []
-        for conn in list(self.connections):
-            view = self.build_view_for(
-                role=conn.role,
-                player_id=conn.player_id,
-                preview_as_player_id=conn.preview_as_player_id,
-                is_popout=conn.is_popout,
-            )
-            if conn.is_popout:
-                sig = json.dumps(view, sort_keys=True, separators=(",", ":"))
-                if sig == conn._last_popout_state_sig:
-                    continue
-                conn._last_popout_state_sig = sig
-            ok = await self.send_to_conn(conn, {"type": "state", "data": view})
-            if not ok:
-                dead.append(conn)
-        for d in dead:
-            if d in self.connections:
-                self.connections.remove(d)
+        self._state_rev += 1
+        if self._broadcast_lock.locked():
+            self._broadcast_pending = True
+            return
+        async with self._broadcast_lock:
+            while True:
+                self._broadcast_pending = False
+                targets = list(self.connections)
+                if targets:
+                    results = await asyncio.gather(
+                        *(self.send_state_to_conn(c) for c in targets),
+                        return_exceptions=True,
+                    )
+                    dead = [c for c, res in zip(targets, results) if res is not True]
+                    if dead:
+                        await self._drop_dead_connections(dead)
+                if not self._broadcast_pending:
+                    break
 
     async def broadcast_player_pointer(
         self,
@@ -662,36 +768,39 @@ class CampaignManager:
         exclude_conn: ClientConnection | None = None,
     ) -> None:
         """Broadcast a lightweight live map pointer update to all connected clients (zero DB write)."""
-        dead: list[ClientConnection] = []
+        targets = [
+            conn
+            for conn in list(self.connections)
+            if not (exclude_conn is not None and conn is exclude_conn)
+        ]
+        if not targets:
+            return
         msg = {"type": "player_pointer", "pointer": pointer}
-        for conn in list(self.connections):
-            if exclude_conn is not None and conn is exclude_conn:
-                continue
-            ok = await self.send_to_conn(conn, msg)
-            if not ok:
-                dead.append(conn)
-        for d in dead:
-            if d in self.connections:
-                self.connections.remove(d)
+        results = await asyncio.gather(
+            *(self._send_ephemeral_to_conn(c, msg, timeout=2.0) for c in targets),
+            return_exceptions=True,
+        )
+        dead = [c for c, res in zip(targets, results) if res == "dead" or isinstance(res, Exception)]
+        if dead:
+            await self._drop_dead_connections(dead)
 
     async def broadcast_dm_viewport(self, viewport: dict[str, Any]) -> None:
         """Broadcast the DM's live camera viewport to players & player-preview clients (no full state flicker)."""
-        dead: list[ClientConnection] = []
-        for conn in list(self.connections):
-            if conn.role == "dm" and not conn.preview_as_player_id:
-                continue
-            ok = await self.send_to_conn(
-                conn,
-                {
-                    "type": "dm_viewport",
-                    "viewport": viewport,
-                },
-            )
-            if not ok:
-                dead.append(conn)
-        for d in dead:
-            if d in self.connections:
-                self.connections.remove(d)
+        targets = [
+            conn
+            for conn in list(self.connections)
+            if not (conn.role == "dm" and not conn.preview_as_player_id)
+        ]
+        if not targets:
+            return
+        msg = {"type": "dm_viewport", "viewport": viewport}
+        results = await asyncio.gather(
+            *(self._send_ephemeral_to_conn(c, msg, timeout=2.0) for c in targets),
+            return_exceptions=True,
+        )
+        dead = [c for c, res in zip(targets, results) if res == "dead" or isinstance(res, Exception)]
+        if dead:
+            await self._drop_dead_connections(dead)
 
     # --- Server-Side Visibility & No-Go Zone Filtering ---
 
@@ -901,22 +1010,26 @@ class CampaignManager:
 
         def _filter_map_for_player(src: dict[str, Any]) -> dict[str, Any]:
             mc = copy.deepcopy(src)
+            is_owner_on_this_map = bool(
+                (not popout_slim) and self.is_active_encounter_builder_owner(effective_player_id, mc.get("id"))
+            )
             if mc.get("zones"):
                 mc["zones"] = [
                     {k: v for k, v in z.items() if k != "notes"}
                     for z in mc["zones"]
                     if z.get("revealed")
                 ]
-            mc["markers"] = [
-                {k: v for k, v in mk.items() if k != "notes"}
-                for mk in (mc.get("markers") or [])
-                if not mk.get("hidden")
-            ]
-            mc["annotations"] = [
-                ann
-                for ann in (mc.get("annotations") or [])
-                if not ann.get("hidden")
-            ]
+            if not is_owner_on_this_map:
+                mc["markers"] = [
+                    {k: v for k, v in mk.items() if k != "notes"}
+                    for mk in (mc.get("markers") or [])
+                    if not mk.get("hidden")
+                ]
+                mc["annotations"] = [
+                    ann
+                    for ann in (mc.get("annotations") or [])
+                    if not ann.get("hidden")
+                ]
             # Filter portals (interaction boxes, doors, hidden doors)
             filtered_portals = []
             for prt in (mc.get("portals") or []):
@@ -938,17 +1051,24 @@ class CampaignManager:
                     )
                 filtered_portals.append(pc)
             mc["portals"] = filtered_portals
-            # Filter decorations (hide DM-only traps/props)
-            mc["decorations"] = [
-                dec
-                for dec in (mc.get("decorations") or [])
-                if not dec.get("hidden")
-            ]
+            # Filter decorations (hide DM-only traps/props unless viewer is active encounter owner on active encounter map)
+            if not is_owner_on_this_map:
+                mc["decorations"] = [
+                    dec
+                    for dec in (mc.get("decorations") or [])
+                    if not dec.get("hidden")
+                ]
             mc.pop("no_go_redo", None)
             mc.pop("fog_redo", None)
             return mc
 
         is_eb = (not popout_slim) and bool(my_perms.get("is_encounter_builder", False))
+        is_active_eb_owner = (not popout_slim) and self.is_active_encounter_builder_owner(effective_player_id)
+        active_eb_map_id = (
+            (self.state.get("active_builder_combat") or {}).get("map_id")
+            if is_active_eb_owner
+            else None
+        )
 
         visible_map_objs: dict[str, dict[str, Any]] = {}
         if map_visible and active_map:
@@ -986,11 +1106,24 @@ class CampaignManager:
                 t_map = visible_map_objs.get(t["map_id"])
                 if not t_map:
                     continue
-                if t.get("hidden"):
-                    continue
-                if t["faction"] != "player" and not self._is_in_revealed_zone(t_map, t["x"], t["y"]):
-                    continue
+                is_owner_tok_map = bool(is_active_eb_owner and t["map_id"] == active_eb_map_id)
+                if not is_owner_tok_map:
+                    if t.get("hidden"):
+                        continue
+                    if t["faction"] != "player" and not self._is_in_revealed_zone(t_map, t["x"], t["y"]):
+                        continue
                 tc = copy.deepcopy(t)
+                if is_owner_tok_map:
+                    # Active Encounter Builder owner gets DM-like live token stats & controls on their own encounter map (no Fog)
+                    raw_hp = int(t.get("hp") or 0)
+                    raw_max = max(1, int(t.get("max_hp") or 1))
+                    raw_temp = max(0, int(t.get("temp_hp") or 0))
+                    tc["hp_status"] = hp_status_label(raw_hp, raw_max)
+                    tc["hp_ratio"] = round(max(0.0, min(1.0, raw_hp / raw_max)), 3)
+                    tc["temp_hp_ratio"] = round(max(0.0, min(1.0, raw_temp / raw_max)), 3) if raw_temp > 0 else 0.0
+                    tc["can_move"] = not master_control
+                    tokens_out.append(tc)
+                    continue
                 for secret_key in ("notes", "ac", "cr", "speed", "creature_type", "abilities", "attacks", "traits", "hp_bar_visible"):
                     tc.pop(secret_key, None)
                 is_own_token = bool(effective_player_id and t.get("owner_player_id") == effective_player_id)
@@ -1057,18 +1190,21 @@ class CampaignManager:
                 c_map = visible_map_objs.get(ch["map_id"])
                 if not c_map:
                     continue
-                if ch.get("hidden"):
-                    continue
-                if not self._is_in_revealed_zone(c_map, ch["x"], ch["y"]):
-                    continue
+                is_owner_ch_map = bool(is_active_eb_owner and ch["map_id"] == active_eb_map_id)
+                if not is_owner_ch_map:
+                    if ch.get("hidden"):
+                        continue
+                    if not self._is_in_revealed_zone(c_map, ch["x"], ch["y"]):
+                        continue
                 chc = copy.deepcopy(ch)
-                chc.pop("notes", None)
-                if chc.get("locked") and not chc.get("opened"):
-                    chc["items"] = []
-                else:
-                    for it in chc.get("items", []):
-                        if it.get("unidentified"):
-                            it["description"] = "Unidentified item — ask your DM."
+                if not is_owner_ch_map:
+                    chc.pop("notes", None)
+                    if chc.get("locked") and not chc.get("opened"):
+                        chc["items"] = []
+                    else:
+                        for it in chc.get("items", []):
+                            if it.get("unidentified"):
+                                it["description"] = "Unidentified item — ask your DM."
                 chests_out.append(chc)
 
         # Filter players & sheets (slimmed for pop-out TV displays & Encounter Builder privacy)
@@ -1076,9 +1212,11 @@ class CampaignManager:
             players_out = _slim_players()
             shared_out = []
         else:
-            can_see_others = (not is_eb) and bool(
-                settings.get("allow_players_view_other_sheets", True)
-                and my_perms.get("can_view_other_sheets", True)
+            can_see_others = is_active_eb_owner or (
+                (not is_eb) and bool(
+                    settings.get("allow_players_view_other_sheets", True)
+                    and my_perms.get("can_view_other_sheets", True)
+                )
             )
             players_out = []
             for p in self.state["players"]:
@@ -1087,7 +1225,9 @@ class CampaignManager:
                     pc = copy.deepcopy(p)
                     pc["connected"] = p["id"] in online_ids
                     pc.pop("session_token", None)
-                    if not is_self:
+                    if is_active_eb_owner:
+                        pc["is_readonly"] = False
+                    elif not is_self:
                         # Hide other players' personal notes? Keep sheet readable as teammates
                         pc["is_readonly"] = True
                     else:
@@ -1288,6 +1428,7 @@ class CampaignManager:
                 "player_id": effective_player_id,
                 "is_preview": is_preview,
                 "permissions": my_perms,
+                "is_active_encounter_owner": is_active_eb_owner,
                 "dm_online": self.dm_connected_count() > 0,
             },
             "settings": public_settings,
@@ -1533,6 +1674,17 @@ class CampaignManager:
             role = override_role or conn.role
             player_id = override_player_id if override_player_id is not None else conn.player_id
             is_dm = role == "dm" or bypass_permissions
+            is_active_eb_owner = (not is_dm) and self.is_active_encounter_builder_owner(player_id)
+            active_combat_map_id = (
+                (self.state.get("active_builder_combat") or {}).get("map_id")
+                if is_active_eb_owner
+                else None
+            )
+
+            def can_manage_map(target_map_id: str | None) -> bool:
+                if is_dm:
+                    return True
+                return bool(is_active_eb_owner and target_map_id and target_map_id == active_combat_map_id)
 
             if is_dm and action in (
                 "add_chest",
@@ -1558,15 +1710,8 @@ class CampaignManager:
                     return {"ok": False, "error": "Only the DM can toggle preview mode."}
                 conn.preview_as_player_id = payload.get("player_id") or None
                 conn._last_popout_state_sig = None
-                view = self.build_view_for(
-                    role=conn.role,
-                    player_id=conn.player_id,
-                    preview_as_player_id=conn.preview_as_player_id,
-                    is_popout=conn.is_popout,
-                )
-                if conn.is_popout:
-                    conn._last_popout_state_sig = json.dumps(view, sort_keys=True, separators=(",", ":"))
-                await self.send_to_conn(conn, {"type": "state", "data": view})
+                self._state_rev += 1
+                await self.send_state_to_conn(conn, force=True)
                 return {"ok": True}
 
             # --- DM Live Viewport Mirror Sync (DM only, lightweight — no full state flicker!) ---
@@ -1667,7 +1812,7 @@ class CampaignManager:
                 x = float(payload.get("x", 0))
                 y = float(payload.get("y", 0))
                 map_id = str(payload.get("map_id") or self.state["active_map_id"])
-                recenter = bool(is_dm and payload.get("recenter", False))
+                recenter = bool(can_manage_map(map_id) and payload.get("recenter", False))
                 if is_dm:
                     label = "DM"
                     color = "#d97706"
@@ -2177,11 +2322,11 @@ class CampaignManager:
 
             # --- Map Decorations / Props (Beds, Torches, Tables, Traps, etc.) ---
             if action == "add_map_decoration":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can place map decorations."}
                 m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
                 if not m:
                     return {"ok": False, "error": "Map not found."}
+                if not can_manage_map(m["id"]):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can place map decorations."}
                 dec = {
                     "id": new_id("dec"),
                     "kind": str(payload.get("kind") or "torch")[:28],
@@ -2199,11 +2344,11 @@ class CampaignManager:
                 return {"ok": True, "decoration": dec}
 
             if action == "update_map_decoration":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can edit map decorations."}
                 m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
                 if not m:
                     return {"ok": False, "error": "Map not found."}
+                if not can_manage_map(m["id"]):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can edit map decorations."}
                 dec = next((d for d in (m.get("decorations") or []) if d["id"] == payload.get("decoration_id")), None)
                 if not dec:
                     return {"ok": False, "error": "Decoration not found."}
@@ -2223,11 +2368,11 @@ class CampaignManager:
                 return {"ok": True, "decoration": dec}
 
             if action == "delete_map_decoration":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can delete map decorations."}
                 m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
                 if not m:
                     return {"ok": False, "error": "Map not found."}
+                if not can_manage_map(m["id"]):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can delete map decorations."}
                 did = payload.get("decoration_id")
                 m["decorations"] = [d for d in (m.get("decorations") or []) if d["id"] != did]
                 self.save()
@@ -2323,23 +2468,23 @@ class CampaignManager:
                 await self.broadcast_state()
                 return {"ok": True}
 
-            # --- Room-Linked Map Markers (DM only) ---
+            # --- Room-Linked Map Markers (DM or active Encounter Builder owner) ---
             if action == "add_map_marker":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can place map markers."}
                 m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
                 if not m:
                     return {"ok": False, "error": "Map not found."}
+                if not can_manage_map(m["id"]):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can place map markers."}
                 link_type = str(payload.get("linked_room_type") or "none")
-                if link_type not in ("none", "zone", "saved_room"):
+                if not is_dm or link_type not in ("none", "zone", "saved_room"):
                     link_type = "none"
-                link_id = payload.get("linked_room_id") or None
-                link_name = str(payload.get("linked_room_name") or "").strip()
-                if link_type == "zone" and link_id and not link_name:
+                link_id = payload.get("linked_room_id") or None if is_dm else None
+                link_name = str(payload.get("linked_room_name") or "").strip() if is_dm else ""
+                if is_dm and link_type == "zone" and link_id and not link_name:
                     z = next((zn for zn in (m.get("zones") or []) if zn["id"] == link_id), None)
                     if z:
                         link_name = z.get("name", "")
-                elif link_type == "saved_room" and link_id and not link_name:
+                elif is_dm and link_type == "saved_room" and link_id and not link_name:
                     rm = next((r for r in self.state.get("saved_rooms", []) if r["id"] == link_id), None)
                     if rm:
                         link_name = rm.get("name", "")
@@ -2353,7 +2498,7 @@ class CampaignManager:
                     "linked_room_type": link_type,
                     "linked_room_id": link_id,
                     "linked_room_name": link_name[:64],
-                    "above_fog": bool(payload.get("above_fog", True)),
+                    "above_fog": bool(payload.get("above_fog", True)) if is_dm else False,
                     "hidden": bool(payload.get("hidden", False)),
                     "notes": str(payload.get("notes") or "")[:600],
                 }
@@ -2363,15 +2508,16 @@ class CampaignManager:
                 return {"ok": True, "marker": marker}
 
             if action == "update_map_marker":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can update map markers."}
                 m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
                 if not m:
                     return {"ok": False, "error": "Map not found."}
+                if not can_manage_map(m["id"]):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can update map markers."}
                 mk = next((x for x in (m.get("markers") or []) if x["id"] == payload.get("marker_id")), None)
                 if not mk:
                     return {"ok": False, "error": "Marker not found."}
-                for f in ("label", "icon", "color", "linked_room_type", "linked_room_id", "linked_room_name", "above_fog", "hidden", "notes"):
+                allowed_fields = ("label", "icon", "color", "linked_room_type", "linked_room_id", "linked_room_name", "above_fog", "hidden", "notes") if is_dm else ("label", "icon", "color", "hidden", "notes")
+                for f in allowed_fields:
                     if f in payload:
                         mk[f] = payload[f]
                 if "x" in payload and payload["x"] is not None:
@@ -2383,24 +2529,24 @@ class CampaignManager:
                 return {"ok": True, "marker": mk}
 
             if action == "delete_map_marker":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can delete map markers."}
                 m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
                 if not m:
                     return {"ok": False, "error": "Map not found."}
+                if not can_manage_map(m["id"]):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can delete map markers."}
                 mk_id = payload.get("marker_id")
                 m["markers"] = [x for x in (m.get("markers") or []) if x["id"] != mk_id]
                 self.save()
                 await self.broadcast_state()
                 return {"ok": True}
 
-            # --- Map Annotations (DM only) ---
+            # --- Map Annotations (DM or active Encounter Builder owner) ---
             if action == "add_map_annotation":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can add map annotations."}
                 m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
                 if not m:
                     return {"ok": False, "error": "Map not found."}
+                if not can_manage_map(m["id"]):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can add map annotations."}
                 kind = str(payload.get("kind") or "text")
                 if kind not in ("text", "freehand", "arrow", "box"):
                     kind = "text"
@@ -2421,7 +2567,7 @@ class CampaignManager:
                     "points": pts,
                     "color": str(payload.get("color") or "#f8fafc")[:24],
                     "font_size": max(10, min(32, int(payload.get("font_size") or 14))),
-                    "above_fog": bool(payload.get("above_fog", False)),
+                    "above_fog": bool(payload.get("above_fog", False)) if is_dm else False,
                     "hidden": bool(payload.get("hidden", False)),
                 }
                 m.setdefault("annotations", []).append(ann)
@@ -2430,15 +2576,16 @@ class CampaignManager:
                 return {"ok": True, "annotation": ann}
 
             if action == "update_map_annotation":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can update map annotations."}
                 m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
                 if not m:
                     return {"ok": False, "error": "Map not found."}
+                if not can_manage_map(m["id"]):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can update map annotations."}
                 ann = next((x for x in (m.get("annotations") or []) if x["id"] == payload.get("annotation_id")), None)
                 if not ann:
                     return {"ok": False, "error": "Annotation not found."}
-                for f in ("text", "color", "above_fog", "hidden"):
+                allowed_ann = ("text", "color", "above_fog", "hidden") if is_dm else ("text", "color", "hidden")
+                for f in allowed_ann:
                     if f in payload:
                         ann[f] = payload[f]
                 if "font_size" in payload and payload["font_size"] is not None:
@@ -2452,11 +2599,11 @@ class CampaignManager:
                 return {"ok": True, "annotation": ann}
 
             if action == "delete_map_annotation":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can delete map annotations."}
                 m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
                 if not m:
                     return {"ok": False, "error": "Map not found."}
+                if not can_manage_map(m["id"]):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can delete map annotations."}
                 ann_id = payload.get("annotation_id")
                 m["annotations"] = [x for x in (m.get("annotations") or []) if x["id"] != ann_id]
                 self.save()
@@ -2464,11 +2611,11 @@ class CampaignManager:
                 return {"ok": True}
 
             if action == "clear_map_annotations":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can clear map annotations."}
                 m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
                 if not m:
                     return {"ok": False, "error": "Map not found."}
+                if not can_manage_map(m["id"]):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can clear map annotations."}
                 m["annotations"] = []
                 self.save()
                 await self.broadcast_state()
@@ -2491,11 +2638,11 @@ class CampaignManager:
                 return {"ok": True, "mode": mode}
 
             if action == "add_token":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can place new tokens."}
                 m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
                 if not m:
                     return {"ok": False, "error": "No active map."}
+                if not can_manage_map(m["id"]):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can place new tokens."}
                 self._push_undo("Add token")
                 faction = payload.get("faction", "enemy")
                 if faction not in ("enemy", "ally", "player"):
@@ -2503,6 +2650,26 @@ class CampaignManager:
                 size = payload.get("size", "medium")
                 if size not in TOKEN_SIZE_SCALES:
                     size = "medium"
+                owner_pid = payload.get("owner_player_id") or None
+                if faction == "player" and owner_pid:
+                    existing_ptok = next(
+                        (
+                            t
+                            for t in self.state.get("tokens", [])
+                            if t.get("owner_player_id") == owner_pid and t.get("faction") == "player"
+                        ),
+                        None,
+                    )
+                    px = round(max(10.0, min(float(m["width"]) - 10.0, float(payload.get("x", m["width"] / 2)))), 1)
+                    py = round(max(10.0, min(float(m["height"]) - 10.0, float(payload.get("y", m["height"] / 2)))), 1)
+                    if existing_ptok:
+                        existing_ptok["map_id"] = m["id"]
+                        existing_ptok["x"] = px
+                        existing_ptok["y"] = py
+                        existing_ptok["hidden"] = bool(payload.get("hidden", False))
+                        self.save()
+                        await self.broadcast_state()
+                        return {"ok": True, "token": existing_ptok}
                 default_color = "#dc2626" if faction == "enemy" else "#2563eb"
                 hp = max(0, int(payload.get("hp", 20)))
                 max_hp = max(1, int(payload.get("max_hp", max(hp, 20))))
@@ -2515,7 +2682,7 @@ class CampaignManager:
                     "map_id": m["id"],
                     "name": final_name,
                     "faction": faction,
-                    "owner_player_id": payload.get("owner_player_id") or None,
+                    "owner_player_id": owner_pid,
                     "size": size,
                     "x": float(payload.get("x", m["width"] / 2)),
                     "y": float(payload.get("y", m["height"] / 2)),
@@ -2549,7 +2716,8 @@ class CampaignManager:
                 tok = self.find_token(payload.get("token_id"))
                 if not tok:
                     return {"ok": False, "error": "Token not found."}
-                if not is_dm and not self.can_player_move_token(player_id, tok):
+                tok_manage = can_manage_map(tok.get("map_id"))
+                if not tok_manage and not self.can_player_move_token(player_id, tok):
                     return {
                         "ok": False,
                         "error": f"You don't have permission to move {tok['name']}.",
@@ -2570,7 +2738,7 @@ class CampaignManager:
                 if m:
                     nx = max(10.0, min(float(m["width"]) - 10.0, nx))
                     ny = max(10.0, min(float(m["height"]) - 10.0, ny))
-                    if not is_dm and self.is_point_in_no_go_zone(m, nx, ny):
+                    if not tok_manage and self.is_point_in_no_go_zone(m, nx, ny):
                         return {
                             "ok": False,
                             "error": "Out of bounds — the DM marked this area as a No-Go Zone.",
@@ -2584,11 +2752,11 @@ class CampaignManager:
                 return {"ok": True}
 
             if action == "update_token":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can modify token properties."}
                 tok = self.find_token(payload.get("token_id"))
                 if not tok:
                     return {"ok": False, "error": "Token not found."}
+                if not can_manage_map(tok.get("map_id")):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can modify token properties."}
                 self._push_undo(f"Update {tok['name']}")
                 old_hp = int(tok.get("hp") or 0)
                 old_temp = int(tok.get("temp_hp") or 0)
@@ -2672,10 +2840,13 @@ class CampaignManager:
                 return out
 
             if action == "delete_token":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can remove tokens."}
-                self._push_undo("Delete token")
                 tid = payload.get("token_id")
+                tok = self.find_token(tid)
+                if not tok:
+                    return {"ok": False, "error": "Token not found."}
+                if not can_manage_map(tok.get("map_id")):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can remove tokens."}
+                self._push_undo("Delete token")
                 self.state["tokens"] = [t for t in self.state["tokens"] if t["id"] != tid]
                 self.state["initiative"]["entries"] = [
                     e for e in self.state["initiative"]["entries"] if e.get("token_id") != tid
@@ -2695,7 +2866,7 @@ class CampaignManager:
                 if not isinstance(new_sheet, dict):
                     return {"ok": False, "error": "Invalid character sheet payload."}
 
-                if not is_dm:
+                if not (is_dm or is_active_eb_owner):
                     if target_pid != player_id:
                         return {"ok": False, "error": "You can only edit your own character sheet."}
                     perms = target_player.get("permissions") or default_permissions()
@@ -2714,7 +2885,7 @@ class CampaignManager:
                 cleaned = clamp_basic_sheet_rules(new_sheet)
 
                 # Basic exception check for players: HP > Max HP asks DM for approval!
-                if not is_dm and cleaned["hp"] > cleaned["max_hp"]:
+                if not (is_dm or is_active_eb_owner) and cleaned["hp"] > cleaned["max_hp"]:
                     return {
                         "ok": False,
                         "error": f"HP ({cleaned['hp']}) exceeds Max HP ({cleaned['max_hp']}). Use Bonus/Temp HP, or ask the DM to approve an exception.",
@@ -2737,7 +2908,7 @@ class CampaignManager:
                 target_player = self.find_player(target_pid)
                 if not target_player:
                     return {"ok": False, "error": "Player not found."}
-                if not is_dm:
+                if not (is_dm or is_active_eb_owner):
                     if target_pid != player_id:
                         return {"ok": False, "error": "You can only adjust your own HP."}
                     perms = target_player.get("permissions") or default_permissions()
@@ -2769,7 +2940,7 @@ class CampaignManager:
                 elif mode == "heal":
                     new_hp = int(sheet.get("hp") or 0) + amount
                     max_hp = int(sheet.get("max_hp") or 1)
-                    if not is_dm and new_hp > max_hp and payload.get("allow_overheal"):
+                    if not (is_dm or is_active_eb_owner) and new_hp > max_hp and payload.get("allow_overheal"):
                         return {
                             "ok": False,
                             "error": f"Healing to {new_hp} exceeds Max HP ({max_hp}).",
@@ -3124,23 +3295,24 @@ class CampaignManager:
 
             # --- Initiative Tracker ---
             if action == "initiative_toggle":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can toggle the initiative tracker."}
+                if not (is_dm or is_active_eb_owner):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can toggle the initiative tracker."}
                 self.state["settings"]["initiative_enabled"] = bool(payload.get("enabled"))
                 self.save()
                 await self.broadcast_state()
                 return {"ok": True}
 
             if action == "initiative_submit":
-                # Both players and DM can roll digitally or enter a physical dice value
+                # Both players and DM (or active Encounter Builder owner) can roll digitally or enter a physical dice value
+                can_run_init = is_dm or is_active_eb_owner
                 source = payload.get("source", "digital")  # "digital" | "physical"
                 target_pid = payload.get("player_id")
                 token_id = payload.get("token_id")
                 name = str(payload.get("name") or "").strip()
                 faction = payload.get("faction", "player")
-                hidden = bool(payload.get("hidden", False)) if is_dm else False
+                hidden = bool(payload.get("hidden", False)) if can_run_init else False
 
-                if not is_dm:
+                if not can_run_init:
                     target_pid = player_id
                     p = self.find_player(player_id)
                     if not p:
@@ -3191,7 +3363,7 @@ class CampaignManager:
                     # Also log into roll feed
                     self._append_roll(
                         actor_name=name,
-                        actor_role="dm" if is_dm and faction != "player" else "player",
+                        actor_role="dm" if can_run_init and faction != "player" else "player",
                         label="Initiative",
                         expression=f"1d20{mod_s}",
                         result=val,
@@ -3203,7 +3375,7 @@ class CampaignManager:
                 if source == "physical":
                     self._append_roll(
                         actor_name=name,
-                        actor_role="dm" if is_dm and faction != "player" else "player",
+                        actor_role="dm" if can_run_init and faction != "player" else "player",
                         label="Initiative (Physical)",
                         expression="Physical d20",
                         result=val,
@@ -3266,7 +3438,7 @@ class CampaignManager:
                 if not entries:
                     return {"ok": False, "error": "No combatants in initiative order."}
                 current = entries[init["active_index"] % len(entries)]
-                if not is_dm:
+                if not (is_dm or is_active_eb_owner):
                     allowed = (
                         self.state["settings"].get("allow_active_player_next_turn", True)
                         and current.get("player_id") == player_id
@@ -3298,8 +3470,8 @@ class CampaignManager:
                 return {"ok": True}
 
             if action == "initiative_prev":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can go back a turn."}
+                if not (is_dm or is_active_eb_owner):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can go back a turn."}
                 init = self.state["initiative"]
                 entries = init["entries"]
                 if not entries:
@@ -3314,8 +3486,8 @@ class CampaignManager:
                 return {"ok": True}
 
             if action == "initiative_remove":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can remove combatants."}
+                if not (is_dm or is_active_eb_owner):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can remove combatants."}
                 eid = payload.get("entry_id")
                 init = self.state["initiative"]
                 init["entries"] = [e for e in init["entries"] if e["id"] != eid]
@@ -3329,16 +3501,16 @@ class CampaignManager:
                 return {"ok": True}
 
             if action == "initiative_clear":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can clear initiative."}
+                if not (is_dm or is_active_eb_owner):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can clear initiative."}
                 self.state["initiative"] = default_initiative()
                 self.save()
                 await self.broadcast_state()
                 return {"ok": True}
 
             if action == "initiative_roll_all_tokens":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can auto-roll map tokens."}
+                if not (is_dm or is_active_eb_owner):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can auto-roll map tokens."}
                 active_map_id = self.state["active_map_id"]
                 init = self.state["initiative"]
                 entries = init["entries"]
@@ -3525,11 +3697,11 @@ class CampaignManager:
 
             # --- Chests / Interactive Map Props ---
             if action == "add_chest":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can place chests or props."}
                 m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
                 if not m:
                     return {"ok": False, "error": "No active map."}
+                if not can_manage_map(m["id"]):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can place chests or props."}
                 chest = {
                     "id": new_id("ch"),
                     "map_id": m["id"],
@@ -3549,11 +3721,11 @@ class CampaignManager:
                 return {"ok": True, "chest": chest}
 
             if action == "move_chest":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can move chests."}
                 ch = next((c for c in self.state.get("chests", []) if c["id"] == payload.get("chest_id")), None)
                 if not ch:
                     return {"ok": False, "error": "Chest not found."}
+                if not can_manage_map(ch.get("map_id")):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can move chests."}
                 ch["x"] = round(float(payload.get("x", ch["x"])), 1)
                 ch["y"] = round(float(payload.get("y", ch["y"])), 1)
                 self.save()
@@ -3561,11 +3733,11 @@ class CampaignManager:
                 return {"ok": True}
 
             if action == "update_chest":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can edit chests."}
                 ch = next((c for c in self.state.get("chests", []) if c["id"] == payload.get("chest_id")), None)
                 if not ch:
                     return {"ok": False, "error": "Chest not found."}
+                if not can_manage_map(ch.get("map_id")):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can edit chests."}
                 for f in ("name", "kind", "locked", "opened", "hidden", "notes", "items"):
                     if f in payload:
                         ch[f] = payload[f]
@@ -3574,9 +3746,12 @@ class CampaignManager:
                 return {"ok": True, "chest": ch}
 
             if action == "delete_chest":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can delete chests."}
                 cid = payload.get("chest_id")
+                ch = next((c for c in self.state.get("chests", []) if c["id"] == cid), None)
+                if not ch:
+                    return {"ok": False, "error": "Chest not found."}
+                if not can_manage_map(ch.get("map_id")):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can delete chests."}
                 self.state["chests"] = [c for c in self.state.get("chests", []) if c["id"] != cid]
                 self.save()
                 await self.broadcast_state()
@@ -3905,11 +4080,11 @@ class CampaignManager:
                 return {"ok": True, "item": item}
 
             if action == "duplicate_token":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can duplicate tokens."}
                 tok = self.find_token(payload.get("token_id"))
                 if not tok:
                     return {"ok": False, "error": "Token not found."}
+                if not can_manage_map(tok.get("map_id")):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can duplicate tokens."}
                 self._push_undo(f"Duplicate {tok['name']}")
                 clone = copy.deepcopy(tok)
                 clone["id"] = new_id("tok")
@@ -6112,12 +6287,14 @@ class CampaignManager:
                 return {"ok": True, "map_id": live_map["id"]}
 
             if action == "builder_live_add_token":
-                if not (is_dm or self.is_encounter_builder(player_id)):
-                    return {"ok": False, "error": "Encounter Builder permission required."}
+                if not (is_dm or is_active_eb_owner):
+                    return {"ok": False, "error": "Only the DM or the Encounter Builder who created this active encounter can modify it."}
                 active_m = self.find_map(self.state.get("active_map_id"))
                 if not active_m or active_m.get("map_kind") != "builder_encounter":
                     return {"ok": False, "error": "No Encounter Builder combat map is currently active."}
                 faction = str(payload.get("faction") or "enemy").strip().lower()
+                if faction not in ("enemy", "ally", "player"):
+                    faction = "enemy"
                 mw = float(active_m.get("width", 1600))
                 mh = float(active_m.get("height", 1000))
                 if faction == "player":
@@ -6162,7 +6339,7 @@ class CampaignManager:
                     await self.broadcast_state()
                     return {"ok": True, "token_id": tok["id"]}
 
-                base_name = str(payload.get("name") or "Monster").strip()[:48] or "Monster"
+                base_name = str(payload.get("name") or ("Ally" if faction == "ally" else "Monster")).strip()[:48] or "Monster"
                 sz = str(payload.get("size") or "medium").lower()
                 if sz not in TOKEN_SIZE_SCALES:
                     sz = "medium"
@@ -6170,9 +6347,22 @@ class CampaignManager:
                     count = max(1, min(6, int(payload.get("count", 1))))
                 except (TypeError, ValueError):
                     count = 1
+                try:
+                    hp_val = max(0, int(payload.get("hp", 10) if payload.get("hp") not in (None, "") else 10))
+                except (TypeError, ValueError):
+                    hp_val = 10
+                try:
+                    max_hp_val = max(1, int(payload.get("max_hp", max(hp_val, 1)) if payload.get("max_hp") not in (None, "") else max(hp_val, 1)))
+                except (TypeError, ValueError):
+                    max_hp_val = max(1, hp_val)
+                try:
+                    ac_val = max(1, int(payload.get("ac", 12) if payload.get("ac") not in (None, "") else 12))
+                except (TypeError, ValueError):
+                    ac_val = 12
+                default_col = "#2563eb" if faction == "ally" else "#dc2626"
                 created_ids: list[str] = []
                 existing_e = sum(
-                    1 for t in self.state["tokens"] if t["map_id"] == active_m["id"] and t.get("faction") == "enemy"
+                    1 for t in self.state["tokens"] if t["map_id"] == active_m["id"] and t.get("faction") == faction
                 )
                 for i in range(count):
                     seq = existing_e + i
@@ -6182,17 +6372,18 @@ class CampaignManager:
                         "id": new_id("tok"),
                         "map_id": active_m["id"],
                         "name": f"{base_name} {i + 1}"[:48] if count > 1 else base_name,
-                        "faction": "enemy",
+                        "faction": faction,
                         "owner_player_id": None,
                         "size": sz,
                         "x": round(max(20.0, min(mw - 20.0, px)), 1),
                         "y": round(max(20.0, min(mh - 20.0, py)), 1),
-                        "hp": 10,
-                        "max_hp": 10,
+                        "hp": hp_val,
+                        "max_hp": max_hp_val,
                         "temp_hp": 0,
+                        "ac": ac_val,
                         "hidden": False,
                         "conditions": [],
-                        "color": "#dc2626",
+                        "color": str(payload.get("color") or default_col),
                         "notes": "",
                     }
                     self.state["tokens"].append(tok)
@@ -6202,16 +6393,14 @@ class CampaignManager:
                 return {"ok": True, "token_ids": created_ids}
 
             if action == "builder_live_remove_token":
-                if not (is_dm or self.is_encounter_builder(player_id)):
-                    return {"ok": False, "error": "Encounter Builder permission required."}
+                if not (is_dm or is_active_eb_owner):
+                    return {"ok": False, "error": "Only the DM or the Encounter Builder who created this active encounter can remove tokens."}
                 active_m = self.find_map(self.state.get("active_map_id"))
                 if not active_m or active_m.get("map_kind") != "builder_encounter":
                     return {"ok": False, "error": "No Encounter Builder combat map is currently active."}
                 tok = self.find_token(payload.get("token_id"))
                 if not tok or tok["map_id"] != active_m["id"]:
                     return {"ok": False, "error": "Token not found on active encounter map."}
-                if tok.get("faction") != "enemy" and not is_dm:
-                    return {"ok": False, "error": "Encounter Builders can only remove monster tokens from live combat."}
                 self.state["tokens"] = [t for t in self.state["tokens"] if t["id"] != tok["id"]]
                 self.state["initiative"]["entries"] = [
                     e for e in self.state["initiative"].get("entries", []) if e.get("token_id") != tok["id"]
@@ -6268,6 +6457,7 @@ class CampaignManager:
                     ]
                 self.state["active_map_id"] = return_map["id"]
                 self.state["active_builder_combat"] = None
+                self.ensure_player_tokens_on_map(return_map["id"])
                 self.save()
                 await self.broadcast_state()
                 await self.send_toast(
@@ -6342,11 +6532,11 @@ class CampaignManager:
                 return res
 
             if action == "duplicate_chest":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can duplicate chests."}
                 ch = self.find_chest(payload.get("chest_id"))
                 if not ch:
                     return {"ok": False, "error": "Chest not found."}
+                if not can_manage_map(ch.get("map_id")):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can duplicate chests."}
                 self._push_undo(f"Duplicate {ch['name']}")
                 m_obj = self.find_map(ch.get("map_id"))
                 nx, ny = self._find_adjacent_spot(m_obj, float(ch.get("x", 100)), float(ch.get("y", 100)), step=56.0)
@@ -6363,11 +6553,11 @@ class CampaignManager:
                 return {"ok": True, "chest": clone}
 
             if action == "duplicate_map_decoration":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can duplicate props."}
                 m = self.find_map(payload.get("map_id") or self.state["active_map_id"])
                 if not m:
                     return {"ok": False, "error": "Map not found."}
+                if not can_manage_map(m["id"]):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can duplicate props."}
                 dec = next((d for d in (m.get("decorations") or []) if d.get("id") == payload.get("decoration_id")), None)
                 if not dec:
                     return {"ok": False, "error": "Decoration not found."}
@@ -6503,7 +6693,7 @@ class CampaignManager:
                     if m_obj:
                         nx = max(10.0, min(float(m_obj["width"]) - 10.0, nx))
                         ny = max(10.0, min(float(m_obj["height"]) - 10.0, ny))
-                        if not is_dm and self.is_point_in_no_go_zone(m_obj, nx, ny):
+                        if not can_manage_map(m_obj["id"]) and self.is_point_in_no_go_zone(m_obj, nx, ny):
                             return {"ok": False, "error": "One or more tokens would land in a No-Go Zone."}
                     validated.append((tok, round(nx, 1), round(ny, 1)))
                 if not validated:
@@ -6518,8 +6708,8 @@ class CampaignManager:
                 return {"ok": True, "moved": len(validated)}
 
             if action == "batch_update_tokens":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can batch-update tokens."}
+                if not (is_dm or is_active_eb_owner):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can batch-update tokens."}
                 tids = payload.get("token_ids") or []
                 patch = payload.get("patch") or {}
                 if not tids or not isinstance(patch, dict):
@@ -6529,6 +6719,8 @@ class CampaignManager:
                 for tid in tids[:40]:
                     tok = self.find_token(tid)
                     if not tok:
+                        continue
+                    if not can_manage_map(tok.get("map_id")):
                         continue
                     if "hidden" in patch:
                         tok["hidden"] = bool(patch["hidden"])
@@ -6558,8 +6750,8 @@ class CampaignManager:
                 return {"ok": True, "updated": count}
 
             if action == "batch_duplicate_tokens":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can duplicate tokens."}
+                if not (is_dm or is_active_eb_owner):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can duplicate tokens."}
                 tids = payload.get("token_ids") or []
                 if not tids:
                     return {"ok": False, "error": "No tokens selected."}
@@ -6568,6 +6760,8 @@ class CampaignManager:
                 for tid in tids[:20]:
                     tok = self.find_token(tid)
                     if not tok or tok.get("faction") == "player":
+                        continue
+                    if not can_manage_map(tok.get("map_id")):
                         continue
                     clone = copy.deepcopy(tok)
                     clone["id"] = new_id("tok")
@@ -6590,17 +6784,24 @@ class CampaignManager:
                 return {"ok": True, "tokens": clones, "duplicated": len(clones)}
 
             if action == "batch_delete_tokens":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can delete tokens."}
+                if not (is_dm or is_active_eb_owner):
+                    return {"ok": False, "error": "Only the DM (or active Encounter Builder owner) can delete tokens."}
                 tids = {str(x) for x in (payload.get("token_ids") or [])}
                 if not tids:
                     return {"ok": False, "error": "No tokens selected."}
                 self._push_undo("Delete selected tokens")
-                removed_ids = {
-                    t["id"] for t in self.state.get("tokens", []) if t["id"] in tids and t.get("faction") != "player"
-                }
+                removed_ids = set()
+                for t in self.state.get("tokens", []):
+                    if t["id"] not in tids:
+                        continue
+                    if not can_manage_map(t.get("map_id")):
+                        continue
+                    m_obj = self.find_map(t.get("map_id"))
+                    if t.get("faction") == "player" and (not m_obj or m_obj.get("map_kind") != "builder_encounter"):
+                        continue
+                    removed_ids.add(t["id"])
                 if not removed_ids:
-                    return {"ok": False, "error": "No non-player tokens selected to delete."}
+                    return {"ok": False, "error": "No removable tokens selected to delete."}
                 self.state["tokens"] = [t for t in self.state.get("tokens", []) if t["id"] not in removed_ids]
                 self.state["initiative"]["entries"] = [
                     e for e in self.state["initiative"].get("entries", []) if e.get("token_id") not in removed_ids
@@ -6652,8 +6853,8 @@ class CampaignManager:
                 target = next((a for a in templates if a["id"] == tid), None)
                 if not target:
                     return {"ok": False, "error": "AoE template not found."}
-                if not is_dm and target.get("created_by_player_id") != player_id:
-                    return {"ok": False, "error": "Only the DM or creator can remove this template."}
+                if not (is_dm or self.is_encounter_builder(player_id) or target.get("created_by_player_id") == player_id):
+                    return {"ok": False, "error": "Only the DM, Encounter Builder, or creator can remove this template."}
                 if is_dm:
                     self._push_undo("Delete AoE template")
                 self.state["aoe_templates"] = [a for a in templates if a["id"] != tid]
@@ -6662,9 +6863,10 @@ class CampaignManager:
                 return {"ok": True}
 
             if action == "clear_aoe_templates":
-                if not is_dm:
-                    return {"ok": False, "error": "Only the DM can clear all AoE templates."}
-                self._push_undo("Clear AoE templates")
+                if not (is_dm or self.is_encounter_builder(player_id)):
+                    return {"ok": False, "error": "Only the DM or Encounter Builder can remove all AoE templates."}
+                if is_dm:
+                    self._push_undo("Clear AoE templates")
                 mid = payload.get("map_id")
                 if mid:
                     self.state["aoe_templates"] = [a for a in self.state.get("aoe_templates", []) if a.get("map_id") != mid]
