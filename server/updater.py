@@ -64,6 +64,12 @@ PROTECTED_TOP_LEVEL = frozenset({
     "__pycache__",
 })
 
+
+def _is_protected_path(rel_posix: str) -> bool:
+    """Return True if ``rel_posix`` targets a protected runtime or campaign-data path."""
+    top = rel_posix.split("/", 1)[0]
+    return top in PROTECTED_TOP_LEVEL or top.startswith("data_backup_")
+
 REQUIRED_APP_FILES = (
     "app.py",
     "server/main.py",
@@ -402,8 +408,7 @@ def safe_extract_zip(zip_bytes: bytes, dest_dir: Path) -> dict[str, str]:
                 rel = rel[len(strip_prefix):]
             if not rel:
                 continue
-            top = rel.split("/", 1)[0]
-            if top in PROTECTED_TOP_LEVEL:
+            if _is_protected_path(rel):
                 continue
 
             out_path = (dest_dir / Path(*rel.split("/"))).resolve()
@@ -635,6 +640,7 @@ def apply_staged_update(
     # Phase 1: Re-verify every single staged file BEFORE modifying anything in base_dir
     verified: list[tuple[str, Path, Path]] = []
     payload_root = payload_dir.resolve()
+    data_root = (base_dir / "data").resolve()
     for rel_raw, expected_hash in files.items():
         try:
             rel = _validate_rel_posix_path(str(rel_raw))
@@ -644,8 +650,7 @@ def apply_staged_update(
             return {"ok": False, "error": err}
         if not rel:
             continue
-        top = rel.split("/", 1)[0]
-        if top in PROTECTED_TOP_LEVEL:
+        if _is_protected_path(rel):
             continue
         if not _HEX64_RE.fullmatch(str(expected_hash or "").lower()):
             err = f"Invalid SHA-256 hash in manifest for {rel}."
@@ -661,6 +666,8 @@ def apply_staged_update(
             err = f"Destination path escaped app directory: {rel}"
             log(f"[ERROR] {err}")
             return {"ok": False, "error": err}
+        if dst == data_root or dst.is_relative_to(data_root):
+            continue
         actual_hash = compute_sha256_file(src)
         if not hmac.compare_digest(actual_hash, str(expected_hash).lower()):
             err = f"Staged file SHA-256 mismatch for {rel} — aborting without touching app."
@@ -686,6 +693,8 @@ def apply_staged_update(
 
     try:
         for rel, src, dst in verified:
+            if dst == data_root or dst.is_relative_to(data_root):
+                raise RuntimeError(f"Refusing to modify protected campaign data path: {rel}")
             if dst.is_file():
                 rb = rollback_dir / Path(*rel.split("/"))
                 rb.parent.mkdir(parents=True, exist_ok=True)
@@ -705,7 +714,7 @@ def apply_staged_update(
                 pass
         for dst in created_new:
             try:
-                if dst.is_file():
+                if dst.is_file() and not dst.is_relative_to(data_root):
                     dst.unlink()
             except Exception:
                 pass
@@ -732,6 +741,7 @@ def apply_staged_update(
     shutil.rmtree(pending_dir, ignore_errors=True)
     target_ver = str(manifest.get("version") or "").strip()
     log(f"[OK] Successfully applied update v{target_ver} ({len(verified)} files updated).")
+    log("[OK] Campaign data in data/ was preserved untouched.")
     return {
         "ok": True,
         "version": target_ver,
